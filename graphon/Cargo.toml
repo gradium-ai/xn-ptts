@@ -30,3 +30,7 @@ cuda = ["xn/cuda", "ptts/cuda"]
 [[example]]
 name = "transcribe"
 path = "examples/transcribe.rs"
+
+[[example]]
+name = "bench"
+path = "examples/bench.rs"
