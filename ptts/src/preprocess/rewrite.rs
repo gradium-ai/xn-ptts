@@ -190,10 +190,10 @@ fn ends_a_sentence_as_address(body: &str) -> bool {
 /// What the first rule of `rules` that claims `word` makes of it.
 fn claim(word: &str, lang: Lang, rules: Rules) -> Option<String> {
     // Swedish and Norwegian abbreviations are dotted words like the ones below, but read out.
-    if rules.has("abbreviations") {
-        if let Some(read) = abbreviations::nordic(word, lang) {
-            return Some(read);
-        }
+    if rules.has("abbreviations")
+        && let Some(read) = abbreviations::nordic(word, lang)
+    {
+        return Some(read);
     }
     // A dotted abbreviation, "ref.nr.", "t.ex.", is not an address: every part short letters and
     // a closing point. An address that ends a sentence, "rai.it.", still is one.
@@ -330,20 +330,21 @@ pub(super) fn rewrite_text(
                 false => split_suffix(words[i]),
             };
             let split = body.len().saturating_sub(1);
-            if body.is_ascii() && body.len() >= 2 {
-                if let Some(area) = lang.area_unit(&body[..split], &body[split..]) {
-                    out.push(format!("{area}{end}"));
-                    i += 1;
-                    continue;
-                }
-            }
-        }
-        if rules.has("abbreviations") {
-            if let Some(read) = abbreviations::so_called(prev, words[i], lang) {
-                out.push(read);
+            if body.is_ascii()
+                && body.len() >= 2
+                && let Some(area) = lang.area_unit(&body[..split], &body[split..])
+            {
+                out.push(format!("{area}{end}"));
                 i += 1;
                 continue;
             }
+        }
+        if rules.has("abbreviations")
+            && let Some(read) = abbreviations::so_called(prev, words[i], lang)
+        {
+            out.push(read);
+            i += 1;
+            continue;
         }
         // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
         if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {

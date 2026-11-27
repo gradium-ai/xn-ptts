@@ -1253,11 +1253,7 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
             // "la 3° volta". After an article and before a word, it is the ordinal.
             '°' | 'º'
                 if lang == Lang::It
-                    && chars
-                        .clone()
-                        .skip_while(|c| *c == ' ')
-                        .next()
-                        .is_some_and(char::is_lowercase)
+                    && chars.clone().find(|c| *c != ' ').is_some_and(char::is_lowercase)
                     && italian_ordinal(&res.buffer).is_some() =>
             {
                 if let Some((digits, word)) = italian_ordinal(&res.buffer) {
