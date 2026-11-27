@@ -193,6 +193,40 @@ pub(super) fn spell(s: &str, lang: Lang) -> String {
     spoken.collect::<Vec<_>>().join(" ")
 }
 
+/// A number of a million or more with its thousands spaced, "5 000 000", "12 345 678,5", read as
+/// one number in the languages that space them: a head of one or two digits and two groups of
+/// three digits or more. A head of three digits, or a longer group after them, is a code, which
+/// [`digit_run`] reads.
+pub(super) fn spaced_thousands(words: &[&str], lang: Lang) -> Option<(String, usize)> {
+    if !matches!(lang, Lang::Fi | Lang::Sv | Lang::No | Lang::Pl | Lang::Nl) {
+        return None;
+    }
+    let head = *words.first()?;
+    if !(1..=2).contains(&head.len()) || !all_digits(head) || head.starts_with('0') {
+        return None;
+    }
+    let mut joined = head.to_string();
+    let mut n = 1;
+    for word in &words[1..] {
+        let digits = word.bytes().take_while(u8::is_ascii_digit).count();
+        if digits != 3 {
+            break;
+        }
+        joined.push_str(word);
+        n += 1;
+        if word.len() > 3 {
+            break;
+        }
+    }
+    let groups = n - 1;
+    let more = words.get(n).is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit()));
+    if groups < 2 || more && !words[n - 1].contains(|c: char| !c.is_ascii_digit()) {
+        return None;
+    }
+    let (spoken, end) = number_words(&joined, lang)?;
+    Some((format!("{spoken}{end}"), n))
+}
+
 pub(super) fn digit_run(words: &[&str], lang: Lang) -> Option<(String, usize)> {
     let group = |s: &str| {
         (1..=8).contains(&s.len())
@@ -353,6 +387,10 @@ fn thousands(value: i64, lang: Lang) -> String {
             parts.push("og".to_string());
         }
         parts.push((value % 1000).to_string());
+    }
+    // Arabic joins every group to the one before with و: "ألف و 100", "مليونين و 500 ألف".
+    if lang == Lang::Ar {
+        return parts.join(" و ");
     }
     parts.join(" ")
 }
@@ -600,12 +638,12 @@ mod tests {
         let cases = [
             (Lang::Ar, "123", Some("123")),
             (Lang::Ar, "1985", Some("1985")),
-            (Lang::Ar, "1234", Some("ألف 234")),
+            (Lang::Ar, "1234", Some("ألف و 234")),
             (Lang::Ar, "2000", Some("2000")),
-            (Lang::Ar, "2500", Some("ألفين 500")),
+            (Lang::Ar, "2500", Some("ألفين و 500")),
             (Lang::Ar, "3000", Some("3 آلاف")),
-            (Lang::Ar, "12345", Some("12 ألف 345")),
-            (Lang::Ar, "1,234,567", Some("مليون 234 ألف 567")),
+            (Lang::Ar, "12345", Some("12 ألف و 345")),
+            (Lang::Ar, "1,234,567", Some("مليون و 234 ألف و 567")),
             (Lang::Ar, "2,000,000", Some("مليونين")),
             (Lang::Ar, "3.5", Some("3 فاصلة 5")),
             (Lang::Ar, "-5", Some("سالب 5")),

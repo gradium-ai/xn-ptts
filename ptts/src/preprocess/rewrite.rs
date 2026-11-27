@@ -111,6 +111,20 @@ impl std::str::FromStr for Rules {
 
 /// Rewrite `word` under `rules`, or `None` when no rule claims it.
 pub fn rewrite_word(word: &str, lang: Lang, rules: Rules) -> Option<String> {
+    // Egyptian spelling writes the final ي of a few common words as ى, which reads as another
+    // word: "فى" (in) as "fa". Only words where ى cannot be meant.
+    if lang == Lang::Ar {
+        let (body, end) = split_suffix(word);
+        let fixed = match body {
+            "فى" => Some("في"),
+            "الذى" => Some("الذي"),
+            "التى" => Some("التي"),
+            _ => None,
+        };
+        if let Some(fixed) = fixed {
+            return Some(format!("{fixed}{end}"));
+        }
+    }
     // Japanese and Korean join a number to the word around it, "12345人", "5,000원입니다": the
     // rules read each run of digits inside such a word on its own.
     if matches!(lang, Lang::Ja | Lang::Ko) && !word.is_ascii() {
@@ -175,6 +189,12 @@ fn ends_a_sentence_as_address(body: &str) -> bool {
 
 /// What the first rule of `rules` that claims `word` makes of it.
 fn claim(word: &str, lang: Lang, rules: Rules) -> Option<String> {
+    // Swedish and Norwegian abbreviations are dotted words like the ones below, but read out.
+    if rules.has("abbreviations") {
+        if let Some(read) = abbreviations::nordic(word, lang) {
+            return Some(read);
+        }
+    }
     // A dotted abbreviation, "ref.nr.", "t.ex.", is not an address: every part short letters and
     // a closing point. An address that ends a sentence, "rai.it.", still is one.
     let body = word.strip_suffix('.');
@@ -300,6 +320,31 @@ pub(super) fn rewrite_text(
     let mut i = 0;
     while i < words.len() {
         let prev = out.last().map(String::as_str);
+        // A length unit with its power written as a digit after a number, "3136 mm2", "9174 mi2":
+        // an area or a volume, as the superscript is in the character pass.
+        if rules.has("numbers") && prev.is_some_and(|p| p.ends_with(|c: char| c.is_ascii_digit())) {
+            // In Japanese and Korean the unit runs on into the next characters: "mm2）が".
+            let lead = words[i].bytes().take_while(u8::is_ascii_alphanumeric).count();
+            let (body, end) = match words[i][lead..].starts_with(|c: char| !c.is_ascii()) {
+                true => words[i].split_at(lead),
+                false => split_suffix(words[i]),
+            };
+            let split = body.len().saturating_sub(1);
+            if body.is_ascii() && body.len() >= 2 {
+                if let Some(area) = lang.area_unit(&body[..split], &body[split..]) {
+                    out.push(format!("{area}{end}"));
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if rules.has("abbreviations") {
+            if let Some(read) = abbreviations::so_called(prev, words[i], lang) {
+                out.push(read);
+                i += 1;
+                continue;
+            }
+        }
         // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
         if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
             out.push(unclaimed(words[i]));
@@ -321,6 +366,9 @@ pub(super) fn rewrite_text(
             })
             .or_else(|| {
                 rules.has("numbers").then(|| numbers::hindi_fraction(&words[i..], lang)).flatten()
+            })
+            .or_else(|| {
+                rules.has("numbers").then(|| numbers::spaced_thousands(&words[i..], lang)).flatten()
             })
             .or_else(|| {
                 rules.has("numbers").then(|| numbers::digit_run(&words[i..], lang)).flatten()
