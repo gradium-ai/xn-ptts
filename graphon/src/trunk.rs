@@ -1,4 +1,4 @@
-//! The trunk: a decoder over text tokens ([`crate::decoder`]'s layers, each run once, in order).
+//! The trunk: a decoder over text tokens (the layers of `decoder.rs`, each run once, in order).
 //! Each step reads the previous text token plus one Gemimi latent frame and predicts the next
 //! text token.
 

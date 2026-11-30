@@ -3,9 +3,9 @@
 //! between the runs.
 //!
 //! 16 kHz audio becomes 100 Hz log-mel frames, two strided 3x3 convolutions bring them to 25 Hz
-//! ([`frontend`]), and the Conformer runs its schedule of blocks over each frame ([`encoder`]).
+//! (`frontend.rs`), and the Conformer runs its schedule of blocks over each frame (`encoder.rs`).
 //! Its output frames, projected, are stacked in pairs into one 12.5 Hz latent frame per 80 ms
-//! step, which the LM ([`lm`]) adds to its input, as Graphon's trunk does with Gemimi's. The
+//! step, which the LM (`lm.rs`) adds to its input, as Graphon's trunk does with Gemimi's. The
 //! text comes out as with Graphon: one token per step, `delay_steps` behind the audio.
 //!
 //! Looping: run `r` uses the weights of block `schedule[r]` but keeps its own caches. Static

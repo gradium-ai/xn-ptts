@@ -109,8 +109,8 @@ impl<Q: BackendQ> Vad<Q> {
         &self.cfg.windows
     }
 
-    /// For each window, the probability that no speech follows within it, from the outputs of
-    /// [`Vad::layers`] at one step.
+    /// For each window, the probability that no speech follows within it, from the tapped
+    /// layers' outputs at one step.
     #[tracing::instrument(name = "vad", skip_all)]
     pub fn inactivity(&self, taps: &[Tensor<Q::T, Q::B>]) -> Result<Vec<f32>> {
         let x = self.mixer.forward(taps)?;
