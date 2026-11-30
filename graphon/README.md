@@ -39,6 +39,18 @@ A word's marker comes `delay_steps` steps after the word starts in the audio, so
 is `(step - delay_steps) * 80 ms`. Words have no end marker, and the model has no end-of-turn
 token: a run of padding after the last word is the only sign of silence.
 
+## Benchmark
+
+```
+cargo run -r -p graphon --features accelerate --example bench -- \
+    --model <export> --threads 1 --quant q8_0 --encoder-quant q8_0
+```
+
+It reports the time per step of each stage (SEANet, encoder transformer, latent head, trunk)
+against the 80 ms a step has in real time, the time to flush the last words, and the real-time
+factor. `--encoder-chunk N` encodes N steps per encoder call, as a caller holding buffered audio
+could.
+
 ## Test
 
 ```
