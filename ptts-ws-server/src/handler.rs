@@ -342,10 +342,11 @@ async fn handle_setup(
     };
     tracing::info!(?voice_name, "prompted voice embedding");
     let request_id = uuid::Uuid::new_v4().to_string();
+    let (output_rate, output_frame) = output_rate(format, app.sample_rate, app.frame_size);
     let ready = TtsReply::Ready {
         model_name: app.model_name.clone(),
-        sample_rate: app.sample_rate,
-        frame_size: app.frame_size,
+        sample_rate: output_rate,
+        frame_size: output_frame,
         audio_stream_names: vec![],
         text_stream_names: vec![],
         request_id,
@@ -459,6 +460,14 @@ fn append_text(buffer: &mut String, text: &str) -> bool {
     }
     buffer.push_str(text);
     true
+}
+
+/// The sample rate of the audio a session in `format` receives, and the samples of it each
+/// model frame makes: `ready` describes the audio as sent, not as the model makes it.
+fn output_rate(format: Format, model_rate: u32, model_frame: u32) -> (u32, u32) {
+    let rate = format.sample_rate().map_or(model_rate, |rate| rate as u32);
+    let frame = (model_frame as u64 * rate as u64 / model_rate as u64) as u32;
+    (rate, frame)
 }
 
 async fn send_error(tx: &mpsc::Sender<TtsReply>, code: u32, message: String) -> Result<()> {
