@@ -6,10 +6,14 @@
 //! [`Graphon`] holds both and [`Stream`] drives them over a stream of samples. A checkpoint with
 //! voice activity heads ([`vad`]) also gives, at every step, the probability that the speaker
 //! stays silent for each of a few windows.
+//!
+//! [`graphlet`] is a much smaller model with its own encoder on log-mel features and the same
+//! token stream. [`Arch::of`] tells which of the two an export folder holds.
 
 mod attention;
 pub mod config;
 pub mod gemimi;
+pub mod graphlet;
 pub mod tokenizer;
 pub mod trunk;
 pub mod vad;
@@ -20,6 +24,31 @@ use trunk::{Trunk, TrunkState};
 use vad::Vad;
 use xn::nn::VB;
 use xn::{BackendQ, Result, Tensor, WithDTypeF};
+
+/// Which model an export folder holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    /// [`Graphon`]: a Gemimi encoder and a trunk.
+    Graphon,
+    /// [`graphlet::Graphlet`].
+    Graphlet,
+}
+
+impl Arch {
+    /// Read the folder's `config.json`: a Graphlet's has an `lm`, a Graphon's a `trunk`.
+    pub fn of(dir: &std::path::Path) -> Result<Self> {
+        let path = dir.join("config.json");
+        let json = std::fs::read_to_string(&path)
+            .map_err(|e| xn::Error::msg(format!("reading {}: {e}", path.display())))?;
+        let config: serde_json::Value = serde_json::from_str(&json)
+            .map_err(|e| xn::Error::msg(format!("parsing {}: {e}", path.display())))?;
+        match (config.get("trunk"), config.get("lm")) {
+            (Some(_), None) => Ok(Self::Graphon),
+            (None, Some(_)) => Ok(Self::Graphlet),
+            _ => xn::bail!("{}: neither a Graphon nor a Graphlet config", path.display()),
+        }
+    }
+}
 
 /// The trunk with weights `Q`, the encoder with weights `C`. Both compute in the same dtype.
 pub struct Graphon<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B> = Q> {

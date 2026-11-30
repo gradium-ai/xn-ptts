@@ -5,7 +5,11 @@ transformer, with a latent head instead of the downsampling) feeds one 2048-wide
 80 ms step into a Qwen3-style text decoder (the trunk), which emits one text token per step a
 fixed delay behind the audio.
 
-One stream at a time, on the CPU. `transcribe` also runs on CUDA (`--features cuda`,
+The crate also runs Graphlet, a much smaller model with the same token stream (see
+[Graphlet](#graphlet)). `transcribe` and `bench` take either kind of export and tell them apart by
+their `config.json`.
+
+One stream at a time, on the CPU. Graphon's `transcribe` also runs on CUDA (`--features cuda`,
 `--device cuda`, float32 weights).
 
 ## Exports
@@ -23,7 +27,7 @@ cargo run -r -p graphon --features accelerate --example transcribe -- \
     --model <export> [--quant q8_0] a.wav b.flac
 ```
 
-`--quant q8_0` quantizes the transformers' linears; the SEANet convs always stay float32.
+`--quant q8_0` quantizes the transformers' linears; Graphon's SEANet convs always stay float32.
 `--tokens` also prints every step's token.
 
 ## The token stream
@@ -51,6 +55,25 @@ for a long window passes a threshold, 0.5 to start with. `Stream::set_vad(false)
 `transcribe --vad <dir>` writes each file's probabilities, one row per step, to
 `<dir>/<stem>.tsv`.
 
+## Graphlet
+
+`graphlet::Graphlet` is a small model on 16 kHz audio. Its encoder is a Conformer on log-mel
+features: two strided convolutions bring the 100 Hz mel frames to 25 Hz, and pairs of its output
+frames make one latent frame per 80 ms step. Its text decoder is a moshi-style transformer. Both
+run a few unique blocks many times, each run with its own caches, joined by static
+hyper-connections; a `schedule` in `config.json` gives the block of each run.
+
+An export is a folder of `config.json` (`lm`, `encoder` and `frontend` sections),
+`model.safetensors` (everything, the front end's window and mel filters included) and
+`tokenizer.json`. As with Graphon, the conditions are fixed at export.
+
+The stream works as Graphon's (`push`, `flush`, `is_text`, the same control tokens and delay),
+except that the front end reads one sample past a step's audio: a step runs on the push after
+the one that completes its audio, or on the flush. `Stream::encode` and `Stream::step` are the
+two halves of `push`, for a caller that wants to time or schedule them apart. The text decoder's
+feed-forward width is padded with zero units to a multiple of 32 at load, which changes nothing
+but lets `q8_0` quantize it. Graphlet runs on the CPU only.
+
 ## Benchmark
 
 ```
@@ -58,17 +81,18 @@ cargo run -r -p graphon --features accelerate --example bench -- \
     --model <export> --threads 1 --quant q8_0 --encoder-quant q8_0
 ```
 
-It reports the time per step of each stage (SEANet, encoder transformer, latent head, trunk,
-and the voice activity heads when the export has them)
-against the 80 ms a step has in real time, the time to flush the last words, and the real-time
-factor. `--encoder-chunk N` encodes N steps per encoder call, as a caller holding buffered audio
-could.
+It reports the time per step of each stage (for Graphon: SEANet, encoder transformer, latent
+head, trunk, and the voice activity heads when the export has them; for Graphlet: front end,
+encoder, text decoder and text head) against the 80 ms a step has in real time, the time to flush the last words, and the real-time
+factor. With Graphon, `--encoder-chunk N` encodes N steps per encoder call, as a caller holding
+buffered audio could.
 
 ## Test
 
 ```
-GRAPHON_MODEL=<export> cargo test -r -p graphon
+GRAPHON_MODEL=<graphon export> GRAPHLET_MODEL=<graphlet export> cargo test -r -p graphon
 ```
 
-checks the ring-buffer encoder transformer against ptts's Mimi transformer on the export's
-weights. Without `GRAPHON_MODEL` it is skipped.
+checks Graphon's ring-buffer encoder transformer against ptts's Mimi transformer on the export's
+weights, and that Graphlet's streaming encoder gives the same latent frames however the audio is
+cut into pieces. Each test is skipped when its variable is not set.

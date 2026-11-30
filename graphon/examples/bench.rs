@@ -1,5 +1,7 @@
-//! Benchmark Graphon on the CPU: time per 80 ms step, split into the Gemimi encoder, the trunk
-//! and, for a model that has them, the voice activity heads, against the step's real-time budget.
+//! Benchmark a Graphon or Graphlet export on the CPU: time per 80 ms step, split into stages,
+//! against the step's real-time budget. For Graphon the stages are the Gemimi encoder's parts,
+//! the trunk and, for a model that has them, the voice activity heads; for Graphlet the front
+//! end, the encoder, the LM and its text head.
 //!
 //! ```bash
 //! cargo run -r -p graphon --features accelerate --example bench -- \
@@ -7,10 +9,10 @@
 //! ```
 //!
 //! Each iteration runs a fresh stream over the whole file on this thread, one step at a time:
-//! encoder, then trunk. `--encoder-chunk N` encodes N steps of audio per encoder call instead,
-//! as a caller with buffered audio could; the trunk still runs one step at a time. Weights load
-//! as f32 safetensors and `--quant` / `--encoder-quant` quantize the linears at load: all of the
-//! trunk's and the encoder transformer's.
+//! encoder, then text decoder. With Graphon, `--encoder-chunk N` encodes N steps of audio per
+//! encoder call instead, as a caller with buffered audio could; the trunk still runs one step at
+//! a time. Weights load as f32 safetensors and `--quant` / `--encoder-quant` quantize the linears
+//! at load: all of the text decoder's and the encoder transformer's.
 //!
 //! Steps run back to back by default; `--realtime` paces them like live audio, one per 80 ms,
 //! which lets a phone's CPU clock down between steps as it would in an app.
@@ -21,13 +23,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use graphon::Graphon;
-use graphon::config::Config;
+use graphon::graphlet::{self, Graphlet, Timing};
+use graphon::{Arch, Graphon, config};
 use xn::{BackendQ, Tensor, WithDTypeF};
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
-    /// Export directory: config.json, model.safetensors, gemimi.safetensors.
+    /// Export directory with its config.json and weights.
     #[arg(long)]
     model: std::path::PathBuf,
 
@@ -39,7 +41,7 @@ struct Args {
     #[arg(long, default_value_t = 20.0)]
     seconds: f64,
 
-    /// Trunk weights: f32, q8_0, q4_0.
+    /// Text decoder weights: f32, q8_0, q4_0.
     #[arg(long, default_value = "f32")]
     quant: String,
 
@@ -47,7 +49,7 @@ struct Args {
     #[arg(long, default_value = "f32")]
     encoder_quant: String,
 
-    /// Steps of audio per encoder call.
+    /// Steps of audio per encoder call (Graphon only).
     #[arg(long, default_value_t = 1)]
     encoder_chunk: usize,
 
@@ -66,8 +68,27 @@ struct Args {
     warmup: usize,
 }
 
-/// What a step's time is split into, in order.
-const STAGES: [&str; 5] = ["seanet", "enc-xfmr", "latent", "trunk", "vad"];
+/// The model's config, read once to know its sample rate.
+enum Config {
+    Graphon(config::Config),
+    Graphlet(graphlet::Config),
+}
+
+/// What a run measured.
+struct Report {
+    name: &'static str,
+    load: Duration,
+    /// Steps per iteration and the audio they cover.
+    steps: usize,
+    budget: Duration,
+    flush_steps: usize,
+    /// Per measured iteration: the stream's first step, and its flush at the end.
+    first: Vec<Duration>,
+    flush: Vec<Duration>,
+    /// Per stage, every measured step's time, then the summary rows.
+    stages: Vec<(String, Vec<Duration>)>,
+    total: Vec<Duration>,
+}
 
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
@@ -77,7 +98,20 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-fn run<Q, C>(args: &Args, config: Config, pcm: &[f32]) -> Result<()>
+/// Sum per step over some stages.
+fn sum(stages: &[Vec<Duration>]) -> Vec<Duration> {
+    (0..stages[0].len()).map(|i| stages.iter().map(|t| t[i]).sum()).collect()
+}
+
+/// Wait until step `step`'s audio would have arrived, with `--realtime`.
+fn pace(args: &Args, start: Instant, budget: Duration, step: usize) {
+    if args.realtime {
+        let due = start + budget * step as u32;
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+}
+
+fn graphon<Q, C>(args: &Args, config: config::Config, pcm: &[f32]) -> Result<Report>
 where
     Q: BackendQ<B = xn::CpuDevice>,
     C: BackendQ<T = Q::T, B = Q::B>,
@@ -99,19 +133,15 @@ where
     let pcm = &pcm[..steps * frame];
     let budget = Duration::from_secs_f64(1.0 / model.config.frame_rate);
 
-    // Per stage, every measured step's time.
-    let mut times: Vec<Vec<Duration>> = vec![Vec::new(); STAGES.len()];
-    // Per measured iteration: the stream's first step, and its flush at the end.
+    let names = ["seanet", "enc-xfmr", "latent", "trunk", "vad"];
+    let mut times: Vec<Vec<Duration>> = vec![Vec::new(); names.len()];
     let (mut first, mut flush) = (Vec::new(), Vec::new());
     for iter in 0..args.warmup + args.iters {
         let mut stream = model.stream()?;
         let measured = iter >= args.warmup;
         let start = Instant::now();
         for (c, samples) in pcm.chunks_exact(chunk).enumerate() {
-            if args.realtime {
-                let due = start + budget * (c * args.encoder_chunk) as u32;
-                std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            }
+            pace(args, start, budget, c * args.encoder_chunk);
             let first_step = Instant::now();
             let data = samples.iter().map(|&s| Q::T::from_f32(s)).collect();
             let t0 = Instant::now();
@@ -154,19 +184,95 @@ where
         }
     }
 
+    let total = sum(&times);
+    let encoder = sum(&times[..3]);
+    let mut stages: Vec<(String, Vec<Duration>)> = names
+        .iter()
+        .map(|s| s.to_string())
+        .zip(times)
+        .filter(|(name, _)| name != "vad" || model.vad.is_some())
+        .collect();
+    stages.push(("encoder".to_string(), encoder));
+    let flush_steps = model.config.flush_steps();
+    Ok(Report { name: "graphon", load, steps, budget, flush_steps, first, flush, stages, total })
+}
+
+fn graphlet<Q, C>(args: &Args, config: graphlet::Config, pcm: &[f32]) -> Result<Report>
+where
+    Q: BackendQ<B = xn::CpuDevice>,
+    C: BackendQ<T = Q::T, B = Q::B>,
+{
+    if args.encoder_chunk != 1 {
+        bail!("--encoder-chunk: Graphlet encodes the audio as it arrives");
+    }
+    let start = Instant::now();
+    let model =
+        Graphlet::<Q, C>::load_files(config, &args.model.join("model.safetensors"), xn::CPU)?;
+    let load = start.elapsed();
+    let frame = model.config.frame_size();
+    if pcm.len() < 2 * frame {
+        bail!("{} samples of audio is less than two steps' {}", pcm.len(), 2 * frame);
+    }
+    let budget = Duration::from_secs_f64(1.0 / model.config.frame_rate);
+
+    let names = ["frontend", "encoder", "lm", "head"];
+    let mut times: Vec<Vec<Duration>> = vec![Vec::new(); names.len()];
+    let (mut first, mut flush) = (Vec::new(), Vec::new());
+    for iter in 0..args.warmup + args.iters {
+        let mut stream = model.stream()?;
+        let measured = iter >= args.warmup;
+        let start = Instant::now();
+        let mut stepped = false;
+        for (c, samples) in pcm.chunks_exact(frame).enumerate() {
+            pace(args, start, budget, c);
+            let mut t = Timing::default();
+            let step = Instant::now();
+            stream.encode(samples, &mut t)?;
+            let mut ran = 0;
+            while stream.step(&mut t)?.is_some() {
+                ran += 1;
+            }
+            // The front end reads one sample past a step's audio, so a step's latent frame
+            // completes with the next push: the first push runs no step.
+            if measured && ran > 0 {
+                if !stepped {
+                    first.push(step.elapsed());
+                }
+                for (stage, d) in [t.frontend, t.encoder, t.lm, t.head].into_iter().enumerate() {
+                    times[stage].push(d);
+                }
+            }
+            stepped |= ran > 0;
+        }
+        let t = Instant::now();
+        stream.flush()?;
+        if measured {
+            flush.push(t.elapsed());
+        }
+    }
+
+    // The steps each iteration timed: all but the last, which only runs in the flush.
+    let steps = times[0].len() / args.iters;
+    let total = sum(&times);
+    let stages = names.iter().map(|s| s.to_string()).zip(times).collect();
+    let flush_steps = model.config.flush_steps();
+    Ok(Report { name: "graphlet", load, steps, budget, flush_steps, first, flush, stages, total })
+}
+
+fn print(args: &Args, report: Report) {
+    let Report { name, load, steps, budget, flush_steps, first, flush, stages, total } = report;
     let audio = steps as f64 * budget.as_secs_f64();
-    let total: Vec<Duration> =
-        (0..times[0].len()).map(|i| times.iter().map(|t| t[i]).sum()).collect();
-    let encoder: Vec<Duration> =
-        (0..times[0].len()).map(|i| times[..3].iter().map(|t| t[i]).sum()).collect();
+    let chunk = if args.encoder_chunk > 1 {
+        format!(", encoder chunk {}", args.encoder_chunk)
+    } else {
+        String::new()
+    };
     println!(
-        "graphon bench: {} steps ({audio:.1} s of audio) x {} iters, {} threads, trunk {}, encoder {}, encoder chunk {}{}",
-        steps,
+        "{name} bench: {steps} steps ({audio:.1} s of audio) x {} iters, {} threads, text decoder {}, encoder {}{chunk}{}",
         args.iters,
         xn::get_num_threads(),
         args.quant,
         args.encoder_quant,
-        args.encoder_chunk,
         if args.realtime { ", real time" } else { "" }
     );
     println!("  load        {:8.1} ms", ms(load));
@@ -177,18 +283,11 @@ where
         mean(&first)
     );
     println!(
-        "  flush       {:8.1} ms   end of speech to the end of the flush: {} silent steps back to back",
+        "  flush       {:8.1} ms   end of speech to the end of the flush: {flush_steps} silent steps back to back",
         mean(&flush),
-        model.config.flush_steps()
     );
     println!("  stage          mean      p50      p90      p99      max   (ms per step)");
-    let rows = STAGES
-        .iter()
-        .map(|s| s.to_string())
-        .zip(times)
-        .filter(|(name, _)| name != "vad" || model.vad.is_some())
-        .chain([("encoder".to_string(), encoder), ("total".to_string(), total.clone())]);
-    for (name, mut xs) in rows {
+    for (name, mut xs) in stages.into_iter().chain([("total".to_string(), total.clone())]) {
         let mean = xs.iter().sum::<Duration>() / xs.len() as u32;
         xs.sort();
         println!(
@@ -209,6 +308,18 @@ where
         ms(budget),
         total.len()
     );
+}
+
+fn run<Q, C>(args: &Args, config: Config, pcm: &[f32]) -> Result<()>
+where
+    Q: BackendQ<B = xn::CpuDevice>,
+    C: BackendQ<T = Q::T, B = Q::B>,
+{
+    let report = match config {
+        Config::Graphon(config) => graphon::<Q, C>(args, config, pcm)?,
+        Config::Graphlet(config) => graphlet::<Q, C>(args, config, pcm)?,
+    };
+    print(args, report);
     Ok(())
 }
 
@@ -220,8 +331,19 @@ fn main() -> Result<()> {
     if let Some(threads) = args.threads {
         xn::set_num_threads(threads);
     }
-    let config = Config::load(&args.model.join("config.json"))?;
-    let sr = config.sample_rate;
+    let path = args.model.join("config.json");
+    let (config, sr) = match Arch::of(&args.model)? {
+        Arch::Graphon => {
+            let config = config::Config::load(&path)?;
+            let sr = config.sample_rate;
+            (Config::Graphon(config), sr)
+        }
+        Arch::Graphlet => {
+            let config = graphlet::Config::load(&path)?;
+            let sr = config.sample_rate();
+            (Config::Graphlet(config), sr)
+        }
+    };
     let pcm = match &args.audio {
         Some(path) => ptts::audio::load_mono_at(path, sr as u32)?,
         None => (0..(args.seconds * sr as f64) as usize)
