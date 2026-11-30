@@ -23,7 +23,6 @@ mod lm;
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
 
 use encoder::{Encoder, EncoderState};
 use lm::{Lm, LmState};
@@ -223,19 +222,6 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
     }
 }
 
-/// Time spent in each stage, added up over calls, for benchmarks.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Timing {
-    /// Log-mel features, the strided convolutions and the projection.
-    pub frontend: Duration,
-    /// The Conformer.
-    pub encoder: Duration,
-    /// The LM's runs.
-    pub lm: Duration,
-    /// The text head.
-    pub head: Duration,
-}
-
 /// One stream of audio, driven through [`crate::SpeechStream`]: `push` takes samples as they
 /// arrive and runs a step for every latent frame they complete; [`Stream::encode`] and
 /// [`Stream::step`] are its two halves.
@@ -253,14 +239,12 @@ pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
 
 impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
     /// Run the encoder over new samples and queue the latent frames they complete.
-    pub fn encode(&mut self, pcm: &[f32], timing: &mut Timing) -> Result<()> {
+    pub fn encode(&mut self, pcm: &[f32]) -> Result<()> {
         self.pushed += pcm.len();
         let encoder = &self.model.encoder;
-        let start = Instant::now();
-        let x = encoder.frontend.push(&mut self.encoder.frontend, pcm)?;
-        timing.frontend += start.elapsed();
-        let Some(x) = x else { return Ok(()) };
-        let start = Instant::now();
+        let Some(x) = encoder.frontend.push(&mut self.encoder.frontend, pcm)? else {
+            return Ok(());
+        };
         let y = host(&encoder.layers(&x, &mut self.encoder)?)?;
         let (dims, stack) = (encoder.cfg.output_dims, encoder.cfg.stack);
         self.stacking.extend(y.chunks(dims).map(|c| c.to_vec()));
@@ -268,22 +252,17 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
             let frame: Vec<f32> = self.stacking.drain(..stack).flatten().collect();
             self.latents.push_back(device(frame, (1, 1, dims * stack), &self.model.device)?);
         }
-        timing.encoder += start.elapsed();
         Ok(())
     }
 
     /// One step on the oldest queued latent frame: its text token, or `None` when none is
     /// queued.
-    pub fn step(&mut self, timing: &mut Timing) -> Result<Option<u32>> {
+    pub fn step(&mut self) -> Result<Option<u32>> {
         let Some(latent) = self.latents.pop_front() else { return Ok(None) };
         let lm = &self.model.lm;
-        let start = Instant::now();
         let x = lm.io.input(self.lm.prev_token, self.lm.step, &latent)?;
         let x = lm.runs(&x, &mut self.lm)?;
-        timing.lm += start.elapsed();
-        let start = Instant::now();
         let token = crate::decoder::argmax(&host(&lm.io.head(&x)?)?) as u32;
-        timing.head += start.elapsed();
         self.lm.prev_token = token;
         Ok(Some(token))
     }
@@ -299,10 +278,9 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> crate::SpeechStream for Strea
     }
 
     fn push(&mut self, pcm: &[f32]) -> Result<Vec<u32>> {
-        let mut timing = Timing::default();
-        self.encode(pcm, &mut timing)?;
+        self.encode(pcm)?;
         let mut tokens = Vec::with_capacity(self.latents.len());
-        while let Some(token) = self.step(&mut timing)? {
+        while let Some(token) = self.step()? {
             tokens.push(token);
         }
         Ok(tokens)

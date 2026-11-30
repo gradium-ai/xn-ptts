@@ -32,18 +32,9 @@ struct Args {
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Print every step's token id.
-    #[arg(long)]
-    tokens: bool,
-
     /// Steps of silence fed after the audio for the last words, instead of the stream's default.
     #[arg(long)]
     flush_steps: Option<usize>,
-
-    /// Also write each file's audio, as the model reads it, to `<dir>/<stem>.f32`: raw
-    /// little-endian f32 at the model's sample rate.
-    #[arg(long)]
-    save_pcm: Option<std::path::PathBuf>,
 
     /// Write each file's voice activity to `<dir>/<stem>.tsv`, one row per step: the step, the
     /// seconds of audio read so far, the token, then for each of the model's windows the
@@ -62,7 +53,7 @@ fn files<S: SpeechStream>(
     mut stream: impl FnMut() -> xn::Result<S>,
 ) -> Result<()> {
     let pieces = Pieces::load(&args.model.join("tokenizer.json"))?;
-    for dir in [&args.save_pcm, &args.vad].into_iter().flatten() {
+    if let Some(dir) = &args.vad {
         std::fs::create_dir_all(dir)?;
     }
     for file in args.files.iter() {
@@ -70,11 +61,6 @@ fn files<S: SpeechStream>(
         let (sample_rate, frame) = (stream.sample_rate(), stream.frame_size());
         let flush = args.flush_steps.unwrap_or(stream.default_flush_steps());
         let pcm = ptts::audio::load_mono_at(file, sample_rate as u32)?;
-        if let Some(dir) = &args.save_pcm {
-            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-            let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
-            std::fs::write(dir.join(format!("{stem}.f32")), bytes)?;
-        }
         // The audio, its last frame padded, then the flush's silence, one step at a time.
         let mut padded = pcm;
         padded.resize((padded.len().div_ceil(frame) + flush) * frame, 0.0);
@@ -98,9 +84,6 @@ fn files<S: SpeechStream>(
         if let Some(dir) = &args.vad {
             let stem = file.file_stem().unwrap_or_default().to_string_lossy();
             std::fs::write(dir.join(format!("{stem}.tsv")), rows)?;
-        }
-        if args.tokens {
-            println!("{tokens:?}");
         }
         let text: Vec<u32> = tokens.into_iter().filter(|&t| stream.is_text(t)).collect();
         println!("{}\t{}", file.display(), pieces.decode(&text)?.trim());
