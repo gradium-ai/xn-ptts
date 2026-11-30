@@ -7,6 +7,12 @@ enum Kind {
     Normal,
     Byte,
     Control,
+    /// Decoded like a normal piece.
+    #[serde(rename = "user_defined")]
+    UserDefined,
+    /// The unknown piece and unused ones decode to nothing, like control pieces.
+    Unknown,
+    Unused,
 }
 
 #[derive(serde::Deserialize)]
@@ -46,15 +52,18 @@ impl ptts::Tokenizer for Pieces {
                 xn::bail!("token {t} is out of the {}-piece vocabulary", self.pieces.len())
             };
             match p.kind {
-                Kind::Normal => {
+                Kind::Normal | Kind::UserDefined => {
                     bytes.extend_from_slice(p.piece.replace('\u{2581}', " ").as_bytes())
                 }
                 // `<0xAB>`
-                Kind::Byte => match u8::from_str_radix(&p.piece[3..p.piece.len() - 1], 16) {
-                    Ok(b) => bytes.push(b),
-                    Err(_) => xn::bail!("malformed byte piece {:?}", p.piece),
-                },
-                Kind::Control => {}
+                Kind::Byte => {
+                    let hex = p.piece.strip_prefix("<0x").and_then(|h| h.strip_suffix('>'));
+                    match hex.map(|h| u8::from_str_radix(h, 16)) {
+                        Some(Ok(b)) => bytes.push(b),
+                        _ => xn::bail!("malformed byte piece {:?}", p.piece),
+                    }
+                }
+                Kind::Control | Kind::Unknown | Kind::Unused => {}
             }
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())

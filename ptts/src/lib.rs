@@ -81,6 +81,8 @@ pub mod audio;
 pub mod checkpoint;
 pub mod comp;
 mod conditioners;
+// Public for the graphon crate, which reuses the SEANet encoder; not a stable API.
+#[doc(hidden)]
 pub mod conv;
 mod dummy_quantizer;
 pub mod error;
@@ -96,6 +98,8 @@ pub mod preprocess;
 mod q8;
 mod resample;
 mod rope;
+// Public for the graphon crate, as `conv` is; not a stable API.
+#[doc(hidden)]
 pub mod seanet;
 mod step_graph;
 // Not on wasm: `Synth` runs the flow LM and the Mimi decoder on two `std::thread`s, and

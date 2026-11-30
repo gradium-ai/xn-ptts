@@ -72,7 +72,8 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
     }
 }
 
-/// One stream of audio. Push samples as they arrive; each whole step's worth runs at once.
+/// One stream of audio. Push samples as they arrive; each whole step's worth runs at once. After
+/// an error the stream's state is undefined: start a new one.
 pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
     model: &'a Graphon<Q, C>,
     pub gemimi: GemimiState<Q::T, Q::B>,

@@ -50,6 +50,9 @@ fn transcribe<Q: xn::BackendQ>(args: &Args, device: Q::B) -> Result<()> {
     let model = Graphon::<Q>::load(&args.model, device)?;
     let pieces = Pieces::load(&args.model.join("tokenizer.json"))?;
     let sample_rate = model.config.sample_rate as u32;
+    if let Some(dir) = &args.save_pcm {
+        std::fs::create_dir_all(dir)?;
+    }
     for file in args.files.iter() {
         let pcm = ptts::audio::load_mono_at(file, sample_rate)?;
         if let Some(dir) = &args.save_pcm {

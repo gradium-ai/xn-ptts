@@ -35,9 +35,10 @@ fn encoder_transformer_matches_ptts() -> xn::Result<()> {
     let mut state = gemimi.init_state(1)?;
     let mut ref_state = reference.init_state(1, 0)?;
     let frame = gemimi.frame_size();
-    // Two transformer frames per step: 80 steps run well past the attention window.
+    // Run past the attention window twice, so the ring buffer wraps.
+    let steps = 2 * cfg.transformer_context.div_ceil(cfg.latent_stack);
     let mut worst = 0f32;
-    for step in 0..80 {
+    for step in 0..steps {
         let pcm = (0..frame)
             .map(|i| {
                 let n = step * frame + i;
