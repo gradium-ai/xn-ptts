@@ -31,7 +31,8 @@ pub(crate) fn argmax(xs: &[f32]) -> usize {
 const FFN_ALIGN: usize = 32;
 
 /// A pre-norm decoder layer with Qwen3's attention (RMSNorm on queries and keys before rope, rope
-/// rotating halves rather than pairs) and a SiLU-gated FFN.
+/// rotating halves rather than pairs) and a SiLU-gated FFN. Keys and values have as many heads as
+/// queries: grouped-query attention is not supported.
 pub(crate) struct Layer<Q: BackendQ> {
     norm1: RmsNorm<Q::T, Q::B>,
     in_proj: Q::LinearQ,
