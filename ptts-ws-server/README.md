@@ -94,3 +94,7 @@ Server to client:
 A word arrives as `text` `delay_in_frames` frames after it was spoken, so when the speaker stops, their last words are still inside the model. `flush` gets them out by running that delay and `additional_flush_frames` more on silence through the stream, then answers `flushed`. The silence is the server's, not the client's: its frames get no `step`, and every `step_idx`, `total_duration_s`, `start_s` and `stop_s` leaves it out, so they keep counting the client's audio only. A voice agent flushes when the voice activity says the speaker has stopped, and ends the turn on `flushed`. `end_of_stream` runs the same silence, then answers `end_of_stream` and closes.
 
 Inference runs on a blocking thread per session. Audio arriving faster than the model consumes it is held in a bounded queue, after which the server stops reading the socket, so a client streaming a file faster than real time is slowed to the model's speed.
+
+## Voice agents
+
+[`examples/livekit`](examples/livekit/README.md) is a LiveKit voice agent on this server, through the Gradium plugin: speech and recognition on this machine, with a local LLM.
