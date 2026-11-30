@@ -236,8 +236,9 @@ pub struct Timing {
     pub head: Duration,
 }
 
-/// One stream of audio. [`Stream::push`] takes samples as they arrive and runs a step for every
-/// latent frame they complete; [`Stream::encode`] and [`Stream::step`] are its two halves.
+/// One stream of audio, driven through [`crate::SpeechStream`]: `push` takes samples as they
+/// arrive and runs a step for every latent frame they complete; [`Stream::encode`] and
+/// [`Stream::step`] are its two halves.
 pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
     model: &'a Graphlet<Q, C>,
     encoder: EncoderState,
@@ -251,18 +252,6 @@ pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
 }
 
 impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
-    /// Feed samples at [`Config::sample_rate`]; returns the text tokens of the steps that ran,
-    /// padding included.
-    pub fn push(&mut self, pcm: &[f32]) -> Result<Vec<u32>> {
-        let mut timing = Timing::default();
-        self.encode(pcm, &mut timing)?;
-        let mut tokens = Vec::with_capacity(self.latents.len());
-        while let Some(token) = self.step(&mut timing)? {
-            tokens.push(token);
-        }
-        Ok(tokens)
-    }
-
     /// Run the encoder over new samples and queue the latent frames they complete.
     pub fn encode(&mut self, pcm: &[f32], timing: &mut Timing) -> Result<()> {
         self.pushed += pcm.len();
@@ -298,24 +287,39 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
         self.lm.prev_token = token;
         Ok(Some(token))
     }
+}
 
-    /// End the stream: pads the last partial step, then feeds [`Config::flush_steps`] steps of
-    /// silence, enough for the last words to come out, and the one sample past them the front end
-    /// reads, so every step whose audio was pushed runs.
-    pub fn flush(&mut self) -> Result<Vec<u32>> {
-        self.flush_steps(self.model.config.flush_steps())
+impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> crate::SpeechStream for Stream<'_, Q, C> {
+    fn sample_rate(&self) -> usize {
+        self.model.config.sample_rate()
     }
 
-    /// [`Stream::flush`] with `steps` steps of silence after the last partial step.
-    pub fn flush_steps(&mut self, steps: usize) -> Result<Vec<u32>> {
+    fn frame_size(&self) -> usize {
+        self.model.config.frame_size()
+    }
+
+    fn push(&mut self, pcm: &[f32]) -> Result<Vec<u32>> {
+        let mut timing = Timing::default();
+        self.encode(pcm, &mut timing)?;
+        let mut tokens = Vec::with_capacity(self.latents.len());
+        while let Some(token) = self.step(&mut timing)? {
+            tokens.push(token);
+        }
+        Ok(tokens)
+    }
+
+    /// Also feeds the one sample past the last step that the front end reads.
+    fn flush_steps(&mut self, steps: usize) -> Result<Vec<u32>> {
         let frame = self.model.config.frame_size();
         let pad = (frame - self.pushed % frame) % frame;
         self.push(&vec![0.0; pad + steps * frame + 1])
     }
 
-    /// Whether a token is text rather than padding.
-    pub fn is_text(&self, token: u32) -> bool {
-        let text = &self.model.config.text;
-        token != text.padding_id && token != text.end_of_padding_id
+    fn default_flush_steps(&self) -> usize {
+        self.model.config.flush_steps()
+    }
+
+    fn is_text(&self, token: u32) -> bool {
+        self.model.config.text.is_text(token)
     }
 }

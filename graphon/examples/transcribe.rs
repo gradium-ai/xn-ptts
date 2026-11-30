@@ -10,7 +10,7 @@ use anyhow::Result;
 use clap::Parser;
 use graphon::graphlet::Graphlet;
 use graphon::tokenizer::Pieces;
-use graphon::{Arch, Graphon};
+use graphon::{Arch, Graphon, SpeechStream};
 use ptts::Tokenizer;
 use xn::BackendQ;
 
@@ -54,81 +54,35 @@ struct Args {
     files: Vec<std::path::PathBuf>,
 }
 
-/// What transcribing needs from either model's stream.
-trait Steps {
-    fn push(&mut self, pcm: &[f32]) -> xn::Result<Vec<u32>>;
-    fn is_text(&self, token: u32) -> bool;
-    /// Run the steps whose audio was pushed but that are still waiting, feeding no silence.
-    fn finish(&mut self) -> xn::Result<Vec<u32>>;
-    /// The voice activity heads' output after the last step; empty without them.
-    fn inactivity(&self) -> &[f32] {
-        &[]
-    }
-}
-
-impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Steps for graphon::Stream<'_, Q, C> {
-    fn push(&mut self, pcm: &[f32]) -> xn::Result<Vec<u32>> {
-        graphon::Stream::push(self, pcm)
-    }
-    fn is_text(&self, token: u32) -> bool {
-        graphon::Stream::is_text(self, token)
-    }
-    fn inactivity(&self) -> &[f32] {
-        graphon::Stream::inactivity(self)
-    }
-    fn finish(&mut self) -> xn::Result<Vec<u32>> {
-        graphon::Stream::flush_steps(self, 0)
-    }
-}
-
-impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Steps for graphon::graphlet::Stream<'_, Q, C> {
-    fn push(&mut self, pcm: &[f32]) -> xn::Result<Vec<u32>> {
-        graphon::graphlet::Stream::push(self, pcm)
-    }
-    fn is_text(&self, token: u32) -> bool {
-        graphon::graphlet::Stream::is_text(self, token)
-    }
-    fn finish(&mut self) -> xn::Result<Vec<u32>> {
-        graphon::graphlet::Stream::flush_steps(self, 0)
-    }
-}
-
-/// The model's audio format and defaults.
-struct Format {
-    sample_rate: usize,
-    frame: usize,
-    flush: usize,
-    /// The voice activity windows' column headers, when writing them.
-    windows: Option<String>,
-}
-
-fn files<S: Steps>(
+/// Transcribe every file with a fresh stream from `stream`. `windows` holds the voice activity
+/// TSV's column headers when writing them.
+fn files<S: SpeechStream>(
     args: &Args,
-    format: Format,
+    windows: Option<String>,
     mut stream: impl FnMut() -> xn::Result<S>,
 ) -> Result<()> {
     let pieces = Pieces::load(&args.model.join("tokenizer.json"))?;
-    let Format { sample_rate, frame, .. } = format;
-    let flush = args.flush_steps.unwrap_or(format.flush);
     for dir in [&args.save_pcm, &args.vad].into_iter().flatten() {
         std::fs::create_dir_all(dir)?;
     }
     for file in args.files.iter() {
+        let mut stream = stream()?;
+        let (sample_rate, frame) = (stream.sample_rate(), stream.frame_size());
+        let flush = args.flush_steps.unwrap_or(stream.default_flush_steps());
         let pcm = ptts::audio::load_mono_at(file, sample_rate as u32)?;
         if let Some(dir) = &args.save_pcm {
             let stem = file.file_stem().unwrap_or_default().to_string_lossy();
             let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
             std::fs::write(dir.join(format!("{stem}.f32")), bytes)?;
         }
-        let mut stream = stream()?;
         // The audio, its last frame padded, then the flush's silence, one step at a time.
         let mut padded = pcm;
         padded.resize((padded.len().div_ceil(frame) + flush) * frame, 0.0);
         let mut tokens = Vec::with_capacity(padded.len() / frame);
-        let mut rows = format!("step\tseconds\ttoken{}\n", format.windows.as_deref().unwrap_or(""));
+        let mut rows = format!("step\tseconds\ttoken{}\n", windows.as_deref().unwrap_or(""));
         for (c, samples) in padded.chunks(frame).enumerate() {
             for token in stream.push(samples)? {
-                if format.windows.is_some() {
+                if windows.is_some() {
                     let seconds = ((c + 1) * frame) as f64 / sample_rate as f64;
                     rows += &format!("{}\t{seconds:.2}\t{token}", tokens.len());
                     for p in stream.inactivity() {
@@ -139,8 +93,8 @@ fn files<S: Steps>(
                 tokens.push(token);
             }
         }
-        // Graphlet's front end reads one sample past a step's audio: its last step is still due.
-        tokens.extend(stream.finish()?);
+        // Any step still due: Graphlet's front end reads one sample past a step's audio.
+        tokens.extend(stream.flush_steps(0)?);
         if let Some(dir) = &args.vad {
             let stem = file.file_stem().unwrap_or_default().to_string_lossy();
             std::fs::write(dir.join(format!("{stem}.tsv")), rows)?;
@@ -167,14 +121,7 @@ fn transcribe<Q: BackendQ>(args: &Args, device: Q::B) -> Result<()> {
                 }
                 (None, _) => None,
             };
-            let config = &model.config;
-            let format = Format {
-                sample_rate: config.sample_rate,
-                frame: config.frame_size(),
-                flush: config.flush_steps(),
-                windows,
-            };
-            files(args, format, || {
+            files(args, windows, || {
                 let mut stream = model.stream()?;
                 stream.set_vad(args.vad.is_some());
                 Ok(stream)
@@ -185,14 +132,7 @@ fn transcribe<Q: BackendQ>(args: &Args, device: Q::B) -> Result<()> {
                 anyhow::bail!("--vad: {} has no voice activity heads", args.model.display())
             }
             let model = Graphlet::<Q>::load(&args.model, device)?;
-            let config = &model.config;
-            let format = Format {
-                sample_rate: config.sample_rate(),
-                frame: config.frame_size(),
-                flush: config.flush_steps(),
-                windows: None,
-            };
-            files(args, format, || model.stream())
+            files(args, None, || model.stream())
         }
     }
 }

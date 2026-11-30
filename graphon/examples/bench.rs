@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use clap::Parser;
 use graphon::graphlet::{self, Graphlet, Timing};
-use graphon::{Arch, Graphon, config};
+use graphon::{Arch, Graphon, SpeechStream, config};
 use xn::{BackendQ, Tensor, WithDTypeF};
 
 #[derive(Parser, Debug, Clone)]

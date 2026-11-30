@@ -111,8 +111,8 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
     }
 }
 
-/// One stream of audio. Push samples as they arrive; each whole step's worth runs at once. After
-/// an error the stream's state is undefined: start a new one.
+/// One stream of audio, driven through [`SpeechStream`]: push samples as they arrive, and each
+/// whole step's worth runs at once.
 pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
     model: &'a Graphon<Q, C>,
     pub gemimi: GemimiState<Q::T, Q::B>,
@@ -124,19 +124,6 @@ pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
 }
 
 impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
-    /// Feed 24 kHz mono samples; returns the text tokens of the steps that ran, padding
-    /// included.
-    pub fn push(&mut self, pcm: &[f32]) -> Result<Vec<u32>> {
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.extend_from_slice(pcm);
-        let frame = self.model.config.frame_size();
-        let whole = pending.len() / frame * frame;
-        let tokens = pending[..whole].chunks(frame).map(|c| self.step(c)).collect();
-        pending.drain(..whole);
-        self.pending = pending;
-        tokens
-    }
-
     /// One step: exactly one frame of samples in, one text token out.
     pub fn step(&mut self, frame: &[f32]) -> Result<u32> {
         let model = self.model;
@@ -155,21 +142,67 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
         self.vad = on && self.model.vad.is_some();
         self.inactivity.clear();
     }
+}
+
+/// What the streams of both models have in common, for code that runs either: [`Stream`] and
+/// [`graphlet::Stream`]. After an error a stream's state is undefined: start a new one.
+pub trait SpeechStream {
+    /// The rate of the mono audio [`SpeechStream::push`] takes.
+    fn sample_rate(&self) -> usize;
+
+    /// Audio samples per step.
+    fn frame_size(&self) -> usize;
+
+    /// Feed samples as they arrive; returns the text tokens of the steps that ran, padding
+    /// included.
+    fn push(&mut self, pcm: &[f32]) -> Result<Vec<u32>>;
+
+    /// End the stream: pads the last partial step, then feeds `steps` steps of silence and runs
+    /// every step whose audio was pushed. Call it once; start a new stream for more audio.
+    fn flush_steps(&mut self, steps: usize) -> Result<Vec<u32>>;
+
+    /// The steps of silence [`SpeechStream::flush`] feeds: the text delay and a second more,
+    /// since the model writes a word's last pieces a few steps after the delay.
+    fn default_flush_steps(&self) -> usize;
+
+    /// End the stream with enough silence for the last words to come out.
+    fn flush(&mut self) -> Result<Vec<u32>> {
+        let steps = self.default_flush_steps();
+        self.flush_steps(steps)
+    }
+
+    /// Whether a token is text rather than padding.
+    fn is_text(&self, token: u32) -> bool;
 
     /// The last step's probabilities that no speech follows within each of the model's windows
-    /// ([`vad::Vad::windows`]); empty when the heads did not run.
-    pub fn inactivity(&self) -> &[f32] {
-        &self.inactivity
+    /// ([`vad::Vad::windows`]); empty when the model has no voice activity heads or they did not
+    /// run.
+    fn inactivity(&self) -> &[f32] {
+        &[]
+    }
+}
+
+impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> SpeechStream for Stream<'_, Q, C> {
+    fn sample_rate(&self) -> usize {
+        self.model.config.sample_rate
     }
 
-    /// End the stream: pads the last partial frame, then feeds [`config::Config::flush_steps`]
-    /// steps of silence, enough for the last words to come out.
-    pub fn flush(&mut self) -> Result<Vec<u32>> {
-        self.flush_steps(self.model.config.flush_steps())
+    fn frame_size(&self) -> usize {
+        self.model.config.frame_size()
     }
 
-    /// [`Stream::flush`] with `steps` steps of silence after the last partial frame.
-    pub fn flush_steps(&mut self, steps: usize) -> Result<Vec<u32>> {
+    fn push(&mut self, pcm: &[f32]) -> Result<Vec<u32>> {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.extend_from_slice(pcm);
+        let frame = self.model.config.frame_size();
+        let whole = pending.len() / frame * frame;
+        let tokens = pending[..whole].chunks(frame).map(|c| self.step(c)).collect();
+        pending.drain(..whole);
+        self.pending = pending;
+        tokens
+    }
+
+    fn flush_steps(&mut self, steps: usize) -> Result<Vec<u32>> {
         let frame = self.model.config.frame_size();
         let pad = (frame - self.pending.len() % frame) % frame;
         let mut tail = std::mem::take(&mut self.pending);
@@ -177,9 +210,15 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
         self.push(&tail)
     }
 
-    /// Whether a token is text rather than padding.
-    pub fn is_text(&self, token: u32) -> bool {
-        let text = &self.model.config.text;
-        token != text.padding_id && token != text.end_of_padding_id
+    fn default_flush_steps(&self) -> usize {
+        self.model.config.flush_steps()
+    }
+
+    fn is_text(&self, token: u32) -> bool {
+        self.model.config.text.is_text(token)
+    }
+
+    fn inactivity(&self) -> &[f32] {
+        &self.inactivity
     }
 }

@@ -52,6 +52,13 @@ pub struct TextConfig {
     pub end_of_padding_id: u32,
 }
 
+impl TextConfig {
+    /// Whether a token is text rather than one of the two control tokens.
+    pub fn is_text(&self, token: u32) -> bool {
+        token != self.padding_id && token != self.end_of_padding_id
+    }
+}
+
 /// A decoder layer's sizes, the same keys in Graphon's `trunk` and Graphlet's `lm`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LayerConfig {
