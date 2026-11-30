@@ -39,7 +39,7 @@ struct Args {
     #[arg(long, default_value_t = 20.0)]
     seconds: f64,
 
-    /// Trunk weights: f32, q8_0, q4_0. The k-quants need widths that are multiples of 256.
+    /// Trunk weights: f32, q8_0, q4_0.
     #[arg(long, default_value = "f32")]
     quant: String,
 
@@ -93,6 +93,9 @@ where
     let frame = model.config.frame_size();
     let chunk = frame * args.encoder_chunk;
     let steps = pcm.len() / chunk * args.encoder_chunk;
+    if steps == 0 {
+        bail!("{} samples of audio is less than one encoder call's {chunk}", pcm.len());
+    }
     let pcm = &pcm[..steps * frame];
     let budget = Duration::from_secs_f64(1.0 / model.config.frame_rate);
 
@@ -164,7 +167,8 @@ where
     println!("  load        {:8.1} ms", ms(load));
     let mean = |xs: &[Duration]| ms(xs.iter().sum::<Duration>() / xs.len() as u32);
     println!(
-        "  first step  {:8.1} ms   compute on top of the model's fixed text delay",
+        "  first {:<5} {:8.1} ms   compute on top of the model's fixed text delay",
+        if args.encoder_chunk == 1 { "step" } else { "call" },
         mean(&first)
     );
     println!(
@@ -204,6 +208,9 @@ where
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.encoder_chunk == 0 || args.iters == 0 {
+        bail!("--encoder-chunk and --iters must be at least 1");
+    }
     if let Some(threads) = args.threads {
         xn::set_num_threads(threads);
     }
