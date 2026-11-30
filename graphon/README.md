@@ -59,7 +59,7 @@ for a long window passes a threshold, 0.5 to start with. `Stream::set_vad(false)
 
 `graphlet::Graphlet` is a small model on 16 kHz audio. Its encoder is a Conformer on log-mel
 features: two strided convolutions bring the 100 Hz mel frames to 25 Hz, and pairs of its output
-frames make one latent frame per 80 ms step. Its text decoder is a moshi-style transformer. Both
+frames make one latent frame per 80 ms step. Its text decoder has the trunk's layers. Both
 run a few unique blocks many times, each run with its own caches, joined by static
 hyper-connections; a `schedule` in `config.json` gives the block of each run.
 
@@ -70,9 +70,11 @@ An export is a folder of `config.json` (`lm`, `encoder` and `frontend` sections)
 The stream works as Graphon's (`push`, `flush`, `is_text`, the same control tokens and delay),
 except that the front end reads one sample past a step's audio: a step runs on the push after
 the one that completes its audio, or on the flush. `Stream::encode` and `Stream::step` are the
-two halves of `push`, for a caller that wants to time or schedule them apart. The text decoder's
-feed-forward width is padded with zero units to a multiple of 32 at load, which changes nothing
-but lets `q8_0` quantize it. Graphlet runs on the CPU only.
+two halves of `push`, for a caller that wants to time or schedule them apart. Graphlet runs on
+the CPU only.
+
+Both text decoders pad their feed-forward width with zero units to a multiple of 32 at load,
+which changes nothing but lets `q8_0` quantize any width.
 
 ## Benchmark
 
@@ -83,9 +85,9 @@ cargo run -r -p graphon --features accelerate --example bench -- \
 
 It reports the time per step of each stage (for Graphon: SEANet, encoder transformer, latent
 head, trunk, and the voice activity heads when the export has them; for Graphlet: front end,
-encoder, text decoder and text head) against the 80 ms a step has in real time, the time to flush the last words, and the real-time
-factor. With Graphon, `--encoder-chunk N` encodes N steps per encoder call, as a caller holding
-buffered audio could.
+encoder, text decoder and text head) against the 80 ms a step has in real time, the time to
+flush the last words, and the real-time factor. With Graphon, `--encoder-chunk N` encodes N
+steps per encoder call, as a caller holding buffered audio could.
 
 ## Test
 

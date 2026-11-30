@@ -3,9 +3,9 @@
 //! between the runs.
 //!
 //! 16 kHz audio becomes 100 Hz log-mel frames, two strided 3x3 convolutions bring them to 25 Hz
-//! ([`frontend`]), and the Conformer runs its schedule of blocks over each frame ([`encoder`]).
+//! (`frontend.rs`), and the Conformer runs its schedule of blocks over each frame (`encoder.rs`).
 //! Its output frames, projected, are stacked in pairs into one 12.5 Hz latent frame per 80 ms
-//! step, which the LM ([`lm`]) adds to its input, as Graphon's trunk does with Gemimi's. The
+//! step, which the LM (`lm.rs`) adds to its input, as Graphon's trunk does with Gemimi's. The
 //! text comes out as with Graphon: one token per step, `delay_steps` behind the audio.
 //!
 //! Looping: run `r` uses the weights of block `schedule[r]` but keeps its own caches. Static
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use encoder::{Encoder, EncoderState};
 use lm::{Lm, LmState};
-use xn::nn::{RmsNorm, var_builder::Path};
+use xn::nn::var_builder::Path;
 use xn::{Backend, BackendQ, Result, Tensor, WithDTypeF};
 
 /// The `config.json` of a Graphlet export.
@@ -47,10 +47,7 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
-        let json = std::fs::read_to_string(path)
-            .map_err(|e| xn::Error::msg(format!("reading {}: {e}", path.display())))?;
-        serde_json::from_str(&json)
-            .map_err(|e| xn::Error::msg(format!("parsing {}: {e}", path.display())))
+        crate::config::read_json(path)
     }
 
     /// The rate of the audio a stream takes.
@@ -74,7 +71,7 @@ impl Config {
             "encoder.stack and both schedules must not be empty"
         } else if e.hyper_streams == 0 || lm.hyper_streams == 0 {
             "hyper_streams must be at least 1"
-        } else if e.num_heads == 0 || e.hidden % e.num_heads != 0 || lm.head_dim % 2 != 0 {
+        } else if e.num_heads == 0 || e.hidden % e.num_heads != 0 || lm.layer.head_dim % 2 != 0 {
             "encoder.hidden must split into its heads and lm.head_dim must be even"
         } else if f.frame_length > f.fft_length || f.feature_size % 4 != 0 {
             "frontend.frame_length is over fft_length or feature_size is not a multiple of 4"
@@ -93,15 +90,8 @@ impl Config {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LmConfig {
-    pub dim: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub ffn_hidden: usize,
-    /// Attention window, in steps.
-    pub context: usize,
-    pub max_period: f32,
-    pub norm_eps: f32,
-    pub qk_norm_eps: f32,
+    #[serde(flatten)]
+    pub layer: crate::config::LayerConfig,
     /// The block each run uses.
     pub schedule: Vec<usize>,
     pub hyper_streams: usize,
@@ -185,16 +175,6 @@ impl<T: WithDTypeF, B: Backend> Hyper<T, B> {
     }
 }
 
-/// An RMS norm whose weight may be stored with extra unit dimensions.
-fn rms_norm<T: WithDTypeF, B: Backend>(
-    vb: &Path<B>,
-    dim: usize,
-    eps: f32,
-) -> Result<RmsNorm<T, B>> {
-    let alpha = vb.tensor::<T>("alpha", vb.shape("alpha").cloned().unwrap_or((dim,).into()))?;
-    Ok(RmsNorm::new(alpha.reshape((dim,))?, eps))
-}
-
 fn host<T: WithDTypeF, B: Backend>(x: &Tensor<T, B>) -> Result<Vec<f32>> {
     x.to::<f32>()?.to_vec()
 }
@@ -229,10 +209,6 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
         let encoder = Encoder::load(&vb, e, &config.frontend)?;
         let lm = Lm::load(&vb, &config.lm, config.text.card, e.output_dims * e.stack)?;
         Ok(Self { config, encoder, lm, device })
-    }
-
-    pub fn device(&self) -> &Q::B {
-        &self.device
     }
 
     pub fn stream(&self) -> Result<Stream<'_, Q, C>> {
@@ -307,21 +283,17 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
         Ok(())
     }
 
-    /// Latent frames queued for a step.
-    pub fn ready(&self) -> usize {
-        self.latents.len()
-    }
-
     /// One step on the oldest queued latent frame: its text token, or `None` when none is
     /// queued.
     pub fn step(&mut self, timing: &mut Timing) -> Result<Option<u32>> {
         let Some(latent) = self.latents.pop_front() else { return Ok(None) };
         let lm = &self.model.lm;
         let start = Instant::now();
-        let x = lm.runs(&lm.input(&latent, &self.lm)?, &mut self.lm)?;
+        let x = lm.io.input(self.lm.prev_token, self.lm.step, &latent)?;
+        let x = lm.runs(&x, &mut self.lm)?;
         timing.lm += start.elapsed();
         let start = Instant::now();
-        let token = argmax(&host(&lm.head(&x)?)?) as u32;
+        let token = crate::decoder::argmax(&host(&lm.io.head(&x)?)?) as u32;
         timing.head += start.elapsed();
         self.lm.prev_token = token;
         Ok(Some(token))
@@ -346,14 +318,4 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
         let text = &self.model.config.text;
         token != text.padding_id && token != text.end_of_padding_id
     }
-}
-
-fn argmax(xs: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &x) in xs.iter().enumerate() {
-        if x > xs[best] {
-            best = i;
-        }
-    }
-    best
 }

@@ -104,18 +104,13 @@ impl<Q: BackendQ> Vad<Q> {
         Ok(Self { mixer, heads, cfg: cfg.clone() })
     }
 
-    /// The trunk layers whose outputs the mixer reads, in its order.
-    pub fn layers(&self) -> &[usize] {
-        &self.cfg.layers
-    }
-
     /// The windows, in seconds, in the order of [`Vad::inactivity`]'s output.
     pub fn windows(&self) -> &[f32] {
         &self.cfg.windows
     }
 
-    /// For each window, the probability that no speech follows within it, from the outputs of
-    /// [`Vad::layers`] at one step.
+    /// For each window, the probability that no speech follows within it, from the tapped
+    /// layers' outputs at one step.
     #[tracing::instrument(name = "vad", skip_all)]
     pub fn inactivity(&self, taps: &[Tensor<Q::T, Q::B>]) -> Result<Vec<f32>> {
         let x = self.mixer.forward(taps)?;
