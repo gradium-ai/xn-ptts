@@ -143,7 +143,16 @@ where
 
 enum SessionState {
     Awaiting,
-    Ready { session: Session, text_buffer: String, stream_id: u32, encoder: Box<Encoder> },
+    Ready { session: Session, text_buffer: String, stream: Stream, encoder: Box<Encoder> },
+}
+
+/// The audio stream the text sent since the last flush is spoken on: every sentence spoken
+/// before a flush shares its id.
+#[derive(Default)]
+struct Stream {
+    id: u32,
+    /// Whether any of its text has been spoken yet.
+    started: bool,
 }
 
 async fn run_session(
@@ -210,29 +219,48 @@ async fn run_session(
                 )
                 .await?;
             }
-            (SessionState::Ready { text_buffer, .. }, TtsRequest::Text { text }) => {
+            (
+                SessionState::Ready { session, text_buffer, stream, encoder },
+                TtsRequest::Text { text },
+            ) => {
                 if !append_text(text_buffer, &text) {
                     send_error(
                         reply_tx,
                         error_codes::BAD_REQUEST,
                         format!("pending text exceeds the {MAX_INPUT_CHARS} character limit; flush first"),
                     ).await?;
+                    continue;
                 }
+                // Text often arrives a word at a time, as a language model writes it: each
+                // sentence is spoken as soon as it is complete rather than at the flush.
+                let end = match session.complete_sentences(text_buffer) {
+                    Ok(Some(end)) => end,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        send_error(
+                            reply_tx,
+                            error_codes::INTERNAL,
+                            format!("reading text failed: {e}"),
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                let sentences: String = text_buffer.drain(..end).collect();
+                speak(&app, session, &sentences, stream, encoder, reply_tx, cancel).await?;
             }
             (
-                SessionState::Ready { session, text_buffer, stream_id, encoder },
+                SessionState::Ready { session, text_buffer, stream, encoder },
                 TtsRequest::Flush { flush_id },
             ) => {
-                flush_buffer(&app, session, text_buffer, stream_id, encoder, reply_tx, cancel)
-                    .await?;
+                flush_buffer(&app, session, text_buffer, stream, encoder, reply_tx, cancel).await?;
                 let _ = reply_tx.send(TtsReply::Flushed { flush_id }).await;
             }
             (
-                SessionState::Ready { session, text_buffer, stream_id, encoder },
+                SessionState::Ready { session, text_buffer, stream, encoder },
                 TtsRequest::EndOfStream,
             ) => {
-                flush_buffer(&app, session, text_buffer, stream_id, encoder, reply_tx, cancel)
-                    .await?;
+                flush_buffer(&app, session, text_buffer, stream, encoder, reply_tx, cancel).await?;
                 let _ = reply_tx.send(TtsReply::EndOfStream).await;
                 tracing::info!("websocket stream closed by client (end of stream)");
                 return Ok(());
@@ -243,25 +271,42 @@ async fn run_session(
     Ok(())
 }
 
+/// Speak the rest of the text and end its stream: the next text starts a new one.
 async fn flush_buffer(
     app: &AppState,
     session: &Session,
     text_buffer: &mut String,
-    stream_id: &mut u32,
+    stream: &mut Stream,
     encoder: &mut Encoder,
     reply_tx: &mpsc::Sender<TtsReply>,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    if text_buffer.is_empty() {
+    let text = std::mem::take(text_buffer);
+    speak(app, session, &text, stream, encoder, reply_tx, cancel).await?;
+    if stream.started {
+        *stream = Stream { id: stream.id.saturating_add(1), started: false };
+    }
+    Ok(())
+}
+
+/// Speak `text` on the current stream. A failure is reported to the client, and the session
+/// goes on.
+async fn speak(
+    app: &AppState,
+    session: &Session,
+    text: &str,
+    stream: &mut Stream,
+    encoder: &mut Encoder,
+    reply_tx: &mpsc::Sender<TtsReply>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    if text.is_empty() {
         return Ok(());
     }
-    let stream_id_now = *stream_id;
-    *stream_id = stream_id.saturating_add(1);
-    let text = std::mem::take(text_buffer);
-    if let Err(e) =
-        generate_one(app, session, &text, stream_id_now, encoder, reply_tx, cancel).await
-    {
-        tracing::warn!(error = %e, stream_id = stream_id_now, "generation failed");
+    stream.started = true;
+    let stream_id = stream.id;
+    if let Err(e) = generate_one(app, session, text, stream_id, encoder, reply_tx, cancel).await {
+        tracing::warn!(error = %e, stream_id, "generation failed");
         // Text the session cannot speak, such as one enormous word its KV budget
         // cannot hold even once cut, is the request's fault, not the server's.
         let code = match e.downcast_ref::<ptts::Error>() {
@@ -366,7 +411,7 @@ async fn handle_setup(
     Ok(Some(SessionState::Ready {
         session,
         text_buffer: String::new(),
-        stream_id: 0,
+        stream: Stream::default(),
         encoder: Box::new(encoder),
     }))
 }
@@ -525,6 +570,79 @@ mod tests {
         assert_eq!(resolve(Some("default"), None).unwrap(), "Zoey");
         assert_eq!(resolve(None, Some("nope")).unwrap_err(), "unknown voice_id 'nope'");
         assert_eq!(resolve(Some("Nope"), None).unwrap_err(), "unknown voice 'Nope'");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PTTS_TEST_MODEL pointing to a q8 checkpoint"]
+    async fn a_sentence_is_spoken_as_soon_as_it_is_complete() {
+        use ptts::synth::{DeviceKind, Quant};
+        let path = std::env::var("PTTS_TEST_MODEL").expect("set PTTS_TEST_MODEL");
+        let app = crate::model::load_ptts(
+            &path,
+            None,
+            None,
+            DeviceKind::Cpu,
+            Quant::Q80,
+            0.3,
+            7,
+            1024,
+            "en".parse().unwrap(),
+            &[],
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+        let router = axum::Router::new()
+            .route("/speech/tts", axum::routing::any(ws_handler))
+            .with_state(app.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/speech/tts", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        type Socket = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+        async fn send(ws: &mut Socket, msg: serde_json::Value) {
+            ws.send(tungstenite::Message::Text(msg.to_string().into())).await.unwrap();
+        }
+        async fn next(ws: &mut Socket) -> serde_json::Value {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(30), ws.next());
+            let msg = msg.await.unwrap().unwrap().unwrap().into_text().unwrap();
+            serde_json::from_str(&msg).unwrap()
+        }
+        send(&mut ws, serde_json::json!({"type": "setup", "output_format": "pcm"})).await;
+        for word in ["Hello ", "there. ", "How ", "are"] {
+            send(&mut ws, serde_json::json!({"type": "text", "text": word})).await;
+        }
+        assert_eq!(next(&mut ws).await["type"], "ready");
+        // The first sentence comes out with no flush, the rest waits for one.
+        let first = next(&mut ws).await;
+        assert_eq!((first["type"].as_str(), first["stream_id"].as_u64()), (Some("audio"), Some(0)));
+        for msg in [
+            serde_json::json!({"type": "text", "text": " you?"}),
+            serde_json::json!({"type": "flush", "flush_id": 3}),
+            serde_json::json!({"type": "text", "text": "Fine."}),
+            serde_json::json!({"type": "end_of_stream"}),
+        ] {
+            send(&mut ws, msg).await;
+        }
+        let (mut stream_ids, mut flushed) = (vec![], false);
+        loop {
+            let msg = next(&mut ws).await;
+            match msg["type"].as_str().unwrap() {
+                "audio" => stream_ids.push((flushed, msg["stream_id"].as_u64().unwrap())),
+                "flushed" => {
+                    assert_eq!(msg["flush_id"], 3);
+                    flushed = true;
+                }
+                "end_of_stream" => break,
+                other => panic!("unexpected {other}: {msg}"),
+            }
+        }
+        // Every sentence before the flush is on its stream, and the text after it on the next.
+        assert!(stream_ids.contains(&(false, 0)) && stream_ids.contains(&(true, 1)));
+        assert!(stream_ids.iter().all(|&(flushed, id)| id == flushed as u64));
+        server.abort();
     }
 
     #[tokio::test]
