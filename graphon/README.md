@@ -49,9 +49,10 @@ has voice activity heads.
 
 A checkpoint trained with voice activity heads (`vad` in its `config.json`) also gives, after
 every step, the probability that the speaker stays silent for each of a few windows:
-`SpeechStream::inactivity`, in the order of `Vad::windows`. The heads read a mix of some trunk layers'
-outputs and leave the text alone. As in the serving API, a turn has ended when the probability
-for a long window passes a threshold, 0.5 to start with. `Stream::set_vad(false)` skips them.
+`SpeechStream::inactivity`, in the order of `Vad::windows`. The heads read a mix of some trunk
+layers' outputs and leave the text alone. As in the serving API, a turn has ended when the
+probability for a long window passes a threshold, 0.5 to start with. `Stream::set_vad(false)`
+skips them.
 
 `transcribe --vad <dir>` writes each file's probabilities, one row per step, to
 `<dir>/<stem>.tsv`.

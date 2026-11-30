@@ -158,7 +158,7 @@ pub trait SpeechStream {
     fn push(&mut self, pcm: &[f32]) -> Result<Vec<u32>>;
 
     /// End the stream: pads the last partial step, then feeds `steps` steps of silence and runs
-    /// every step whose audio was pushed.
+    /// every step whose audio was pushed. Call it once; start a new stream for more audio.
     fn flush_steps(&mut self, steps: usize) -> Result<Vec<u32>>;
 
     /// The steps of silence [`SpeechStream::flush`] feeds: the text delay and a second more,
