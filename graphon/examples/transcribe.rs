@@ -58,6 +58,8 @@ struct Args {
 trait Steps {
     fn push(&mut self, pcm: &[f32]) -> xn::Result<Vec<u32>>;
     fn is_text(&self, token: u32) -> bool;
+    /// Run the steps whose audio was pushed but that are still waiting, feeding no silence.
+    fn finish(&mut self) -> xn::Result<Vec<u32>>;
     /// The voice activity heads' output after the last step; empty without them.
     fn inactivity(&self) -> &[f32] {
         &[]
@@ -74,6 +76,9 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Steps for graphon::Stream<'_,
     fn inactivity(&self) -> &[f32] {
         graphon::Stream::inactivity(self)
     }
+    fn finish(&mut self) -> xn::Result<Vec<u32>> {
+        graphon::Stream::flush_steps(self, 0)
+    }
 }
 
 impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Steps for graphon::graphlet::Stream<'_, Q, C> {
@@ -82,6 +87,9 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Steps for graphon::graphlet::
     }
     fn is_text(&self, token: u32) -> bool {
         graphon::graphlet::Stream::is_text(self, token)
+    }
+    fn finish(&mut self) -> xn::Result<Vec<u32>> {
+        graphon::graphlet::Stream::flush_steps(self, 0)
     }
 }
 
@@ -131,6 +139,8 @@ fn files<S: Steps>(
                 tokens.push(token);
             }
         }
+        // Graphlet's front end reads one sample past a step's audio: its last step is still due.
+        tokens.extend(stream.finish()?);
         if let Some(dir) = &args.vad {
             let stem = file.file_stem().unwrap_or_default().to_string_lossy();
             std::fs::write(dir.join(format!("{stem}.tsv")), rows)?;

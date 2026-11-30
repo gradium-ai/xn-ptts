@@ -63,6 +63,27 @@ impl Config {
         (self.sample_rate() as f64 / self.frame_rate).round() as usize
     }
 
+    /// Values the code cannot run with, which would otherwise panic or hang later.
+    fn validate(&self) -> Result<()> {
+        let (e, f, lm) = (&self.encoder, &self.frontend, &self.lm);
+        let bad = if e.context_left < 2 {
+            "encoder.context_left is below 2"
+        } else if e.subsampling_channels.len() != 2 {
+            "encoder.subsampling_channels needs two entries"
+        } else if e.stack == 0 || e.schedule.is_empty() || lm.schedule.is_empty() {
+            "encoder.stack and both schedules must not be empty"
+        } else if e.hyper_streams == 0 || lm.hyper_streams == 0 {
+            "hyper_streams must be at least 1"
+        } else if e.num_heads == 0 || e.hidden % e.num_heads != 0 || lm.head_dim % 2 != 0 {
+            "encoder.hidden must split into its heads and lm.head_dim must be even"
+        } else if f.frame_length > f.fft_length || f.feature_size % 4 != 0 {
+            "frontend.frame_length is over fft_length or feature_size is not a multiple of 4"
+        } else {
+            return Ok(());
+        };
+        xn::bail!("graphlet config: {bad}")
+    }
+
     /// Steps of silence a stream needs at its end for its last words to come out, as for
     /// Graphon ([`crate::config::Config::flush_steps`]).
     pub fn flush_steps(&self) -> usize {
@@ -202,6 +223,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
     }
 
     pub fn load_files(config: Config, model: &std::path::Path, device: Q::B) -> Result<Self> {
+        config.validate()?;
         let vb = xn::nn::VB::load(&[model], device.clone())?.root();
         let e = &config.encoder;
         let encoder = Encoder::load(&vb, e, &config.frontend)?;
@@ -306,7 +328,8 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
     }
 
     /// End the stream: pads the last partial step, then feeds [`Config::flush_steps`] steps of
-    /// silence, enough for the last words to come out.
+    /// silence, enough for the last words to come out, and the one sample past them the front end
+    /// reads, so every step whose audio was pushed runs.
     pub fn flush(&mut self) -> Result<Vec<u32>> {
         self.flush_steps(self.model.config.flush_steps())
     }
@@ -315,7 +338,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
     pub fn flush_steps(&mut self, steps: usize) -> Result<Vec<u32>> {
         let frame = self.model.config.frame_size();
         let pad = (frame - self.pushed % frame) % frame;
-        self.push(&vec![0.0; pad + steps * frame])
+        self.push(&vec![0.0; pad + steps * frame + 1])
     }
 
     /// Whether a token is text rather than padding.

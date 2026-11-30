@@ -210,7 +210,9 @@ where
         Graphlet::<Q, C>::load_files(config, &args.model.join("model.safetensors"), xn::CPU)?;
     let load = start.elapsed();
     let frame = model.config.frame_size();
-    let steps = pcm.len() / frame;
+    if pcm.len() < 2 * frame {
+        bail!("{} samples of audio is less than two steps' {}", pcm.len(), 2 * frame);
+    }
     let budget = Duration::from_secs_f64(1.0 / model.config.frame_rate);
 
     let names = ["frontend", "encoder", "lm", "head"];
@@ -249,6 +251,8 @@ where
         }
     }
 
+    // The steps each iteration timed: all but the last, which only runs in the flush.
+    let steps = times[0].len() / args.iters;
     let total = sum(&times);
     let stages = names.iter().map(|s| s.to_string()).zip(times).collect();
     let flush_steps = model.config.flush_steps();
