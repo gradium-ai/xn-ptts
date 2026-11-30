@@ -32,9 +32,10 @@ cargo run -r -p graphon --features accelerate --example transcribe -- \
 
 ## The token stream
 
-`Stream::push` takes audio and returns one token per complete 80 ms step; `Stream::flush` feeds
-the silence that brings out the last words. Besides text pieces the stream holds two control
-tokens (`Stream::is_text` is false for both):
+Both models' streams implement `SpeechStream`, for code that runs either. `push` takes audio
+and returns one token per complete 80 ms step; `flush` feeds the silence that brings out the
+last words. Besides text pieces the stream holds two control tokens (`is_text` is false for
+both):
 
 - `text.padding_id`: nothing new this step.
 - `text.end_of_padding_id`: a word starts; its pieces follow.
@@ -48,7 +49,7 @@ has voice activity heads.
 
 A checkpoint trained with voice activity heads (`vad` in its `config.json`) also gives, after
 every step, the probability that the speaker stays silent for each of a few windows:
-`Stream::inactivity`, in the order of `Vad::windows`. The heads read a mix of some trunk layers'
+`SpeechStream::inactivity`, in the order of `Vad::windows`. The heads read a mix of some trunk layers'
 outputs and leave the text alone. As in the serving API, a turn has ended when the probability
 for a long window passes a threshold, 0.5 to start with. `Stream::set_vad(false)` skips them.
 
@@ -67,7 +68,7 @@ An export is a folder of `config.json` (`lm`, `encoder` and `frontend` sections)
 `model.safetensors` (everything, the front end's window and mel filters included) and
 `tokenizer.json`. As with Graphon, the conditions are fixed at export.
 
-The stream works as Graphon's (`push`, `flush`, `is_text`, the same control tokens and delay),
+The stream works as Graphon's (the same `SpeechStream`, control tokens and delay),
 except that the front end reads one sample past a step's audio: a step runs on the push after
 the one that completes its audio, or on the flush. `Stream::encode` and `Stream::step` are the
 two halves of `push`, for a caller that wants to time or schedule them apart. Graphlet runs on
