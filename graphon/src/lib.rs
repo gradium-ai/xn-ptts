@@ -21,6 +21,7 @@ pub mod quantize;
 pub mod tokenizer;
 pub mod trunk;
 pub mod vad;
+pub mod words;
 
 use checkpoint::Checkpoint;
 use config::Config;

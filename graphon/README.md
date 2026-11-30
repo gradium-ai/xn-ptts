@@ -69,6 +69,11 @@ is `(step - delay_steps) * 80 ms`. Words have no end marker, and the model has n
 token: a run of padding after the last word is the only sign of silence, unless the checkpoint
 has voice activity heads.
 
+`words::Words` reads the stream one token per step and returns each word once it is closed (by
+the next marker, by padding, or by `Words::close` at the end), with the step of its marker and of
+its close. The model writes a word's pieces as it is spoken, so `end_step - delay_steps` is about
+where the word ends. A marker sometimes covers a few short words.
+
 ## End of turn
 
 A checkpoint trained with voice activity heads (`vad` in its `config.json`) also gives, after
