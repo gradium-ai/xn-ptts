@@ -52,19 +52,26 @@ pub struct TextConfig {
     pub end_of_padding_id: u32,
 }
 
+/// A decoder layer's sizes, the same keys in Graphon's `trunk` and Graphlet's `lm`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct TrunkConfig {
+pub struct LayerConfig {
     pub dim: usize,
     pub num_heads: usize,
-    pub num_kv_heads: usize,
     pub head_dim: usize,
-    pub num_layers: usize,
     pub ffn_hidden: usize,
     /// Attention window, in steps.
     pub context: usize,
     pub max_period: f32,
     pub norm_eps: f32,
     pub qk_norm_eps: f32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TrunkConfig {
+    #[serde(flatten)]
+    pub layer: LayerConfig,
+    pub num_kv_heads: usize,
+    pub num_layers: usize,
     #[serde(default)]
     pub text_emb_low_rank: Option<usize>,
 }

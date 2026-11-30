@@ -104,11 +104,6 @@ impl<Q: BackendQ> Vad<Q> {
         Ok(Self { mixer, heads, cfg: cfg.clone() })
     }
 
-    /// The trunk layers whose outputs the mixer reads, in its order.
-    pub fn layers(&self) -> &[usize] {
-        &self.cfg.layers
-    }
-
     /// The windows, in seconds, in the order of [`Vad::inactivity`]'s output.
     pub fn windows(&self) -> &[f32] {
         &self.cfg.windows

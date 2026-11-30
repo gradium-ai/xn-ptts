@@ -3,6 +3,7 @@
 //! layers many times, with hyper-connections between the runs.
 
 use crate::attention::RingKv;
+use crate::config::LayerConfig;
 use xn::nn::{Embedding, LayerNorm, Linear, RmsNorm, var_builder::Path};
 use xn::{Backend, BackendQ, ModuleT, Result, Tensor, WithDTypeF};
 
@@ -24,16 +25,6 @@ pub(crate) fn argmax(xs: &[f32]) -> usize {
         }
     }
     best
-}
-
-/// The sizes of a [`Layer`].
-pub(crate) struct LayerConfig {
-    pub dim: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub ffn_hidden: usize,
-    pub norm_eps: f32,
-    pub qk_norm_eps: f32,
 }
 
 /// FFN widths are padded to this: q8_0 and q4_0 quantize blocks of 32 along a linear's input.
@@ -128,12 +119,12 @@ impl<Q: BackendQ> TextIo<Q> {
     /// frames, and a text table `low_rank` wide when it has one.
     pub(crate) fn load(
         vb: &Path<Q::B>,
-        dim: usize,
+        cfg: &LayerConfig,
         card: usize,
         latent: usize,
         low_rank: Option<usize>,
-        norm_eps: f32,
     ) -> Result<Self> {
+        let dim = cfg.dim;
         let text_emb = Embedding::load(vb.pp("text_emb"), card + 1, low_rank.unwrap_or(dim))?;
         let text_emb_proj = match low_rank {
             Some(rank) => Some(Q::linear_load(vb.pp("text_emb").pp("low_rank"), rank, dim)?),
@@ -147,7 +138,7 @@ impl<Q: BackendQ> TextIo<Q> {
             cond_norm: LayerNorm::load(cond.pp("output_norm"), dim, 1e-5)?,
             initial_audio: vb.tensor("initial_audio_embedding", (dim,))?.reshape((1, 1, dim))?,
             condition_sum: vb.tensor("condition_sum", (dim,))?.reshape((1, 1, dim))?,
-            out_norm: rms_norm(&vb.pp("out_norm"), dim, norm_eps)?,
+            out_norm: rms_norm(&vb.pp("out_norm"), dim, cfg.norm_eps)?,
             text_linear: Q::linear_load(vb.pp("text_linear"), dim, card)?,
         })
     }

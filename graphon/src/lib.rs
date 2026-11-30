@@ -83,7 +83,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         let vad = match &config.vad {
             Some(cfg) => {
                 trunk.set_taps(&cfg.layers)?;
-                Some(Vad::load(&vb, cfg, config.trunk.dim)?)
+                Some(Vad::load(&vb, cfg, config.trunk.layer.dim)?)
             }
             None => None,
         };
@@ -95,10 +95,6 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
             )
         }
         Ok(Self { config, gemimi, trunk, vad, device })
-    }
-
-    pub fn device(&self) -> &Q::B {
-        &self.device
     }
 
     /// A new stream. It runs the voice activity heads when the model has them

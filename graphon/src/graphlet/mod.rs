@@ -71,7 +71,7 @@ impl Config {
             "encoder.stack and both schedules must not be empty"
         } else if e.hyper_streams == 0 || lm.hyper_streams == 0 {
             "hyper_streams must be at least 1"
-        } else if e.num_heads == 0 || e.hidden % e.num_heads != 0 || lm.head_dim % 2 != 0 {
+        } else if e.num_heads == 0 || e.hidden % e.num_heads != 0 || lm.layer.head_dim % 2 != 0 {
             "encoder.hidden must split into its heads and lm.head_dim must be even"
         } else if f.frame_length > f.fft_length || f.feature_size % 4 != 0 {
             "frontend.frame_length is over fft_length or feature_size is not a multiple of 4"
@@ -90,15 +90,8 @@ impl Config {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LmConfig {
-    pub dim: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub ffn_hidden: usize,
-    /// Attention window, in steps.
-    pub context: usize,
-    pub max_period: f32,
-    pub norm_eps: f32,
-    pub qk_norm_eps: f32,
+    #[serde(flatten)]
+    pub layer: crate::config::LayerConfig,
     /// The block each run uses.
     pub schedule: Vec<usize>,
     pub hyper_streams: usize,
@@ -218,10 +211,6 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
         Ok(Self { config, encoder, lm, device })
     }
 
-    pub fn device(&self) -> &Q::B {
-        &self.device
-    }
-
     pub fn stream(&self) -> Result<Stream<'_, Q, C>> {
         Ok(Stream {
             model: self,
@@ -294,21 +283,17 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
         Ok(())
     }
 
-    /// Latent frames queued for a step.
-    pub fn ready(&self) -> usize {
-        self.latents.len()
-    }
-
     /// One step on the oldest queued latent frame: its text token, or `None` when none is
     /// queued.
     pub fn step(&mut self, timing: &mut Timing) -> Result<Option<u32>> {
         let Some(latent) = self.latents.pop_front() else { return Ok(None) };
         let lm = &self.model.lm;
         let start = Instant::now();
-        let x = lm.runs(&lm.input(&latent, &self.lm)?, &mut self.lm)?;
+        let x = lm.io.input(self.lm.prev_token, self.lm.step, &latent)?;
+        let x = lm.runs(&x, &mut self.lm)?;
         timing.lm += start.elapsed();
         let start = Instant::now();
-        let token = crate::decoder::argmax(&host(&lm.head(&x)?)?) as u32;
+        let token = crate::decoder::argmax(&host(&lm.io.head(&x)?)?) as u32;
         timing.head += start.elapsed();
         self.lm.prev_token = token;
         Ok(Some(token))
