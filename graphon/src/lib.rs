@@ -12,6 +12,7 @@
 
 mod attention;
 pub mod config;
+mod decoder;
 pub mod gemimi;
 pub mod graphlet;
 pub mod tokenizer;
@@ -38,10 +39,7 @@ impl Arch {
     /// Read the folder's `config.json`: a Graphlet's has an `lm`, a Graphon's a `trunk`.
     pub fn of(dir: &std::path::Path) -> Result<Self> {
         let path = dir.join("config.json");
-        let json = std::fs::read_to_string(&path)
-            .map_err(|e| xn::Error::msg(format!("reading {}: {e}", path.display())))?;
-        let config: serde_json::Value = serde_json::from_str(&json)
-            .map_err(|e| xn::Error::msg(format!("parsing {}: {e}", path.display())))?;
+        let config: serde_json::Value = config::read_json(&path)?;
         match (config.get("trunk"), config.get("lm")) {
             (Some(_), None) => Ok(Self::Graphon),
             (None, Some(_)) => Ok(Self::Graphlet),

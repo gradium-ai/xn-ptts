@@ -2,6 +2,14 @@
 
 use std::collections::HashMap;
 
+/// Read and parse a JSON file, naming it in the error.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> xn::Result<T> {
+    let json = std::fs::read_to_string(path)
+        .map_err(|e| xn::Error::msg(format!("reading {}: {e}", path.display())))?;
+    serde_json::from_str(&json)
+        .map_err(|e| xn::Error::msg(format!("parsing {}: {e}", path.display())))
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     pub sample_rate: usize,
@@ -21,10 +29,7 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &std::path::Path) -> xn::Result<Self> {
-        let json = std::fs::read_to_string(path)
-            .map_err(|e| xn::Error::msg(format!("reading {}: {e}", path.display())))?;
-        serde_json::from_str(&json)
-            .map_err(|e| xn::Error::msg(format!("parsing {}: {e}", path.display())))
+        read_json(path)
     }
 
     /// Steps of silence a stream needs at its end for its last words to come out: the text delay

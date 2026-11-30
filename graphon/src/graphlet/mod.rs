@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use encoder::{Encoder, EncoderState};
 use lm::{Lm, LmState};
-use xn::nn::{RmsNorm, var_builder::Path};
+use xn::nn::var_builder::Path;
 use xn::{Backend, BackendQ, Result, Tensor, WithDTypeF};
 
 /// The `config.json` of a Graphlet export.
@@ -47,10 +47,7 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
-        let json = std::fs::read_to_string(path)
-            .map_err(|e| xn::Error::msg(format!("reading {}: {e}", path.display())))?;
-        serde_json::from_str(&json)
-            .map_err(|e| xn::Error::msg(format!("parsing {}: {e}", path.display())))
+        crate::config::read_json(path)
     }
 
     /// The rate of the audio a stream takes.
@@ -185,16 +182,6 @@ impl<T: WithDTypeF, B: Backend> Hyper<T, B> {
     }
 }
 
-/// An RMS norm whose weight may be stored with extra unit dimensions.
-fn rms_norm<T: WithDTypeF, B: Backend>(
-    vb: &Path<B>,
-    dim: usize,
-    eps: f32,
-) -> Result<RmsNorm<T, B>> {
-    let alpha = vb.tensor::<T>("alpha", vb.shape("alpha").cloned().unwrap_or((dim,).into()))?;
-    Ok(RmsNorm::new(alpha.reshape((dim,))?, eps))
-}
-
 fn host<T: WithDTypeF, B: Backend>(x: &Tensor<T, B>) -> Result<Vec<f32>> {
     x.to::<f32>()?.to_vec()
 }
@@ -321,7 +308,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
         let x = lm.runs(&lm.input(&latent, &self.lm)?, &mut self.lm)?;
         timing.lm += start.elapsed();
         let start = Instant::now();
-        let token = argmax(&host(&lm.head(&x)?)?) as u32;
+        let token = crate::decoder::argmax(&host(&lm.head(&x)?)?) as u32;
         timing.head += start.elapsed();
         self.lm.prev_token = token;
         Ok(Some(token))
@@ -346,14 +333,4 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
         let text = &self.model.config.text;
         token != text.padding_id && token != text.end_of_padding_id
     }
-}
-
-fn argmax(xs: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &x) in xs.iter().enumerate() {
-        if x > xs[best] {
-            best = i;
-        }
-    }
-    best
 }
