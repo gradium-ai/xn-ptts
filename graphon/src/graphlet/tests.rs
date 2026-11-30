@@ -2,16 +2,15 @@
 //! in pieces of odd sizes gives the same latent frames. Needs an export:
 //! `GRAPHLET_MODEL=<export dir> cargo test -r -p graphon`.
 
-use super::{Graphlet, Timing, host};
+use super::{Graphlet, host};
 
 type F32 = xn::Unquantized<f32, xn::CpuDevice>;
 
 /// The latent frames of `pcm` pushed `piece` samples at a time.
 fn latents(model: &Graphlet<F32>, pcm: &[f32], piece: usize) -> xn::Result<Vec<Vec<f32>>> {
     let mut stream = model.stream()?;
-    let mut timing = Timing::default();
     for chunk in pcm.chunks(piece) {
-        stream.encode(chunk, &mut timing)?;
+        stream.encode(chunk)?;
     }
     stream.latents.iter().map(host).collect()
 }

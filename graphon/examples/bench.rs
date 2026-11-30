@@ -1,7 +1,7 @@
 //! Benchmark a Graphon or Graphlet export on the CPU: time per 80 ms step, split into stages,
 //! against the step's real-time budget. For Graphon the stages are the Gemimi encoder's parts,
-//! the trunk and, for a model that has them, the voice activity heads; for Graphlet the front
-//! end, the encoder, the LM and its text head.
+//! the trunk and, for a model that has them, the voice activity heads; for Graphlet the encoder
+//! (front end included) and the LM (text head included).
 //!
 //! ```bash
 //! cargo run -r -p graphon --features accelerate --example bench -- \
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use graphon::graphlet::{self, Graphlet, Timing};
+use graphon::graphlet::{self, Graphlet};
 use graphon::{Arch, Graphon, SpeechStream, config};
 use xn::{BackendQ, Tensor, WithDTypeF};
 
@@ -215,7 +215,7 @@ where
     }
     let budget = Duration::from_secs_f64(1.0 / model.config.frame_rate);
 
-    let names = ["frontend", "encoder", "lm", "head"];
+    let names = ["encoder", "lm"];
     let mut times: Vec<Vec<Duration>> = vec![Vec::new(); names.len()];
     let (mut first, mut flush) = (Vec::new(), Vec::new());
     for iter in 0..args.warmup + args.iters {
@@ -225,22 +225,23 @@ where
         let mut stepped = false;
         for (c, samples) in pcm.chunks_exact(frame).enumerate() {
             pace(args, start, budget, c);
-            let mut t = Timing::default();
             let step = Instant::now();
-            stream.encode(samples, &mut t)?;
+            stream.encode(samples)?;
+            let encoder = step.elapsed();
+            let lm = Instant::now();
             let mut ran = 0;
-            while stream.step(&mut t)?.is_some() {
+            while stream.step()?.is_some() {
                 ran += 1;
             }
+            let lm = lm.elapsed();
             // The front end reads one sample past a step's audio, so a step's latent frame
             // completes with the next push: the first push runs no step.
             if measured && ran > 0 {
                 if !stepped {
                     first.push(step.elapsed());
                 }
-                for (stage, d) in [t.frontend, t.encoder, t.lm, t.head].into_iter().enumerate() {
-                    times[stage].push(d);
-                }
+                times[0].push(encoder);
+                times[1].push(lm);
             }
             stepped |= ran > 0;
         }

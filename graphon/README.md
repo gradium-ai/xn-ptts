@@ -28,7 +28,6 @@ cargo run -r -p graphon --features accelerate --example transcribe -- \
 ```
 
 `--quant q8_0` quantizes the transformers' linears; Graphon's SEANet convs always stay float32.
-`--tokens` also prints every step's token.
 
 ## The token stream
 
@@ -86,8 +85,8 @@ cargo run -r -p graphon --features accelerate --example bench -- \
 ```
 
 It reports the time per step of each stage (for Graphon: SEANet, encoder transformer, latent
-head, trunk, and the voice activity heads when the export has them; for Graphlet: front end,
-encoder, text decoder and text head) against the 80 ms a step has in real time, the time to
+head, trunk, and the voice activity heads when the export has them; for Graphlet: encoder and
+text decoder) against the 80 ms a step has in real time, the time to
 flush the last words, and the real-time factor. With Graphon, `--encoder-chunk N` encodes N
 steps per encoder call, as a caller holding buffered audio could.
 
