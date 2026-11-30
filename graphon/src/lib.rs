@@ -74,6 +74,8 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         &self.device
     }
 
+    /// A new stream. It runs the voice activity heads when the model has them
+    /// ([`Stream::set_vad`] turns them off).
     pub fn stream(&self) -> Result<Stream<'_, Q, C>> {
         Ok(Stream {
             model: self,

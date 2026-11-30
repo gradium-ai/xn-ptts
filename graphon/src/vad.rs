@@ -5,7 +5,8 @@
 //! The mixer layer-normalizes each tapped layer, scores each normed input with a small shared MLP,
 //! adds a learnt per-layer bias and sums the inputs with the softmax of those scores. Each head is a
 //! stack of pre-norm residual MLP blocks (`x + linear_out(gelu(linear_in(norm(x))))`) and a
-//! two-way linear; class 0 is "no speech in the window".
+//! two-way linear; class 0 is "no speech in the window". As trained, only the scorer's first
+//! linear has a bias.
 
 use crate::config::VadConfig;
 use xn::nn::{LayerNorm, Linear, var_builder::Path};
@@ -40,6 +41,9 @@ impl<T: WithDTypeF, B: xn::Backend> Mixer<T, B> {
 
     /// `[1, 1, dim]` inputs, one per tapped layer, mixed into one.
     fn forward(&self, inputs: &[Tensor<T, B>]) -> Result<Tensor<T, B>> {
+        if inputs.len() != self.norms.len() {
+            xn::bail!("the mixer reads {} layers, got {}", self.norms.len(), inputs.len())
+        }
         let mut normed = Vec::with_capacity(inputs.len());
         let mut scores = Vec::with_capacity(inputs.len());
         for (norm, x) in self.norms.iter().zip(inputs) {
@@ -75,6 +79,9 @@ pub struct Vad<Q: BackendQ> {
 
 impl<Q: BackendQ> Vad<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &VadConfig, dim: usize) -> Result<Self> {
+        if cfg.layers.is_empty() || cfg.windows.is_empty() {
+            xn::bail!("the voice activity heads need at least one layer and one window")
+        }
         let mixer =
             Mixer::load(&vb.pp("extra_heads_mixer"), cfg.layers.len(), dim, cfg.mixer_affine)?;
         let heads = (0..cfg.windows.len())

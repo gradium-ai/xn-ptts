@@ -65,7 +65,7 @@ fn transcribe<Q: xn::BackendQ>(args: &Args, device: Q::B) -> Result<()> {
         }
         (None, _) => String::new(),
     };
-    if let Some(dir) = &args.save_pcm {
+    for dir in [&args.save_pcm, &args.vad].into_iter().flatten() {
         std::fs::create_dir_all(dir)?;
     }
     for file in args.files.iter() {
