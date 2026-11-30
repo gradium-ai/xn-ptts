@@ -18,6 +18,7 @@ pub mod graphlet;
 pub mod tokenizer;
 pub mod trunk;
 pub mod vad;
+pub mod words;
 
 use config::Config;
 use gemimi::{Gemimi, GemimiState};
