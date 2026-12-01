@@ -462,3 +462,24 @@ async fn a_real_model_writes_what_one_pass_does() {
     assert!(!words.is_empty());
     assert_eq!(words.join(" "), expected.split_whitespace().collect::<Vec<_>>().join(" "));
 }
+
+#[test]
+fn a_flush_id_can_be_a_string_of_a_number() {
+    let parse = |id: serde_json::Value| {
+        serde_json::from_value::<AsrRequest>(serde_json::json!({"type": "flush", "flush_id": id}))
+    };
+    for (id, expected) in [(serde_json::json!(7), 7), (serde_json::json!("1"), 1)] {
+        assert!(
+            matches!(parse(id).unwrap(), AsrRequest::Flush { flush_id } if flush_id == expected)
+        );
+    }
+    assert!(matches!(
+        parse(serde_json::json!(u64::MAX.to_string())).unwrap(),
+        AsrRequest::Flush { flush_id: u64::MAX }
+    ));
+    for bad in
+        [serde_json::json!(-1), serde_json::json!("a"), serde_json::json!("18446744073709551616")]
+    {
+        assert!(parse(bad).is_err());
+    }
+}
