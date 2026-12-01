@@ -1,6 +1,8 @@
 # ptts-openai-server
 
-A speech server for Phonon compatible with OpenAI's text-to-speech API: `POST /v1/audio/speech`, so any client with an "OpenAI TTS" setting and a custom base URL works unchanged. It can also serve the [Wyoming protocol](#home-assistant), which Home Assistant uses for local voice services. For streaming text in and audio out over one WebSocket connection, use [`ptts-ws-server`](../ptts-ws-server) instead.
+A speech server compatible with OpenAI's audio API in both directions: text to speech with Phonon at `POST /v1/audio/speech`, and speech to text with Graphon at `POST /v1/audio/transcriptions`, so any client with an "OpenAI" setting and a custom base URL works unchanged. It serves either or both. It can also serve the [Wyoming protocol](#home-assistant), which Home Assistant uses for local voice services, in both directions too. For streaming over one WebSocket connection, use [`ptts-ws-server`](../ptts-ws-server) instead.
+
+`--model` (`PTTS_MODEL`, or `--tts-model`) names the text-to-speech model, the default model when not set, and `none` serves no text-to-speech. `--asr-model` (`PTTS_ASR_MODEL`) names the speech-to-text model, a Graphon or Graphlet export: none by default, until a released one is the default. An endpoint of a direction the server has no model for answers 501.
 
 ## Docker
 
@@ -40,6 +42,8 @@ Every flag below has an environment variable, so the image is configured with `-
 docker compose -f ptts-openai-server/compose.yaml up
 ```
 
+With `-e PTTS_ASR_MODEL=hf://OWNER/MODEL` (or a mounted export folder) the image also transcribes, with q8_0 weights (`PTTS_ASR_QUANT`); `-e PTTS_MODEL=none` serves speech-to-text alone, and needs no `PTTS_LANG`.
+
 To build the image yourself, from the repository root: `docker build -f ptts-openai-server/Dockerfile -t ptts-openai-server .`
 
 ## Build and run
@@ -55,9 +59,9 @@ cargo run --release -p ptts-openai-server -- --model "$MODEL_DIR" --quant q8 --l
 
 `--model` (`PTTS_MODEL`) names a checkpoint folder (or a `config.json` in one), or a Hugging Face repo as `hf://owner/name` or `hf://owner/name@revision`. Without it, the server loads the default model. The older `PTTS_CONFIG` and `PTTS_REVISION` still work but are deprecated.
 
-It listens on `0.0.0.0:8880` (`--addr` to change it). There is no authentication, and each request can ask for up to 4096 characters of speech. On a machine others can reach, bind to `--addr 127.0.0.1:8880` or put it behind a proxy that checks access. `--lang` is required: it picks how numbers and symbols are spelled out. `--device auto` uses the GPU backend the binary was built with, if any; quantized weights such as `--quant q8` run on the CPU only. A checkpoint whose config lists conditioners, such as `duration_delta`, takes their values with `--condition duration_delta=0.3` (repeatable, or `PTTS_CONDITION=duration_delta=0.3,num_speakers=1` in the environment); those not given take their defaults. `--gain-db 3` (`PTTS_GAIN_DB=3`) makes the speech 3 dB louder, with a limiter that keeps peaks below -1 dBFS so nothing clips; a negative value makes it quieter. `--help` lists the rest.
+It listens on `0.0.0.0:8880` (`--addr` to change it). There is no authentication, and each request can ask for up to 4096 characters of speech or 25 MB of audio. On a machine others can reach, bind to `--addr 127.0.0.1:8880` or put it behind a proxy that checks access. `--lang` is required to serve text-to-speech: it picks how numbers and symbols are spelled out. `--device auto` uses the GPU backend the binary was built with, if any, for both models; quantized weights such as `--quant q8` run on the CPU only. Graphon runs on CUDA with f32 weights, and on the CPU otherwise, as Graphlet always does. A checkpoint whose config lists conditioners, such as `duration_delta`, takes their values with `--condition duration_delta=0.3` (repeatable, or `PTTS_CONDITION=duration_delta=0.3,num_speakers=1` in the environment); those not given take their defaults. `--gain-db 3` (`PTTS_GAIN_DB=3`) makes the speech 3 dB louder, with a limiter that keeps peaks below -1 dBFS so nothing clips; a negative value makes it quieter. `--help` lists the rest.
 
-By default, one speech generation runs at a time. `--max-concurrent-requests N` (or `PTTS_MAX_CONCURRENT_REQUESTS=N`) sets a positive limit. Excess speech requests immediately receive HTTP 429 with OpenAI error code `server_busy`; retry when an active generation finishes. Slots are released after generation and worker cleanup, including after a disconnect or failure. Health, model, and voice endpoints remain available while generation is busy.
+By default, one speech generation and one transcription run at a time, each direction counted apart. `--max-concurrent-requests N` (or `PTTS_MAX_CONCURRENT_REQUESTS=N`) sets a positive limit for each. Excess requests immediately receive HTTP 429 with OpenAI error code `server_busy`; retry when an active generation finishes. Slots are released after generation and worker cleanup, including after a disconnect or failure. Health, model, and voice endpoints remain available while generation is busy.
 
 ## The OpenAI-compatible API
 
@@ -86,6 +90,30 @@ client.audio.speech.create(model="tts-1", voice="default", input="Hello.").write
 | `model`, `instructions`, `stream_format` | Accepted and ignored. The reply is always the audio bytes, streamed as they are generated. |
 
 Errors use OpenAI's shape, `{"error": {"message", "type", "param", "code"}}`, so client SDKs report them as usual. `GET /v1/models` names the loaded checkpoint and lists the `languages` its config declares. `GET /v1/audio/voices` answers `{"voices": [...], "aliases": {"alias": "voice"}}`: aliases are not in `voices`, so a client that offers that list offers only real voices. `GET /health` answers `{"status": "ok"}`. There is no authentication: an `Authorization` header is ignored. A failure after the audio has started can only cut the response short. Audio buffering is bounded through the model workers and HTTP response. A slow reader pauses generation; closing the response cancels generation and releases its workers. A client that stops reading for 30 seconds has its response ended and its slot freed. A streamed `wav` has no length in its header, which a few strict parsers reject; `mp3` or `pcm` suit those.
+
+## Speech to text
+
+```bash
+curl http://localhost:8880/v1/audio/transcriptions -F file=@speech.wav -F model=whisper-1
+```
+
+Or with the OpenAI SDK:
+
+```python
+with open("speech.wav", "rb") as f:
+    print(client.audio.transcriptions.create(model="whisper-1", file=f).text)
+```
+
+| Field | What the server does |
+|---|---|
+| `file` | Required, up to 25 MB: WAV, MP3, FLAC, Ogg, MP4/M4A or any other format the decoder reads. The first channel is transcribed. |
+| `response_format` | `json` (the default, `{"text"}`), `text`, `verbose_json` (with `duration`, `language`, `segments`, and `words` with their times when `timestamp_granularities[]` asks for them), `srt` or `vtt`. |
+| `timestamp_granularities[]` | `segment` (the default) or `word`, or both, for `verbose_json`. Segments end at sentence ends and pauses. |
+| `stream` | `true` answers with server-sent events, a `transcript.text.delta` for each word as the model writes it and `transcript.text.done` with the whole text, as OpenAI streams its own models' transcripts. |
+| `language` | Checked against the language the export was made for: another one is a 400. |
+| `model`, `prompt`, `temperature` | Accepted and ignored. |
+
+The audio runs through the model as Graphon runs live, a fixed delay behind it, and a flush of silence at the end brings out the last words. Word times are where each word starts and about where it ends in the file.
 
 ## OpenAI clients
 
@@ -124,11 +152,12 @@ docker run -p 10200:10200 -e PTTS_LANG=en -e PTTS_QUANT=q8 \
   ghcr.io/gradium-ai/ptts-openai-server
 ```
 
-Then, in Home Assistant, add the **Wyoming Protocol** integration with this machine's address and port `10200`. Phonon appears as a text-to-speech engine that you can pick in a voice assistant. On Home Assistant OS, the [Phonon app](https://github.com/gradium-ai/phonon-home-assistant) runs the server for you, and Home Assistant finds it on its own.
+Then, in Home Assistant, add the **Wyoming Protocol** integration with this machine's address and port `10200`. Phonon appears as a text-to-speech engine that you can pick in a voice assistant, and with `PTTS_ASR_MODEL` set, Graphon as a speech-to-text engine. On Home Assistant OS, the [Phonon app](https://github.com/gradium-ai/phonon-home-assistant) runs the server for you, and Home Assistant finds it on its own.
 
 - **Language.** Every voice is listed in the `--lang` language, which must not be `none`: Home Assistant names a voice in each request but never a language. For a second language, run a second server.
 - **Streaming.** Home Assistant sends an assistant's reply while it is still being written. The server speaks it a sentence at a time, so speech starts with the first sentence, not after the last.
-- **Busy server.** Wyoming requests share the HTTP API's `--max-concurrent-requests` slots. They wait for a free slot instead of failing.
+- **Speech to text.** The audio runs through the model as Home Assistant sends it, and the transcript so far comes back while the user is still speaking, so the answer at the end is the flush of the last words, not the whole recording.
+- **Busy server.** Wyoming requests share the HTTP API's `--max-concurrent-requests` slots for their direction. They wait for a free slot instead of failing.
 - **Voices.** Home Assistant offers the voices the server lists, so [aliases](#openai-clients) apply to the HTTP API only.
 - **Volume.** Phonon speaks somewhat more quietly than some other engines. `--gain-db` (`PTTS_GAIN_DB`) raises the level without clipping, so announcements from different engines can play at one volume.
 - **Access.** Like the HTTP API, the Wyoming port has no authentication. Publish it only on a network you trust.
