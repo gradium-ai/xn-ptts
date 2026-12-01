@@ -4,21 +4,26 @@
 //! cargo run -r -p graphon --example transcribe -- --model graphon-export a.wav b.flac
 //! ```
 //!
+//! `--model` also takes a Hugging Face repo as `hf://owner/name[@revision]`.
+//!
 //! Prints one line per file: its name and the transcript.
 
 use anyhow::Result;
 use clap::Parser;
+use graphon::checkpoint::Checkpoint;
 use graphon::graphlet::Graphlet;
 use graphon::tokenizer::Pieces;
 use graphon::{Arch, Graphon, SpeechStream};
 use ptts::Tokenizer;
+use std::sync::Arc;
 use xn::BackendQ;
 
 #[derive(Parser, Debug)]
 struct Args {
-    /// Export directory with its config.json, weights and tokenizer.json.
+    /// The export: a folder with its config.json, weights and tokenizer.json, or a Hugging Face
+    /// repo as hf://owner/name[@revision].
     #[arg(long)]
-    model: std::path::PathBuf,
+    model: String,
 
     /// Weights of the text decoder and the encoder's transformer: f32 or q8_0, quantized at
     /// load. The GPU takes f32 only.
@@ -49,10 +54,11 @@ struct Args {
 /// TSV's column headers when writing them.
 fn files<S: SpeechStream>(
     args: &Args,
+    checkpoint: &Checkpoint,
     windows: Option<String>,
     mut stream: impl FnMut() -> xn::Result<S>,
 ) -> Result<()> {
-    let pieces = Pieces::load(&args.model.join("tokenizer.json"))?;
+    let pieces = Pieces::load(&checkpoint.tokenizer)?;
     if let Some(dir) = &args.vad {
         std::fs::create_dir_all(dir)?;
     }
@@ -91,20 +97,20 @@ fn files<S: SpeechStream>(
     Ok(())
 }
 
-fn transcribe<Q: BackendQ>(args: &Args, device: Q::B) -> Result<()> {
-    match Arch::of(&args.model)? {
+fn transcribe<Q: BackendQ>(args: &Args, checkpoint: &Checkpoint, device: Q::B) -> Result<()> {
+    match checkpoint.arch {
         Arch::Graphon => {
-            let model = Graphon::<Q>::load(&args.model, device)?;
+            let model = Arc::new(Graphon::<Q>::load(checkpoint, device)?);
             let windows = match (&args.vad, &model.vad) {
                 (Some(_), Some(vad)) => {
                     Some(vad.windows().iter().map(|w| format!("\tsilent_{w}s")).collect())
                 }
                 (Some(_), None) => {
-                    anyhow::bail!("--vad: {} has no voice activity heads", args.model.display())
+                    anyhow::bail!("--vad: {} has no voice activity heads", args.model)
                 }
                 (None, _) => None,
             };
-            files(args, windows, || {
+            files(args, checkpoint, windows, || {
                 let mut stream = model.stream()?;
                 stream.set_vad(args.vad.is_some());
                 Ok(stream)
@@ -112,10 +118,10 @@ fn transcribe<Q: BackendQ>(args: &Args, device: Q::B) -> Result<()> {
         }
         Arch::Graphlet => {
             if args.vad.is_some() {
-                anyhow::bail!("--vad: {} has no voice activity heads", args.model.display())
+                anyhow::bail!("--vad: {} has no voice activity heads", args.model)
             }
-            let model = Graphlet::<Q>::load(&args.model, device)?;
-            files(args, None, || model.stream())
+            let model = Arc::new(Graphlet::<Q>::load(checkpoint, device)?);
+            files(args, checkpoint, None, || model.stream())
         }
     }
 }
@@ -125,16 +131,18 @@ fn main() -> Result<()> {
     if let Some(threads) = args.threads {
         xn::set_num_threads(threads);
     }
+    let checkpoint = Checkpoint::locate(&args.model)?;
+    let c = &checkpoint;
     match (args.device.as_str(), args.quant.as_str()) {
-        ("cpu", "f32") => transcribe::<xn::Unquantized<f32, xn::CpuDevice>>(&args, xn::CPU),
-        ("cpu", "q8_0" | "q8") => transcribe::<xn::quantized::Q80F32>(&args, xn::CPU),
+        ("cpu", "f32") => transcribe::<xn::Unquantized<f32, xn::CpuDevice>>(&args, c, xn::CPU),
+        ("cpu", "q8_0" | "q8") => transcribe::<xn::quantized::Q80F32>(&args, c, xn::CPU),
         #[cfg(feature = "cuda")]
         ("cuda", "f32") => {
-            if Arch::of(&args.model)? == Arch::Graphlet {
+            if checkpoint.arch == Arch::Graphlet {
                 anyhow::bail!("--device cuda: Graphlet runs on the CPU only");
             }
             let device = xn::cuda_backend::Device::new(0)?;
-            transcribe::<xn::Unquantized<f32, xn::cuda_backend::Device>>(&args, device)
+            transcribe::<xn::Unquantized<f32, xn::cuda_backend::Device>>(&args, c, device)
         }
         (device, quant) => anyhow::bail!("unsupported --device {device} with --quant {quant}"),
     }
