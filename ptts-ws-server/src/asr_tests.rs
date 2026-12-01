@@ -2,9 +2,12 @@
 //! token each frame encodes, `DELAY` steps later, like a model whose text runs behind the audio.
 
 use super::*;
-use crate::asr_model::StepOut;
+use graphon::transcriber::{Model, ModelStream, StepOut};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+
+const SAMPLE_RATE: usize = 24000;
+const FRAME_SIZE: usize = 1920;
 
 const DELAY: u64 = 2;
 const PAD: u32 = 3;
@@ -13,8 +16,10 @@ const F: f64 = FRAME_SIZE as f64 / SAMPLE_RATE as f64;
 
 fn info() -> ModelInfo {
     ModelInfo {
+        sample_rate: SAMPLE_RATE,
+        frame_size: FRAME_SIZE,
         delay_steps: DELAY,
-        additional_flush_steps: 1,
+        flush_steps: DELAY + 1,
         vad_windows: vec![0.5],
         padding_id: PAD,
         end_of_padding_id: MARK,
@@ -53,17 +58,17 @@ struct EchoStream {
     held: Option<Vec<f32>>,
 }
 
-impl Recognizer for Echo {
+impl Model for Echo {
     fn info(&self) -> &ModelInfo {
         &self.info
     }
 
-    fn stream(&self) -> Result<Box<dyn RecognizerStream>> {
+    fn stream(&self) -> xn::Result<Box<dyn ModelStream>> {
         let queue = std::iter::repeat_n(PAD, DELAY as usize).collect();
         Ok(Box::new(EchoStream { lag: self.lag, gate: self.gate.clone(), queue, held: None }))
     }
 
-    fn decode(&self, tokens: &[u32]) -> Result<String> {
+    fn decode(&self, tokens: &[u32]) -> xn::Result<String> {
         Ok(tokens.iter().map(|t| format!(" w{t}")).collect())
     }
 }
@@ -77,10 +82,10 @@ impl EchoStream {
     }
 }
 
-impl RecognizerStream for EchoStream {
-    fn push(&mut self, frame: &[f32]) -> Result<Vec<StepOut>> {
+impl ModelStream for EchoStream {
+    fn push(&mut self, frame: &[f32]) -> xn::Result<Vec<StepOut>> {
         if let Some(gate) = &self.gate {
-            gate.lock().unwrap().recv()?;
+            gate.lock().unwrap().recv().map_err(xn::Error::wrap)?;
         }
         if !self.lag {
             return Ok(vec![self.step(frame)]);
@@ -92,7 +97,7 @@ impl RecognizerStream for EchoStream {
 
 fn app_with(echo: Echo) -> AsrApp {
     let limit = std::num::NonZeroUsize::new(1).unwrap();
-    AsrApp::new(Arc::new(echo), "echo".into(), limit)
+    AsrApp::new(Transcriber::from_model(Arc::new(echo)), "echo".into(), limit)
 }
 
 fn app(lag: bool) -> AsrApp {
@@ -239,7 +244,7 @@ async fn a_flush_brings_out_the_held_words_and_its_silence_is_not_the_clients() 
 
 /// `audio` messages of `pcm` resampled from 24 kHz to `rate`, in `format`'s samples.
 fn audio_at(pcm: &[f32], rate: usize) -> Message {
-    let mut resample = crate::decoder::Resample::new(SAMPLE_RATE, rate, FRAME_SIZE).unwrap();
+    let mut resample = ptts::audio::Resampler::new(SAMPLE_RATE, rate, FRAME_SIZE).unwrap();
     let mut out = resample.push(pcm).unwrap();
     out.extend(resample.flush().unwrap());
     audio(&out)
@@ -348,21 +353,6 @@ fn json_config_sets_the_flush_and_warns_about_the_rest() {
 }
 
 #[test]
-fn the_timeline_leaves_the_servers_silence_out() {
-    let mut t = Timeline::default();
-    t.push(100, true);
-    t.push(50, false);
-    t.push(30, true);
-    t.push(20, true);
-    t.push(10, false);
-    assert_eq!(t.blanks, [(0, 100), (150, 200)]);
-    assert_eq!(t.client(0), 0);
-    assert_eq!(t.client(120), 20);
-    assert_eq!(t.client(170), 50);
-    assert_eq!(t.client(210), 60);
-}
-
-#[test]
 fn log_levels_are_opt_in() {
     assert!(!wants_log(None, "warning"));
     assert!(wants_log(Some("debug"), "warning"));
@@ -431,8 +421,9 @@ async fn a_real_model_writes_what_one_pass_does() {
     let (samples, _) = bytes.as_chunks::<4>();
     let pcm: Vec<f32> = samples.iter().map(|&b| f32::from_le_bytes(b)).collect();
     let limit = std::num::NonZeroUsize::new(1).unwrap();
-    let app = crate::asr_model::load(&dir, "q8_0", limit).await.unwrap();
-    let info = app.recognizer.info().clone();
+    let device = ptts::synth::DeviceKind::Cpu;
+    let app = crate::asr_model::load(&dir, "q8_0", device, limit).await.unwrap();
+    let info = app.transcriber.info().clone();
     let mut messages = vec![setup_msg()];
     // Chunks of 20 ms, as LiveKit sends them.
     messages.extend(pcm.chunks(480).map(audio));
@@ -463,7 +454,7 @@ async fn a_real_model_writes_what_one_pass_does() {
         pcm.iter()
             .map(|&s| ((s * 32768.0).round().clamp(-32768.0, 32767.0) as i16) as f32 / 32768.0),
     );
-    let flush_frames = (info.delay_steps + info.additional_flush_steps) as usize;
+    let flush_frames = info.flush_steps as usize;
     input.resize((input.len().div_ceil(FRAME_SIZE) + flush_frames) * FRAME_SIZE, 0.0);
     let tokens = stream.push(&input).unwrap();
     let text: Vec<u32> = tokens.into_iter().filter(|&t| stream.is_text(t)).collect();

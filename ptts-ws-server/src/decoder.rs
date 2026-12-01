@@ -1,5 +1,5 @@
 //! Decoding the audio `/speech/asr` receives, the input side of what `crate::encoder` is for
-//! `/speech/tts`: the same formats, read into float samples at the protocol's 24 kHz.
+//! `/speech/tts`: the same formats, read into float samples at the model's rate.
 //!
 //! `pcm` is s16le mono at 24 kHz and `pcm_<rate>` at that rate, `ulaw_8000` and `alaw_8000` are
 //! G.711 at 8 kHz, `wav` is a WAV stream, header first (16-bit or float samples, any rate, the
@@ -7,13 +7,16 @@
 
 use crate::encoder::{Format, PcmFormat};
 use anyhow::Result;
+use ptts::audio::Resampler;
 
-/// The rate of the audio the session runs on, whatever the client sends.
-pub const SAMPLE_RATE: usize = 24000;
+/// The rate of `pcm` and `wav` before its header, as in the hosted API.
+const PCM_RATE: usize = 24000;
 
 pub struct Decoder {
     kind: Kind,
-    resample: Option<Resample>,
+    /// The rate the samples are wanted at.
+    rate: usize,
+    resample: Option<Resampler>,
 }
 
 enum Kind {
@@ -27,23 +30,24 @@ enum Kind {
 }
 
 impl Decoder {
-    pub fn new(format: Format) -> Result<Self> {
-        let (kind, rate) = match format {
+    /// A decoder for audio in `format`, giving samples at `rate`.
+    pub fn new(format: Format, rate: usize) -> Result<Self> {
+        let (kind, from) = match format {
             Format::Pcm { sample_rate, format } => {
-                (Kind::Pcm { format, odd_byte: None }, sample_rate.unwrap_or(SAMPLE_RATE))
+                (Kind::Pcm { format, odd_byte: None }, sample_rate.unwrap_or(PCM_RATE))
             }
-            Format::Wav => (Kind::Wav(Wav::Header(vec![])), SAMPLE_RATE),
-            // Opus decodes at any of its rates, 24 kHz among them.
+            Format::Wav => (Kind::Wav(Wav::Header(vec![])), PCM_RATE),
+            // Opus decodes at any of its own rates: the wanted one if it is one.
             Format::OggOpus => {
-                let decoder = kaudio::ogg_opus::Decoder::new(SAMPLE_RATE, 1)?;
-                (Kind::OggOpus(Box::new(decoder)), SAMPLE_RATE)
+                let from =
+                    if [8000, 12000, 16000, 24000, 48000].contains(&rate) { rate } else { 48000 };
+                (Kind::OggOpus(Box::new(kaudio::ogg_opus::Decoder::new(from, 1)?)), from)
             }
         };
-        let resample = Resample::to_session(rate)?;
-        Ok(Self { kind, resample })
+        Ok(Self { kind, rate, resample: resampler(from, rate)? })
     }
 
-    /// The samples `bytes` complete, at [`SAMPLE_RATE`].
+    /// The samples `bytes` complete, at the decoder's rate.
     pub fn decode(&mut self, bytes: &[u8]) -> Result<Vec<f32>> {
         let pcm = match &mut self.kind {
             Kind::Pcm { format: PcmFormat::Raw, odd_byte } => s16le(odd_byte, bytes),
@@ -54,15 +58,15 @@ impl Decoder {
             }
             Kind::Wav(wav) => {
                 let (pcm, rate) = wav.decode(bytes)?;
-                if let Some(rate) = rate {
-                    self.resample = Resample::to_session(rate)?;
+                if let Some(from) = rate {
+                    self.resample = resampler(from, self.rate)?;
                 }
                 pcm
             }
         };
         match &mut self.resample {
             None => Ok(pcm),
-            Some(resample) => resample.push(&pcm),
+            Some(resample) => Ok(resample.push(&pcm)?),
         }
     }
 
@@ -71,9 +75,17 @@ impl Decoder {
     pub fn flush(&mut self) -> Result<Vec<f32>> {
         match &mut self.resample {
             None => Ok(vec![]),
-            Some(resample) => resample.flush(),
+            Some(resample) => Ok(resample.flush()?),
         }
     }
+}
+
+/// From `from` to `to` Hz in 10 ms chunks; `None` when they are the same.
+fn resampler(from: usize, to: usize) -> Result<Option<Resampler>> {
+    if from == to {
+        return Ok(None);
+    }
+    Ok(Some(Resampler::new(from, to, from.div_ceil(100))?))
 }
 
 /// Append s16le bytes as samples, carrying an odd trailing byte to the next message.
@@ -214,75 +226,12 @@ fn parse_header(header: &[u8]) -> Result<Option<(bool, usize, usize, usize)>> {
     Ok(None)
 }
 
-/// A streaming resampler: audio in any lengths, out at the new rate, its delay dropped so the
-/// output lines up with the input.
-pub struct Resample {
-    from: usize,
-    to: usize,
-    chunk: usize,
-    fft: rubato::FftFixedIn<f32>,
-    /// Input waiting for a whole chunk.
-    input: Vec<f32>,
-    /// Output samples still to drop: the resampler's delay.
-    skip: usize,
-    pushed: u64,
-    emitted: u64,
-}
-
-impl Resample {
-    pub fn new(from: usize, to: usize, chunk: usize) -> Result<Self> {
-        use rubato::Resampler as _;
-        let fft = rubato::FftFixedIn::<f32>::new(from, to, chunk, 1, 1)?;
-        let skip = fft.output_delay();
-        Ok(Self { from, to, chunk, fft, input: vec![], skip, pushed: 0, emitted: 0 })
-    }
-
-    /// To the session's rate from `rate`, in 10 ms chunks; `None` when it is the session's.
-    fn to_session(rate: usize) -> Result<Option<Self>> {
-        if rate == SAMPLE_RATE {
-            return Ok(None);
-        }
-        Ok(Some(Self::new(rate, SAMPLE_RATE, rate.div_ceil(100))?))
-    }
-
-    /// The output of the whole chunks `pcm` completes.
-    pub fn push(&mut self, pcm: &[f32]) -> Result<Vec<f32>> {
-        use rubato::Resampler as _;
-        self.pushed += pcm.len() as u64;
-        self.input.extend_from_slice(pcm);
-        let mut out = vec![];
-        while self.input.len() >= self.chunk {
-            let chunk: Vec<f32> = self.input.drain(..self.chunk).collect();
-            out.extend_from_slice(&self.fft.process(&[&chunk], None)?[0]);
-        }
-        let skip = self.skip.min(out.len());
-        self.skip -= skip;
-        let out = out.split_off(skip);
-        self.emitted += out.len() as u64;
-        Ok(out)
-    }
-
-    /// The rest of the output for everything pushed, then a fresh start: what follows lines up
-    /// with the input from here.
-    pub fn flush(&mut self) -> Result<Vec<f32>> {
-        let expected = (self.pushed as u128 * self.to as u128 / self.from as u128) as u64;
-        let mut out = vec![];
-        let silence = vec![0f32; self.chunk];
-        while self.emitted < expected {
-            out.extend(self.push(&silence)?);
-        }
-        out.truncate(out.len() - (self.emitted - expected) as usize);
-        *self = Self::new(self.from, self.to, self.chunk)?;
-        Ok(out)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn decode_all(format: &str, messages: &[&[u8]]) -> Vec<f32> {
-        let mut decoder = Decoder::new(format.parse().unwrap()).unwrap();
+        let mut decoder = Decoder::new(format.parse().unwrap(), 24000).unwrap();
         let mut pcm: Vec<f32> = messages.iter().flat_map(|m| decoder.decode(m).unwrap()).collect();
         pcm.extend(decoder.flush().unwrap());
         pcm
@@ -320,7 +269,7 @@ mod tests {
         ptts::wav::write_header(&mut wav, 24000, 1, None).unwrap();
         ptts::wav::write_samples(&mut wav, &samples).unwrap();
         // Byte by byte through the header, then the rest at once.
-        let mut decoder = Decoder::new(Format::Wav).unwrap();
+        let mut decoder = Decoder::new(Format::Wav, 24000).unwrap();
         let mut pcm = vec![];
         for b in &wav[..60] {
             pcm.extend(decoder.decode(std::slice::from_ref(b)).unwrap());
@@ -329,7 +278,7 @@ mod tests {
         assert_eq!(pcm.len(), samples.len());
         let worst = samples.iter().zip(&pcm).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(worst < 1e-4, "{worst}");
-        assert!(Decoder::new(Format::Wav).unwrap().decode(b"RIFX\0\0\0\0WAVE").is_err());
+        assert!(Decoder::new(Format::Wav, 24000).unwrap().decode(b"RIFX\0\0\0\0WAVE").is_err());
     }
 
     #[test]

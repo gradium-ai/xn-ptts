@@ -18,7 +18,7 @@ clap = { workspace = true }
 futures-util = { workspace = true }
 graphon = { path = "../graphon", features = ["hub"] }
 kaudio = { workspace = true }
-ptts = { workspace = true, features = ["hf", "hub"] }
+ptts = { workspace = true, features = ["hf", "hub", "audio"] }
 rubato = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

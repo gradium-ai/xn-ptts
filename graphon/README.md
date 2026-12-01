@@ -54,6 +54,18 @@ cargo run -r -p graphon --features accelerate --example transcribe -- \
 `--model` takes a folder or an `hf://` repo. `--quant q8_0` quantizes the transformers' linears,
 or reads the GGUF files when the export has them; Graphon's SEANet convs always stay float32.
 
+## Live transcription
+
+`transcriber::Transcriber` is what frontends use, as Phonon's are built on `ptts::synth::Synth`:
+either model on whichever backend it runs on (`Transcriber::load` with the weights and a
+`ptts::synth::DeviceKind`: CUDA for Graphon with f32 weights, the CPU otherwise), and
+`Session`s on it. A session takes audio at the model's rate in pieces of any length and reports
+each step's voice activity and each word with its start and end in that audio. Its `flush`
+runs the model's delay on silence so that the last words come out, and the session carries on
+after it. The silence it runs, a little at the start and that of each flush, is its own: no step
+is reported for it and every time leaves it out. The WebSocket and OpenAI-compatible servers
+run their speech-to-text on it.
+
 ## The token stream
 
 Both models' streams implement `SpeechStream`, for code that runs either. `push` takes audio
