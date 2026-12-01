@@ -195,6 +195,9 @@ pub(super) fn ranks(words: &[&str], lang: Lang) -> Option<(String, usize)> {
     let (rank, suffix) = split_suffix(second);
     match (lang, *first, rank) {
         (Lang::En, "Lt", "Col") => Some((format!("Lieutenant Colonel{suffix}"), 2)),
+        // Italian has no "St." of its own: before a name it is the English or French "Saint",
+        // "St. Louis", "St. Moritz".
+        (Lang::It, "St.", _) if rank.starts_with(char::is_uppercase) => Some(("Saint".into(), 1)),
         _ => None,
     }
 }

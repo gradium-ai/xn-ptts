@@ -464,6 +464,18 @@ impl Lang {
         }
     }
 
+    /// The point of the compass a coordinate's letter after the degrees stands for, "35°W", in
+    /// the languages that read it.
+    fn compass_point(self, letter: char) -> Option<&'static str> {
+        match (self, letter) {
+            (Lang::It, 'N') => Some("nord"),
+            (Lang::It, 'S') => Some("sud"),
+            (Lang::It, 'E') => Some("est"),
+            (Lang::It, 'W' | 'O') => Some("ovest"),
+            _ => None,
+        }
+    }
+
     /// The spoken form of `c`, one of `×`, `÷`, `≤`, `≥`, `≠`, `≈`, `√`, `∞`, `∑` and `‰`: each
     /// language's row below reads them in that order.
     fn symbol(self, c: char) -> Option<&'static str> {
@@ -1287,6 +1299,13 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
                     if let Some(scale) = scale {
                         res.push_str(scale);
                     }
+                } else if c == '°'
+                    && let Some(point) = chars.peek().and_then(|&p| lang.compass_point(p))
+                    && !after.peek().is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    // A coordinate, "35°W": the point of the compass, not its letter.
+                    chars.next();
+                    res.push_str(point);
                 }
             }
             // Digits of the other scripts, and full-width ones, as ASCII: the tokenizers have
@@ -1756,7 +1775,7 @@ fn strip_closing_quote(text: &str) -> &str {
 /// 20", as it would had the character pass spelled the `+`. A slash between words ("and/or") is
 /// read as a pause rather than as "slash".
 fn spell_symbols(word: &str, lang: Lang, rules: Rules) -> String {
-    if let Some(text) = split_slash(word) {
+    if let Some(text) = split_slash(word, lang) {
         let words =
             text.split(' ').map(|w| rewrite_word(w, lang, rules).unwrap_or_else(|| w.into()));
         return words.collect::<Vec<_>>().join(" ");
@@ -1786,12 +1805,16 @@ const SLASH_UNITS: &[&str] = &[
 /// `word` with each slash replaced by a space, when every part it separates is a word of two
 /// letters or more and not a unit; `None` otherwise, which leaves "c/o", "km/h", "mg/kg", dates
 /// and fractions alone.
-fn split_slash(word: &str) -> Option<String> {
+fn split_slash(word: &str, lang: Lang) -> Option<String> {
     let body = word.trim_end_matches(|c: char| c.is_ascii_punctuation() && c != '/');
     let parts: Vec<&str> = body.split('/').collect();
     let wordlike = |p: &&str| {
         p.chars().count() >= 2 && p.chars().all(char::is_alphabetic) && !SLASH_UNITS.contains(p)
     };
+    // Italian "e/o", "and/or", is two words of one letter that still read as words.
+    if lang == Lang::It && body.eq_ignore_ascii_case("e/o") {
+        return Some(format!("{} {}{}", &body[..1], &body[2..], &word[body.len()..]));
+    }
     (parts.len() > 1 && parts.iter().all(wordlike))
         .then(|| format!("{}{}", parts.join(" "), &word[body.len()..]))
 }
@@ -2025,6 +2048,14 @@ mod tests {
                 "Il bilancio è di 1 milione 234 mila 567 euro.",
             ),
             (Lang::It, "Costa €5.", "Costa 5 euro."),
+            (Lang::It, "A est del 35°W e a 20°N.", "A est del 35 gradi ovest e a 20 gradi nord."),
+            (
+                Lang::It,
+                "Il fuso è 30°E, oltre i 30°C.",
+                "Il fuso è 30 gradi est, oltre i 30 gradi.",
+            ),
+            (Lang::It, "In formato cartaceo e/o online.", "In formato cartaceo e o online."),
+            (Lang::It, "Andò a St. Louis, nel Missouri.", "Andò a Saint Louis, nel Missouri."),
             (Lang::Nl, "Het kost € 5,50.", "Het kost 5 euro 50."),
             (Lang::Nl, "Er wonen 70449 mensen.", "Er wonen 70 duizend 449 mensen."),
             (Lang::Hi, "इसकी कीमत ₹ 500 है।", "इसकी कीमत पाँच सौ रुपये है।"),
