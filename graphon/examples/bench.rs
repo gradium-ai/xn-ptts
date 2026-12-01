@@ -19,10 +19,12 @@
 //!
 //! Model load and the first `--warmup` iterations are left out of the statistics.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use graphon::checkpoint::Checkpoint;
 use graphon::graphlet::{self, Graphlet};
 use graphon::{Arch, Graphon, SpeechStream, config};
 use xn::{BackendQ, Tensor, WithDTypeF};
@@ -111,18 +113,20 @@ fn pace(args: &Args, start: Instant, budget: Duration, step: usize) {
     }
 }
 
-fn graphon<Q, C>(args: &Args, config: config::Config, pcm: &[f32]) -> Result<Report>
+fn graphon<Q, C>(
+    args: &Args,
+    checkpoint: &Checkpoint,
+    config: config::Config,
+    pcm: &[f32],
+) -> Result<Report>
 where
     Q: BackendQ<B = xn::CpuDevice>,
     C: BackendQ<T = Q::T, B = Q::B>,
 {
     let start = Instant::now();
-    let model = Graphon::<Q, C>::load_files(
-        config,
-        &args.model.join("model.safetensors"),
-        &args.model.join("gemimi.safetensors"),
-        xn::CPU,
-    )?;
+    let encoder = checkpoint.encoder.as_ref().expect("a Graphon export has an encoder");
+    let model =
+        Arc::new(Graphon::<Q, C>::load_files(config, &checkpoint.weights, encoder, xn::CPU)?);
     let load = start.elapsed();
     let frame = model.config.frame_size();
     let chunk = frame * args.encoder_chunk;
@@ -197,7 +201,12 @@ where
     Ok(Report { name: "graphon", load, steps, budget, flush_steps, first, flush, stages, total })
 }
 
-fn graphlet<Q, C>(args: &Args, config: graphlet::Config, pcm: &[f32]) -> Result<Report>
+fn graphlet<Q, C>(
+    args: &Args,
+    checkpoint: &Checkpoint,
+    config: graphlet::Config,
+    pcm: &[f32],
+) -> Result<Report>
 where
     Q: BackendQ<B = xn::CpuDevice>,
     C: BackendQ<T = Q::T, B = Q::B>,
@@ -206,8 +215,7 @@ where
         bail!("--encoder-chunk: Graphlet encodes the audio as it arrives");
     }
     let start = Instant::now();
-    let model =
-        Graphlet::<Q, C>::load_files(config, &args.model.join("model.safetensors"), xn::CPU)?;
+    let model = Arc::new(Graphlet::<Q, C>::load_files(config, &checkpoint.weights, xn::CPU)?);
     let load = start.elapsed();
     let frame = model.config.frame_size();
     if pcm.len() < 2 * frame {
@@ -311,14 +319,14 @@ fn print(args: &Args, report: Report) {
     );
 }
 
-fn run<Q, C>(args: &Args, config: Config, pcm: &[f32]) -> Result<()>
+fn run<Q, C>(args: &Args, checkpoint: &Checkpoint, config: Config, pcm: &[f32]) -> Result<()>
 where
     Q: BackendQ<B = xn::CpuDevice>,
     C: BackendQ<T = Q::T, B = Q::B>,
 {
     let report = match config {
-        Config::Graphon(config) => graphon::<Q, C>(args, config, pcm)?,
-        Config::Graphlet(config) => graphlet::<Q, C>(args, config, pcm)?,
+        Config::Graphon(config) => graphon::<Q, C>(args, checkpoint, config, pcm)?,
+        Config::Graphlet(config) => graphlet::<Q, C>(args, checkpoint, config, pcm)?,
     };
     print(args, report);
     Ok(())
@@ -332,15 +340,16 @@ fn main() -> Result<()> {
     if let Some(threads) = args.threads {
         xn::set_num_threads(threads);
     }
-    let path = args.model.join("config.json");
-    let (config, sr) = match Arch::of(&args.model)? {
+    let checkpoint = Checkpoint::open(&args.model)?;
+    let path = &checkpoint.config;
+    let (config, sr) = match checkpoint.arch {
         Arch::Graphon => {
-            let config = config::Config::load(&path)?;
+            let config = config::Config::load(path)?;
             let sr = config.sample_rate;
             (Config::Graphon(config), sr)
         }
         Arch::Graphlet => {
-            let config = graphlet::Config::load(&path)?;
+            let config = graphlet::Config::load(path)?;
             let sr = config.sample_rate();
             (Config::Graphlet(config), sr)
         }
@@ -361,9 +370,9 @@ fn main() -> Result<()> {
     macro_rules! encoder {
         ($q:ty) => {
             match args.encoder_quant.as_str() {
-                "f32" => run::<$q, F32>(&args, config, &pcm),
-                "q8_0" | "q8" => run::<$q, Q80F32>(&args, config, &pcm),
-                "q4_0" | "q4" => run::<$q, Q40F32>(&args, config, &pcm),
+                "f32" => run::<$q, F32>(&args, &checkpoint, config, &pcm),
+                "q8_0" | "q8" => run::<$q, Q80F32>(&args, &checkpoint, config, &pcm),
+                "q4_0" | "q4" => run::<$q, Q40F32>(&args, &checkpoint, config, &pcm),
                 other => bail!("unsupported --encoder-quant {other}"),
             }
         };

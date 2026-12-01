@@ -8,9 +8,11 @@
 //! stays silent for each of a few windows.
 //!
 //! [`graphlet`] is a much smaller model with its own encoder on log-mel features and the same
-//! token stream. [`Arch::of`] tells which of the two an export folder holds.
+//! token stream. [`checkpoint::Checkpoint`] finds an export, in a folder or on the Hugging Face
+//! Hub, and tells which of the two it holds.
 
 mod attention;
+pub mod checkpoint;
 pub mod config;
 mod decoder;
 pub mod gemimi;
@@ -19,14 +21,16 @@ pub mod tokenizer;
 pub mod trunk;
 pub mod vad;
 
+use checkpoint::Checkpoint;
 use config::Config;
 use gemimi::{Gemimi, GemimiState};
+use std::sync::Arc;
 use trunk::{Trunk, TrunkState};
 use vad::Vad;
 use xn::nn::VB;
 use xn::{BackendQ, Result, Tensor, WithDTypeF};
 
-/// Which model an export folder holds.
+/// Which model an export holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
     /// [`Graphon`]: a Gemimi encoder and a trunk.
@@ -36,10 +40,9 @@ pub enum Arch {
 }
 
 impl Arch {
-    /// Read the folder's `config.json`: a Graphlet's has an `lm`, a Graphon's a `trunk`.
-    pub fn of(dir: &std::path::Path) -> Result<Self> {
-        let path = dir.join("config.json");
-        let config: serde_json::Value = config::read_json(&path)?;
+    /// Read an export's `config.json`: a Graphlet's has an `lm`, a Graphon's a `trunk`.
+    pub(crate) fn read(path: &std::path::Path) -> Result<Self> {
+        let config: serde_json::Value = config::read_json(path)?;
         match (config.get("trunk"), config.get("lm")) {
             (Some(_), None) => Ok(Self::Graphon),
             (None, Some(_)) => Ok(Self::Graphlet),
@@ -58,15 +61,13 @@ pub struct Graphon<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B> = Q> {
 }
 
 impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
-    /// Load from an export directory: `config.json`, `model.safetensors`, `gemimi.safetensors`.
-    pub fn load(dir: &std::path::Path, device: Q::B) -> Result<Self> {
-        let config = Config::load(&dir.join("config.json"))?;
-        Self::load_files(
-            config,
-            &dir.join("model.safetensors"),
-            &dir.join("gemimi.safetensors"),
-            device,
-        )
+    /// Load a Graphon export.
+    pub fn load(checkpoint: &Checkpoint, device: Q::B) -> Result<Self> {
+        let Some(encoder) = &checkpoint.encoder else {
+            xn::bail!("{} is not a Graphon export", checkpoint.config.display())
+        };
+        let config = Config::load(&checkpoint.config)?;
+        Self::load_files(config, &checkpoint.weights, encoder, device)
     }
 
     pub fn load_files(
@@ -97,11 +98,11 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         Ok(Self { config, gemimi, trunk, vad, device })
     }
 
-    /// A new stream. It runs the voice activity heads when the model has them
-    /// ([`Stream::set_vad`] turns them off).
-    pub fn stream(&self) -> Result<Stream<'_, Q, C>> {
+    /// A new stream, which holds on to the model. It runs the voice activity heads when the model
+    /// has them ([`Stream::set_vad`] turns them off).
+    pub fn stream(self: &Arc<Self>) -> Result<Stream<Q, C>> {
         Ok(Stream {
-            model: self,
+            model: self.clone(),
             gemimi: self.gemimi.init_state(1)?,
             trunk: self.trunk.init_state(1)?,
             pending: Vec::new(),
@@ -113,8 +114,8 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
 
 /// One stream of audio, driven through [`SpeechStream`]: push samples as they arrive, and each
 /// whole step's worth runs at once.
-pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
-    model: &'a Graphon<Q, C>,
+pub struct Stream<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
+    model: Arc<Graphon<Q, C>>,
     pub gemimi: GemimiState<Q::T, Q::B>,
     pub trunk: TrunkState<Q::T, Q::B>,
     pending: Vec<f32>,
@@ -123,10 +124,10 @@ pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
     inactivity: Vec<f32>,
 }
 
-impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
+impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<Q, C> {
     /// One step: exactly one frame of samples in, one text token out.
     pub fn step(&mut self, frame: &[f32]) -> Result<u32> {
-        let model = self.model;
+        let model = &*self.model;
         let samples = frame.iter().map(|&s| Q::T::from_f32(s)).collect();
         let pcm = Tensor::from_vec(samples, (1, 1, frame.len()), &model.device)?;
         let latent = model.gemimi.step(&pcm, &mut self.gemimi)?;
@@ -182,7 +183,7 @@ pub trait SpeechStream {
     }
 }
 
-impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> SpeechStream for Stream<'_, Q, C> {
+impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> SpeechStream for Stream<Q, C> {
     fn sample_rate(&self) -> usize {
         self.model.config.sample_rate
     }

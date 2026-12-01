@@ -9,8 +9,16 @@ The crate also runs Graphlet, a much smaller model with the same token stream (s
 [Graphlet](#graphlet)). `transcribe` and `bench` take either kind of export and tell them apart by
 their `config.json`.
 
-One stream at a time, on the CPU. Graphon's `transcribe` also runs on CUDA (`--features cuda`,
-`--device cuda`, float32 weights).
+Each stream transcribes one audio stream, and any number of streams can share a loaded model.
+Graphon runs on the CPU or, with float32 weights, on CUDA (`--features cuda`); Graphlet runs on
+the CPU.
+
+```rust
+let checkpoint = graphon::checkpoint::Checkpoint::locate("hf://owner/name")?;
+let model = Arc::new(Graphon::<xn::quantized::Q80F32>::load(&checkpoint, xn::CPU)?);
+let mut stream = model.stream()?;
+let tokens = stream.push(&pcm)?;
+```
 
 ## Exports
 
@@ -20,6 +28,11 @@ inputs, the initial audio token's embedding and the sum of the conditioners, are
 `model.safetensors`, so a checkpoint's conditions are fixed when it is exported; `config.json`
 records them under `conditions`.
 
+`checkpoint::Checkpoint::open` finds an export in a folder, and `Checkpoint::locate` in a folder
+or, with the `hub` feature, in a Hugging Face repo named `hf://owner/name[@revision]`, downloaded
+to the Hugging Face cache as Phonon's checkpoints are. `checkpoint.arch` tells the two models
+apart.
+
 ## Transcribe
 
 ```
@@ -27,7 +40,8 @@ cargo run -r -p graphon --features accelerate --example transcribe -- \
     --model <export> [--quant q8_0] a.wav b.flac
 ```
 
-`--quant q8_0` quantizes the transformers' linears; Graphon's SEANet convs always stay float32.
+`--model` takes a folder or an `hf://` repo. `--quant q8_0` quantizes the transformers' linears;
+Graphon's SEANet convs always stay float32.
 
 ## The token stream
 

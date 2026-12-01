@@ -7,7 +7,11 @@ use super::{Graphlet, host};
 type F32 = xn::Unquantized<f32, xn::CpuDevice>;
 
 /// The latent frames of `pcm` pushed `piece` samples at a time.
-fn latents(model: &Graphlet<F32>, pcm: &[f32], piece: usize) -> xn::Result<Vec<Vec<f32>>> {
+fn latents(
+    model: &std::sync::Arc<Graphlet<F32>>,
+    pcm: &[f32],
+    piece: usize,
+) -> xn::Result<Vec<Vec<f32>>> {
     let mut stream = model.stream()?;
     for chunk in pcm.chunks(piece) {
         stream.encode(chunk)?;
@@ -21,7 +25,8 @@ fn latents_do_not_depend_on_how_the_audio_is_cut() -> xn::Result<()> {
         eprintln!("GRAPHLET_MODEL is not set, skipping");
         return Ok(());
     };
-    let model = Graphlet::<F32>::load(std::path::Path::new(&dir), xn::CPU)?;
+    let checkpoint = crate::checkpoint::Checkpoint::open(&dir)?;
+    let model = std::sync::Arc::new(Graphlet::<F32>::load(&checkpoint, xn::CPU)?);
     let rate = model.config.sample_rate();
     // Four seconds, well past the encoder's attention window: a sweep and some noise.
     let pcm: Vec<f32> = (0..4 * rate)

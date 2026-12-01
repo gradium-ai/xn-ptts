@@ -23,6 +23,7 @@ mod lm;
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use encoder::{Encoder, EncoderState};
 use lm::{Lm, LmState};
@@ -195,10 +196,13 @@ pub struct Graphlet<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B> = Q> {
 }
 
 impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
-    /// Load from an export directory: `config.json` and `model.safetensors`.
-    pub fn load(dir: &std::path::Path, device: Q::B) -> Result<Self> {
-        let config = Config::load(&dir.join("config.json"))?;
-        Self::load_files(config, &dir.join("model.safetensors"), device)
+    /// Load a Graphlet export.
+    pub fn load(checkpoint: &crate::checkpoint::Checkpoint, device: Q::B) -> Result<Self> {
+        if checkpoint.arch != crate::Arch::Graphlet {
+            xn::bail!("{} is not a Graphlet export", checkpoint.config.display())
+        }
+        let config = Config::load(&checkpoint.config)?;
+        Self::load_files(config, &checkpoint.weights, device)
     }
 
     pub fn load_files(config: Config, model: &std::path::Path, device: Q::B) -> Result<Self> {
@@ -210,9 +214,10 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
         Ok(Self { config, encoder, lm, device })
     }
 
-    pub fn stream(&self) -> Result<Stream<'_, Q, C>> {
+    /// A new stream, which holds on to the model.
+    pub fn stream(self: &Arc<Self>) -> Result<Stream<Q, C>> {
         Ok(Stream {
-            model: self,
+            model: self.clone(),
             encoder: self.encoder.init_state(),
             lm: self.lm.init_state(self.config.text.card, &self.device)?,
             stacking: Vec::new(),
@@ -225,8 +230,8 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
 /// One stream of audio, driven through [`crate::SpeechStream`]: `push` takes samples as they
 /// arrive and runs a step for every latent frame they complete; [`Stream::encode`] and
 /// [`Stream::step`] are its two halves.
-pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
-    model: &'a Graphlet<Q, C>,
+pub struct Stream<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
+    model: Arc<Graphlet<Q, C>>,
     encoder: EncoderState,
     lm: LmState<Q::T, Q::B>,
     /// Encoder output frames not yet stacked into a latent frame, `[output_dims]` each.
@@ -237,7 +242,7 @@ pub struct Stream<'a, Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> {
     pushed: usize,
 }
 
-impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
+impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<Q, C> {
     /// Run the encoder over new samples and queue the latent frames they complete.
     pub fn encode(&mut self, pcm: &[f32]) -> Result<()> {
         self.pushed += pcm.len();
@@ -268,7 +273,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Stream<'_, Q, C> {
     }
 }
 
-impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> crate::SpeechStream for Stream<'_, Q, C> {
+impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> crate::SpeechStream for Stream<Q, C> {
     fn sample_rate(&self) -> usize {
         self.model.config.sample_rate()
     }
