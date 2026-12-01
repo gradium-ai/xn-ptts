@@ -867,20 +867,23 @@ fn plan_chunks<Q: BackendQ>(
     normalize: Normalize,
     fit_to: Option<usize>,
 ) -> Result<Vec<Chunk>> {
-    let tokenizer = match model.flow_lm.conditioner.tokenizer.as_ref() {
-        Some(tokenizer) => tokenizer.as_ref(),
-        None => {
-            return Err(Error::unsupported(
-                "this model was loaded without a tokenizer; pass one to \
-                 SynthBuilder::tokenizer, or use the lower-level TTSModel API with \
-                 pre-tokenized input",
-            ));
-        }
-    };
+    let tokenizer = model_tokenizer(model)?;
     let chunks = plan::chunks(tokenizer, text, normalize, max_tokens_per_chunk, frame_rate)?;
     match fit_to {
         Some(max) => plan::fit_or_error(chunks, max, tokenizer, frame_rate),
         None => Ok(chunks),
+    }
+}
+
+/// The tokenizer text is read with, which a model loaded with none lacks.
+fn model_tokenizer<Q: BackendQ>(model: &TTSModel<Q>) -> Result<&dyn crate::Tokenizer> {
+    match model.flow_lm.conditioner.tokenizer.as_ref() {
+        Some(tokenizer) => Ok(tokenizer.as_ref()),
+        None => Err(Error::unsupported(
+            "this model was loaded without a tokenizer; pass one to \
+             SynthBuilder::tokenizer, or use the lower-level TTSModel API with \
+             pre-tokenized input",
+        )),
     }
 }
 
@@ -1163,6 +1166,10 @@ impl<Q: BackendQ> SessionApi for SessionOf<Q> {
 
     fn tokenize(&self, text: &str) -> Result<Vec<u32>> {
         Ok(self.model.flow_lm.conditioner.tokenize(text)?)
+    }
+
+    fn complete_sentences(&self, text: &str) -> Result<Option<usize>> {
+        plan::complete_sentences(model_tokenizer(&self.model)?, text, self.normalize)
     }
 
     fn stream_tokens(
@@ -2152,6 +2159,11 @@ pub trait SessionApi: sealed::Sealed + Send + Sync {
     /// As [`Self::say`], with an explicit seed for this request. Every call on a
     /// session otherwise draws the same noise, since the seed is the session's.
     fn say_seeded(&self, text: &str, seed: u64) -> Result<Vec<f32>>;
+
+    /// The length in bytes of the complete sentences at the start of `text`, normalized as this
+    /// session normalizes: see [`plan::complete_sentences`]. For a caller that receives text a
+    /// piece at a time and speaks each sentence once it is complete.
+    fn complete_sentences(&self, text: &str) -> Result<Option<usize>>;
 
     /// Tokenize `text` as given, with none of the preparation [`Self::stream`]
     /// does first — no [`crate::tts_model::prepare_text_prompt`], no sentence splitting.

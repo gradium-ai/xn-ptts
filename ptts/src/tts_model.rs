@@ -532,26 +532,14 @@ pub fn split_into_best_sentences(
     let prepared = prepared.trim().to_string();
     let tokens = tokenizer.encode(&prepared)?;
 
-    // A token ends a sentence when its piece is one of the marks, which the tokenizers keep as
-    // pieces of their own, and which a tokenizer without a piece for a mark never produces.
-    let mut pieces = std::collections::HashMap::new();
-    let mut is_eos = |token: u32| -> Result<bool> {
-        Ok(match pieces.get(&token) {
-            Some(&eos) => eos,
-            None => {
-                let eos = SENTENCE_ENDS.contains(&tokenizer.decode(&[token])?.trim());
-                pieces.insert(token, eos);
-                eos
-            }
-        })
-    };
+    let mut ends = SentenceEnds::new(tokenizer);
 
     // Find sentence boundary indices: positions where a non-EOS token follows one or more EOS tokens.
     let mut sentence_boundaries = vec![0usize];
     let mut prev_was_eos = false;
 
     for (idx, &token) in tokens.iter().enumerate() {
-        if is_eos(token)? {
+        if ends.is_end(token)? {
             prev_was_eos = true;
         } else {
             if prev_was_eos {
@@ -598,6 +586,32 @@ pub fn split_into_best_sentences(
     }
 
     Ok(chunks)
+}
+
+/// Which tokens end a sentence, for [`split_into_best_sentences`] and
+/// [`crate::plan::complete_sentences`].
+///
+/// A token ends a sentence when its piece is one of [`SENTENCE_ENDS`], which the tokenizers keep
+/// as pieces of their own, and which a tokenizer without a piece for a mark never produces.
+pub(crate) struct SentenceEnds<'a> {
+    tokenizer: &'a dyn crate::Tokenizer,
+    pieces: std::collections::HashMap<u32, bool>,
+}
+
+impl<'a> SentenceEnds<'a> {
+    pub(crate) fn new(tokenizer: &'a dyn crate::Tokenizer) -> Self {
+        Self { tokenizer, pieces: std::collections::HashMap::new() }
+    }
+
+    /// Whether `token` ends a sentence.
+    pub(crate) fn is_end(&mut self, token: u32) -> Result<bool> {
+        if let Some(&end) = self.pieces.get(&token) {
+            return Ok(end);
+        }
+        let end = SENTENCE_ENDS.contains(&self.tokenizer.decode(&[token])?.trim());
+        self.pieces.insert(token, end);
+        Ok(end)
+    }
 }
 
 /// The marks a sentence ends with: `.`, `!`, `...` and `?`, then `。`, `！` and `？` in Japanese

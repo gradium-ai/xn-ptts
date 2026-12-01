@@ -16,7 +16,9 @@
 
 use crate::Tokenizer;
 use crate::preprocess::Normalize;
-use crate::tts_model::{prepare_text_prompt, split_into_best_sentences};
+use crate::tts_model::{
+    SENTENCE_ENDS, SentenceEnds, prepare_text_prompt, split_into_best_sentences,
+};
 use crate::{Error, Result};
 
 /// Extra KV-cache entries reserved on top of the text tokens and the generated
@@ -188,6 +190,57 @@ pub fn chunks(
     Ok(chunks)
 }
 
+/// The length in bytes of the complete sentences at the start of `text`, if it has any: where
+/// [`chunks`] would end a sentence, for a caller that receives text in pieces, a word at a time as
+/// a language model writes it, and wants to speak each sentence once it is complete.
+///
+/// A sentence is complete once text follows its end, since the last word could still go on ("3."
+/// of "3.5"). The cut is at a space, or right after a mark of [`SENTENCE_ENDS`] for scripts
+/// written without spaces, and it must leave the text as the model reads it: the text before the
+/// cut, normalized and tokenized, gives the first tokens of the whole, the last of them a sentence
+/// end and the next one not, which is where [`split_into_best_sentences`] ends a sentence. The
+/// last such cut wins, so everything complete is spoken together.
+pub fn complete_sentences(
+    tokenizer: &dyn Tokenizer,
+    text: &str,
+    normalize: Normalize,
+) -> Result<Option<usize>> {
+    let mut cuts: Vec<usize> = text
+        .char_indices()
+        .filter(|&(i, c)| {
+            c.is_whitespace() && !text[..i].trim_end().is_empty()
+                || SENTENCE_ENDS.iter().any(|end| text[..i].ends_with(end))
+        })
+        .map(|(i, _)| i)
+        .filter(|&i| !text[i..].trim().is_empty())
+        .collect();
+    cuts.dedup();
+    if cuts.is_empty() {
+        return Ok(None);
+    }
+    let whole = normalize.apply(text);
+    let whole_tokens = tokenizer.encode(whole.trim())?;
+    let mut ends = SentenceEnds::new(tokenizer);
+    for cut in cuts.into_iter().rev() {
+        let normalized = normalize.apply(&text[..cut]);
+        let before = normalized.trim();
+        // Only a text ending on a mark can end on a mark's token: cheap tests before tokenizing.
+        if !whole.trim_start().starts_with(before)
+            || !SENTENCE_ENDS.iter().any(|end| before.ends_with(end))
+        {
+            continue;
+        }
+        let tokens = tokenizer.encode(before)?;
+        let (Some(&last), Some(&next)) = (tokens.last(), whole_tokens.get(tokens.len())) else {
+            continue;
+        };
+        if whole_tokens.starts_with(&tokens) && ends.is_end(last)? && !ends.is_end(next)? {
+            return Ok(Some(cut));
+        }
+    }
+    Ok(None)
+}
+
 /// Cut every chunk of more than `max` tokens until each piece fits, keeping their order.
 ///
 /// [`chunks`] never cuts inside a sentence. A caller with a fixed KV budget, or a fixed number of
@@ -318,8 +371,8 @@ pub fn max_tokens_for(room: usize, frame_rate: f64) -> usize {
 mod tests {
     use super::*;
 
-    /// One token per word and per `.`, `!` or `?`, so sentence ends get their own ids as
-    /// they do in the real tokenizer.
+    /// One token per word and per `.`, `!`, `?` or closing `"` after it, so sentence ends and the
+    /// quotes that follow them get their own ids as they do in the real tokenizer.
     #[derive(Default)]
     struct Words(std::cell::RefCell<Vec<String>>);
 
@@ -335,7 +388,7 @@ mod tests {
             };
             let mut ids = vec![];
             for word in text.split_whitespace() {
-                let stem = word.trim_end_matches(['.', '!', '?']);
+                let stem = word.trim_end_matches(['.', '!', '?', '"']);
                 if !stem.is_empty() {
                     ids.push(id(stem.to_string()));
                 }
@@ -349,7 +402,7 @@ mod tests {
             let mut text = String::new();
             for &t in tokens {
                 let piece = &vocab[t as usize];
-                if !text.is_empty() && !matches!(piece.as_str(), "." | "!" | "?") {
+                if !text.is_empty() && !matches!(piece.as_str(), "." | "!" | "?" | "\"") {
                     text.push(' ');
                 }
                 text.push_str(piece);
@@ -412,6 +465,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(texts(&fitted), ["一 二 。", "三 四 五 。"]);
+    }
+
+    #[test]
+    fn sentences_are_complete_once_text_follows_their_end() {
+        let tok = Words::default();
+        let cases: &[(&str, Option<&str>)] = &[
+            ("", None),
+            ("Hello world", None),
+            ("Hello world.", None),
+            ("Hello world. ", None),
+            ("Hello world. How", Some("Hello world.")),
+            ("One! Two? Thr", Some("One! Two?")),
+            ("It costs 3.", None),
+            ("It costs 3.5 today", None),
+            // A closing quote is a piece of its own after the mark, so the sentence ends before
+            // it, where `split_into_best_sentences` cuts.
+            ("He said \"stop.\" Then", Some("He said \"stop.")),
+        ];
+        for &(text, expected) in cases {
+            let end = complete_sentences(&tok, text, Normalize::OFF).unwrap();
+            assert_eq!(end.map(|end| &text[..end]), expected, "{text:?}");
+        }
+        let sentences = split_into_best_sentences(&tok, "He said \"stop.\" Then", Some(1)).unwrap();
+        assert_eq!(sentences, ["He said \"stop.", "\" Then."]);
+    }
+
+    #[test]
+    fn a_cut_must_not_change_the_normalization() {
+        let tok = Words::default();
+        let en = Normalize::for_lang(crate::preprocess::Lang::En);
+        // "3." alone reads as a number that ends a sentence, but "3.5" is one number.
+        assert_eq!(complete_sentences(&tok, "It costs 3.5 now", en).unwrap(), None);
+        let text = "It costs 3.5 now. Then";
+        assert_eq!(complete_sentences(&tok, text, en).unwrap(), Some(text.len() - " Then".len()));
+    }
+
+    /// Japanese is written without spaces, and normalization spaces it a character at a time.
+    #[test]
+    fn a_sentence_ends_after_a_mark_with_no_space() {
+        let tok = Words::default();
+        let ja = Normalize::for_lang(crate::preprocess::Lang::Ja);
+        let text = "こんにちは。元気";
+        assert_eq!(complete_sentences(&tok, text, ja).unwrap(), Some("こんにちは。".len()));
+        assert_eq!(complete_sentences(&tok, "こんにちは。", ja).unwrap(), None);
+        assert_eq!(complete_sentences(&tok, "こんにちは", ja).unwrap(), None);
     }
 
     #[test]
