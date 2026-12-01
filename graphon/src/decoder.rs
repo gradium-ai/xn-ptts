@@ -28,7 +28,20 @@ pub(crate) fn argmax(xs: &[f32]) -> usize {
 }
 
 /// FFN widths are padded to this: q8_0 and q4_0 quantize blocks of 32 along a linear's input.
-const FFN_ALIGN: usize = 32;
+pub(crate) const FFN_ALIGN: usize = 32;
+
+/// The gated FFN's weights, `linear_in` `[2 * f, dim]` and `linear_out` `[dim, f]`, padded with
+/// zero units to a width of a whole number of quantization blocks. Zero units change nothing:
+/// silu(0) * 0 = 0, through zero columns.
+pub(crate) fn pad_ffn<T: WithDTypeF, B: Backend>(
+    w_in: &Tensor<T, B>,
+    w_out: &Tensor<T, B>,
+) -> Result<(Tensor<T, B>, Tensor<T, B>)> {
+    let (d, f) = w_out.dims2()?;
+    let pad = f.next_multiple_of(FFN_ALIGN) - f;
+    let w_in = w_in.reshape((2, f, d))?.pad_with_zeros(1, 0, pad)?.reshape((2 * (f + pad), d))?;
+    Ok((w_in, w_out.pad_with_zeros(1, 0, pad)?))
+}
 
 /// A pre-norm decoder layer with Qwen3's attention (RMSNorm on queries and keys before rope, rope
 /// rotating halves rather than pairs) and a SiLU-gated FFN. Keys and values have as many heads as
@@ -52,13 +65,18 @@ impl<Q: BackendQ> Layer<Q> {
     pub(crate) fn load(vb: &Path<Q::B>, cfg: &LayerConfig) -> Result<Self> {
         let (d, h, hd) = (cfg.dim, cfg.num_heads, cfg.head_dim);
         let attn = vb.pp("self_attn");
-        // Zero units added to the FFN change nothing: silu(0) * 0 = 0, through zero columns.
         let (f, ffn) = (cfg.ffn_hidden, cfg.ffn_hidden.next_multiple_of(FFN_ALIGN));
-        let gating = vb.pp("gating");
-        let w_in = gating.pp("linear_in").tensor::<Q::T>("weight", (2 * f, d))?;
-        let w_in = w_in.reshape((2, f, d))?.pad_with_zeros(1, 0, ffn - f)?.reshape((2 * ffn, d))?;
-        let w_out = gating.pp("linear_out").tensor::<Q::T>("weight", (d, f))?;
-        let w_out = w_out.pad_with_zeros(1, 0, ffn - f)?;
+        let (vb_in, vb_out) = (vb.pp("gating").pp("linear_in"), vb.pp("gating").pp("linear_out"));
+        // A width already whole loads as any linear: quantized as stored in a GGUF, which keeps
+        // the FFN padded (see `crate::quantize`).
+        let (gate_in, gate_out) = if vb_out.shape("weight").map(|s| s.dims()) == Some(&[d, ffn][..])
+        {
+            (Q::linear_load(&vb_in, d, 2 * ffn)?, Q::linear_load(&vb_out, ffn, d)?)
+        } else {
+            let w_in = vb_in.tensor::<Q::T>("weight", (2 * f, d))?;
+            let (w_in, w_out) = pad_ffn(&w_in, &vb_out.tensor::<Q::T>("weight", (d, f))?)?;
+            (Q::from_linear(Linear::new(w_in))?, Q::from_linear(Linear::new(w_out))?)
+        };
         Ok(Self {
             norm1: rms_norm(&vb.pp("norm1"), d, cfg.norm_eps)?,
             in_proj: Q::linear_load(attn.pp("in_proj"), d, 3 * h * hd)?,
@@ -66,8 +84,8 @@ impl<Q: BackendQ> Layer<Q> {
             k_norm: rms_norm(&attn.pp("k_norm"), hd, cfg.qk_norm_eps)?,
             out_proj: Q::linear_load(attn.pp("out_proj"), h * hd, d)?,
             norm2: rms_norm(&vb.pp("norm2"), d, cfg.norm_eps)?,
-            gate_in: Q::from_linear(Linear::new(w_in))?,
-            gate_out: Q::from_linear(Linear::new(w_out))?,
+            gate_in,
+            gate_out,
             num_heads: h,
             head_dim: hd,
             ffn,

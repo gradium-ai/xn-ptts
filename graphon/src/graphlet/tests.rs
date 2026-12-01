@@ -25,7 +25,7 @@ fn latents_do_not_depend_on_how_the_audio_is_cut() -> xn::Result<()> {
         eprintln!("GRAPHLET_MODEL is not set, skipping");
         return Ok(());
     };
-    let checkpoint = crate::checkpoint::Checkpoint::open(&dir)?;
+    let checkpoint = crate::checkpoint::Checkpoint::open(&dir, Default::default())?;
     let model = std::sync::Arc::new(Graphlet::<F32>::load(&checkpoint, xn::CPU)?);
     let rate = model.config.sample_rate();
     // Four seconds, well past the encoder's attention window: a sweep and some noise.

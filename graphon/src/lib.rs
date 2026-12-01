@@ -17,6 +17,7 @@ pub mod config;
 mod decoder;
 pub mod gemimi;
 pub mod graphlet;
+pub mod quantize;
 pub mod tokenizer;
 pub mod trunk;
 pub mod vad;
@@ -27,7 +28,6 @@ use gemimi::{Gemimi, GemimiState};
 use std::sync::Arc;
 use trunk::{Trunk, TrunkState};
 use vad::Vad;
-use xn::nn::VB;
 use xn::{BackendQ, Result, Tensor, WithDTypeF};
 
 /// Which model an export holds.
@@ -76,9 +76,8 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         gemimi: &std::path::Path,
         device: Q::B,
     ) -> Result<Self> {
-        let vb = VB::load(&[gemimi], device.clone())?;
-        let gemimi = Gemimi::load(&vb.root(), &config.gemimi)?;
-        let vb = VB::load(&[model], device.clone())?.root();
+        let gemimi = Gemimi::load(&checkpoint::weights(gemimi, &device)?, &config.gemimi)?;
+        let vb = checkpoint::weights(model, &device)?;
         let mut trunk =
             Trunk::load(&vb, &config.trunk, config.text.card, config.gemimi.latent_dim)?;
         let vad = match &config.vad {

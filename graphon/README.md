@@ -14,7 +14,7 @@ Graphon runs on the CPU or, with float32 weights, on CUDA (`--features cuda`); G
 the CPU.
 
 ```rust
-let checkpoint = graphon::checkpoint::Checkpoint::locate("hf://owner/name")?;
+let checkpoint = Checkpoint::locate("hf://owner/name", Weights::Q8)?;
 let model = Arc::new(Graphon::<xn::quantized::Q80F32>::load(&checkpoint, xn::CPU)?);
 let mut stream = model.stream()?;
 let tokens = stream.push(&pcm)?;
@@ -28,9 +28,20 @@ inputs, the initial audio token's embedding and the sum of the conditioners, are
 `model.safetensors`, so a checkpoint's conditions are fixed when it is exported; `config.json`
 records them under `conditions`.
 
+The weights can also be stored as q8_0 GGUF files, `model.q8.gguf` and `gemimi.q8.gguf`,
+which the `quantize` example writes from the float ones. They hold exactly the weights a q8_0
+model quantizes at load, the feed-forward layers already padded, and the rest as stored (the
+SEANet convs float32), so a q8_0 model loads the same weights from either, the GGUF files being a
+smaller download:
+
+```
+cargo run -r -p graphon --example quantize -- <export>
+```
+
 `checkpoint::Checkpoint::open` finds an export in a folder, and `Checkpoint::locate` in a folder
 or, with the `hub` feature, in a Hugging Face repo named `hf://owner/name[@revision]`, downloaded
-to the Hugging Face cache as Phonon's checkpoints are. `checkpoint.arch` tells the two models
+to the Hugging Face cache as Phonon's checkpoints are. `Weights` says which files to take when
+an export has both kinds; each falls back to the other. `checkpoint.arch` tells the two models
 apart.
 
 ## Transcribe
@@ -40,8 +51,8 @@ cargo run -r -p graphon --features accelerate --example transcribe -- \
     --model <export> [--quant q8_0] a.wav b.flac
 ```
 
-`--model` takes a folder or an `hf://` repo. `--quant q8_0` quantizes the transformers' linears;
-Graphon's SEANet convs always stay float32.
+`--model` takes a folder or an `hf://` repo. `--quant q8_0` quantizes the transformers' linears,
+or reads the GGUF files when the export has them; Graphon's SEANet convs always stay float32.
 
 ## The token stream
 
@@ -88,8 +99,8 @@ the one that completes its audio, or on the flush. `Stream::encode` and `Stream:
 two halves of `push`, for a caller that wants to time or schedule them apart. Graphlet runs on
 the CPU only.
 
-Both text decoders pad their feed-forward width with zero units to a multiple of 32 at load,
-which changes nothing but lets `q8_0` quantize any width.
+Both text decoders pad their feed-forward width with zero units to a multiple of 32 at load
+(the GGUF files store it padded), which changes nothing but lets `q8_0` quantize any width.
 
 ## Benchmark
 
