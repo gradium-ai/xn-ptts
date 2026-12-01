@@ -11,7 +11,6 @@
 use crate::{c_string, guarded, nul_separated};
 use graphon::checkpoint::{Checkpoint, Weights};
 use graphon::transcriber::{Event, Session, SessionOptions, Transcriber};
-use ptts::audio::Resampler;
 use ptts::synth::DeviceKind;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -28,8 +27,6 @@ pub struct PttsStt {
 /// One stream of audio on a [`PttsStt`]. It keeps the model alive.
 pub struct PttsSttSession {
     session: Session,
-    /// `None` when the audio comes at the model's rate.
-    resample: Option<Resampler>,
     /// The last step's end-of-turn probabilities, one per window of the model.
     inactivity: Vec<f32>,
 }
@@ -68,18 +65,10 @@ impl PttsStt {
 
     /// A session for audio at `sample_rate` Hz, the model's own for 0.
     fn session(&self, sample_rate: u32) -> Result<PttsSttSession, String> {
-        let rate = self.transcriber.info().sample_rate;
-        let from = if sample_rate == 0 { rate } else { sample_rate as usize };
-        // In 10 ms chunks, as the servers resample their streams.
-        let resample = match from == rate {
-            true => None,
-            false => {
-                Some(Resampler::new(from, rate, from.div_ceil(100)).map_err(|e| e.to_string())?)
-            }
-        };
-        let session =
-            self.transcriber.session(&SessionOptions::default()).map_err(|e| e.to_string())?;
-        Ok(PttsSttSession { session, resample, inactivity: vec![] })
+        let sample_rate = (sample_rate > 0).then_some(sample_rate as usize);
+        let options = SessionOptions { sample_rate, ..SessionOptions::default() };
+        let session = self.transcriber.session(&options).map_err(|e| e.to_string())?;
+        Ok(PttsSttSession { session, inactivity: vec![] })
     }
 }
 
@@ -91,26 +80,17 @@ impl PttsSttSession {
         flush: bool,
         word: &mut dyn FnMut(&str, f64, f64),
     ) -> Result<(), String> {
-        let Self { session, resample, inactivity } = self;
-        let mut emit = |event: Event| match event {
-            Event::Word { text, start_s, stop_s } => word(&text, start_s, stop_s),
-            // A step that ran with others in one call carries none: the last one has them.
-            Event::Step { inactivity: step, .. } if !step.is_empty() => {
-                *inactivity = step.into_iter().map(|(_, probability)| probability).collect()
+        let mut emit = |event: Event| {
+            if let Event::Word { text, start_s, stop_s } = event {
+                word(&text, start_s, stop_s)
             }
-            Event::Step { .. } => {}
         };
-        let mut push = |pcm: &[f32]| session.push(pcm, &mut emit).map_err(|e| e.to_string());
-        match resample {
-            Some(resample) => push(&resample.push(pcm).map_err(|e| e.to_string())?)?,
-            None => push(pcm)?,
-        }
+        self.session.push(pcm, &mut emit).map_err(|e| e.to_string())?;
         if flush {
-            if let Some(resample) = resample {
-                push(&resample.flush().map_err(|e| e.to_string())?)?;
-            }
-            session.flush(&mut emit).map_err(|e| e.to_string())?;
+            self.session.flush(&mut emit).map_err(|e| e.to_string())?;
         }
+        // Kept as bare floats, which `ptts_stt_inactivity` hands out.
+        self.inactivity = self.session.inactivity().iter().map(|&(_, p)| p).collect();
         Ok(())
     }
 }

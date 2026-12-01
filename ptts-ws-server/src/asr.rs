@@ -359,6 +359,8 @@ fn infer(
     let options = SessionOptions {
         initial_silence_steps: config.initial_silence_frames,
         flush_steps: Some(config.flush_frames),
+        // The decoder hands over audio at the model's rate.
+        ..SessionOptions::default()
     };
     let mut session = transcriber.session(&options)?;
     let info = transcriber.info();

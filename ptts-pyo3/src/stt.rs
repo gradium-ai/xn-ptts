@@ -15,7 +15,6 @@ use crate::{IntoPy, poisoned, to_py_err};
 use graphon::checkpoint::{Checkpoint, Weights};
 use graphon::transcriber::{Event, Session, SessionOptions, Transcriber};
 use numpy::PyReadonlyArray1;
-use ptts::audio::Resampler;
 use ptts::synth::DeviceKind;
 use pyo3::exceptions as exc;
 use pyo3::prelude::*;
@@ -178,10 +177,10 @@ impl Stt {
         let mut live = self.live(py, from)?;
         let mut words = Vec::new();
         for piece in pcm.chunks(from * PUSH_SECONDS) {
-            words.extend(py.detach(|| live.run(piece, false).py())?);
+            words.extend(py.detach(|| hear(&mut live, piece, false).py())?);
             py.check_signals()?;
         }
-        words.extend(py.detach(|| live.run(&[], true).py())?);
+        words.extend(py.detach(|| hear(&mut live, &[], true).py())?);
         Ok(words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "))
     }
 
@@ -207,18 +206,9 @@ impl Stt {
 
 impl Stt {
     /// A new session for audio at `from` Hz.
-    fn live(&self, py: Python<'_>, from: usize) -> PyResult<Live> {
-        let transcriber = &self.inner;
-        py.detach(|| {
-            let rate = transcriber.info().sample_rate;
-            // In 10 ms chunks, as the servers resample their streams.
-            let resample = match from == rate {
-                true => None,
-                false => Some(Resampler::new(from, rate, from.div_ceil(100)).py()?),
-            };
-            let session = transcriber.session(&SessionOptions::default()).py()?;
-            Ok(Live { session, resample, inactivity: vec![] })
-        })
+    fn live(&self, py: Python<'_>, from: usize) -> PyResult<Session> {
+        let options = SessionOptions { sample_rate: Some(from), ..SessionOptions::default() };
+        py.detach(|| self.inner.session(&options).py())
     }
 }
 
@@ -247,40 +237,19 @@ impl Word {
     }
 }
 
-/// A session and what the caller's audio goes through on its way to it.
-struct Live {
-    session: Session,
-    /// `None` when the audio comes at the model's rate.
-    resample: Option<Resampler>,
-    /// The last step's end-of-turn probabilities, as `(window_s, probability)`.
-    inactivity: Vec<(f32, f32)>,
-}
-
-impl Live {
-    /// Run `pcm`, and the flush after it when `flush`; the words that came out.
-    fn run(&mut self, pcm: &[f32], flush: bool) -> xn::Result<Vec<Word>> {
-        let Self { session, resample, inactivity } = self;
-        let mut words = Vec::new();
-        let mut emit = |event: Event| match event {
-            Event::Word { text, start_s, stop_s } => {
-                words.push(Word { text, start: start_s, end: stop_s })
-            }
-            // A step that ran with others in one call carries none: the last one has them.
-            Event::Step { inactivity: step, .. } if !step.is_empty() => *inactivity = step,
-            Event::Step { .. } => {}
-        };
-        match resample {
-            Some(resample) => session.push(&resample.push(pcm)?, &mut emit)?,
-            None => session.push(pcm, &mut emit)?,
+/// Run `pcm` through `session`, and the flush after it when `flush`; the words that came out.
+fn hear(session: &mut Session, pcm: &[f32], flush: bool) -> xn::Result<Vec<Word>> {
+    let mut words = Vec::new();
+    let mut emit = |event: Event| {
+        if let Event::Word { text, start_s, stop_s } = event {
+            words.push(Word { text, start: start_s, end: stop_s })
         }
-        if flush {
-            if let Some(resample) = resample {
-                session.push(&resample.flush()?, &mut emit)?;
-            }
-            session.flush(&mut emit)?;
-        }
-        Ok(words)
+    };
+    session.push(pcm, &mut emit)?;
+    if flush {
+        session.flush(&mut emit)?;
     }
+    Ok(words)
 }
 
 /// A live transcription of one stream of audio.
@@ -288,7 +257,7 @@ impl Live {
 pub struct SttSession {
     // A session is `Send` but not `Sync`, while `#[pyclass]` wants both; the mutex bridges
     // that, and keeps two threads from interleaving one stream's audio.
-    inner: Mutex<Live>,
+    inner: Mutex<Session>,
     sample_rate: usize,
 }
 
@@ -305,7 +274,7 @@ impl SttSession {
     /// and for a model without end-of-turn heads.
     #[getter]
     fn inactivity(&self) -> PyResult<Vec<(f32, f32)>> {
-        Ok(self.inner.lock().map_err(|_| poisoned())?.inactivity.clone())
+        Ok(self.inner.lock().map_err(|_| poisoned())?.inactivity().to_vec())
     }
 
     /// Feed audio, in pieces of any length: a 1-D float32 array of mono samples in [-1, 1] at
@@ -327,6 +296,6 @@ impl SttSession {
     /// The lock is taken inside `py.detach`, and released before the GIL is taken back.
     fn run(&self, py: Python<'_>, pcm: Vec<f32>, flush: bool) -> PyResult<Vec<Word>> {
         let inner = &self.inner;
-        py.detach(move || inner.lock().map_err(|_| poisoned())?.run(&pcm, flush).py())
+        py.detach(move || hear(&mut *inner.lock().map_err(|_| poisoned())?, &pcm, flush).py())
     }
 }

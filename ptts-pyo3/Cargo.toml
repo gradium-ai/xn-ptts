@@ -19,7 +19,7 @@ crate-type = ["cdylib"]
 xn = { workspace = true }
 # `audio`: speech-to-text takes audio files, and audio at another rate than the model's.
 ptts = { workspace = true, features = ["hf", "hub", "audio"] }
-graphon = { path = "../graphon", features = ["hub"] }
+graphon = { path = "../graphon", features = ["hub", "audio"] }
 numpy = "0.28"
 # `abi3-py39`: one wheel per platform for every CPython from 3.9 on, rather than one
 # per interpreter. This crate takes minutes to compile, so the alternative is a release
