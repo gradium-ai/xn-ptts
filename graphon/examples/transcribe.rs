@@ -10,7 +10,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use graphon::checkpoint::Checkpoint;
+use graphon::checkpoint::{Checkpoint, Weights};
 use graphon::graphlet::Graphlet;
 use graphon::tokenizer::Pieces;
 use graphon::{Arch, Graphon, SpeechStream};
@@ -26,7 +26,7 @@ struct Args {
     model: String,
 
     /// Weights of the text decoder and the encoder's transformer: f32 or q8_0, quantized at
-    /// load. The GPU takes f32 only.
+    /// load, or read from the export's q8_0 GGUF files when it has them. The GPU takes f32 only.
     #[arg(long, default_value = "f32")]
     quant: String,
 
@@ -131,7 +131,10 @@ fn main() -> Result<()> {
     if let Some(threads) = args.threads {
         xn::set_num_threads(threads);
     }
-    let checkpoint = Checkpoint::locate(&args.model)?;
+    // The q8_0 GGUF files, when the export has them, load to the same q8_0 weights.
+    let weights =
+        if matches!(args.quant.as_str(), "q8_0" | "q8") { Weights::Q8 } else { Weights::Float };
+    let checkpoint = Checkpoint::locate(&args.model, weights)?;
     let c = &checkpoint;
     match (args.device.as_str(), args.quant.as_str()) {
         ("cpu", "f32") => transcribe::<xn::Unquantized<f32, xn::CpuDevice>>(&args, c, xn::CPU),

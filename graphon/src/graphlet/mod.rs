@@ -207,7 +207,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
 
     pub fn load_files(config: Config, model: &std::path::Path, device: Q::B) -> Result<Self> {
         config.validate()?;
-        let vb = xn::nn::VB::load(&[model], device.clone())?.root();
+        let vb = crate::checkpoint::weights(model, &device)?;
         let e = &config.encoder;
         let encoder = Encoder::load(&vb, e, &config.frontend)?;
         let lm = Lm::load(&vb, &config.lm, config.text.card, e.output_dims * e.stack)?;

@@ -41,3 +41,7 @@ path = "examples/transcribe.rs"
 [[example]]
 name = "bench"
 path = "examples/bench.rs"
+
+[[example]]
+name = "quantize"
+path = "examples/quantize.rs"

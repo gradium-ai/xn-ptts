@@ -11,8 +11,9 @@
 //! Each iteration runs a fresh stream over the whole file on this thread, one step at a time:
 //! encoder, then text decoder. With Graphon, `--encoder-chunk N` encodes N steps of audio per
 //! encoder call instead, as a caller with buffered audio could; the trunk still runs one step at
-//! a time. Weights load as f32 safetensors and `--quant` / `--encoder-quant` quantize the linears
-//! at load: all of the text decoder's and the encoder transformer's.
+//! a time. `--quant` / `--encoder-quant` quantize the linears at load: all of the text decoder's
+//! and the encoder transformer's. With q8_0 for both, the weights come from the export's q8_0
+//! GGUF files when it has them, which load to the same weights.
 //!
 //! Steps run back to back by default; `--realtime` paces them like live audio, one per 80 ms,
 //! which lets a phone's CPU clock down between steps as it would in an app.
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use graphon::checkpoint::Checkpoint;
+use graphon::checkpoint::{Checkpoint, Weights};
 use graphon::graphlet::{self, Graphlet};
 use graphon::{Arch, Graphon, SpeechStream, config};
 use xn::{BackendQ, Tensor, WithDTypeF};
@@ -340,7 +341,12 @@ fn main() -> Result<()> {
     if let Some(threads) = args.threads {
         xn::set_num_threads(threads);
     }
-    let checkpoint = Checkpoint::open(&args.model)?;
+    let q8 = |quant: &str| matches!(quant, "q8_0" | "q8");
+    let weights = match q8(&args.quant) && q8(&args.encoder_quant) {
+        true => Weights::Q8,
+        false => Weights::Float,
+    };
+    let checkpoint = Checkpoint::open(&args.model, weights)?;
     let path = &checkpoint.config;
     let (config, sr) = match checkpoint.arch {
         Arch::Graphon => {
