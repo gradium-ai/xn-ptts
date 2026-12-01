@@ -3,6 +3,7 @@
 *
 !Cargo.toml
 !Cargo.lock
+!graphon
 !ptts
 !ptts-coreml
 !ptts-ffi
