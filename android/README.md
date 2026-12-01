@@ -111,6 +111,43 @@ The wrapper turns failures into `IllegalStateException`, and rethrows from `spea
 callback throws. This example loads the model for one sentence only to stay short; an app should
 keep its `PhononTTS` open.
 
+#### Speech to text
+
+[`Graphon.kt`](Graphon.kt) wraps the speech-to-text calls the same way: copy it beside
+`PhononTTS.kt`. It loads a Graphon or Graphlet export folder (`config.json`, the weights and
+`tokenizer.json`), and each session takes the microphone's audio as it arrives:
+
+```kotlin
+thread {
+    val rate = 16000
+    val mic = AudioRecord(
+        MediaRecorder.AudioSource.VOICE_RECOGNITION, rate,
+        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, rate / 10 * 4,
+    )
+    mic.startRecording()
+    Graphon(File(filesDir, "graphon").path).use { stt ->
+        stt.session(rate).use { session ->
+            val pcm = FloatArray(rate / 10)
+            while (listening) {
+                val n = mic.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
+                for (word in session.push(pcm.copyOf(n))) show(word.text)
+                // The speaker has likely finished: bring out the last words.
+                if (session.turnEnded()) session.flush().forEach { show(it.text) }
+            }
+        }
+    }
+    mic.release()
+}
+```
+
+Words come [`delay`](Graphon.kt) seconds behind the audio, and the last ones of a turn at a
+`flush`. `turnEnded` needs an export with end-of-turn heads; without them, flush when your app
+decides the turn is over. `transcribe` takes a whole recording. `Graphon` sets the thread count
+to four, or fewer on a phone with fewer cores, unless `RAYON_NUM_THREADS` is already set: the
+first model the app loads fixes it for the process, so load `Graphon` first, or set
+`RAYON_NUM_THREADS` yourself, when the app also speaks with `PhononTTS`. Recording needs the
+`RECORD_AUDIO` permission.
+
 ### C or C++ with the NDK
 
 Include `ptts.h` and link `libptts_ffi.so`, for example as an imported library in your
