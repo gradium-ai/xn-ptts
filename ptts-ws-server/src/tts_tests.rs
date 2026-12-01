@@ -1,8 +1,10 @@
 use super::*;
+use crate::session::{REQUEST_QUEUE, SEND_TIMEOUT, forward_replies, read_requests};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 struct StalledSocket(Arc<tokio::sync::Notify>);
 

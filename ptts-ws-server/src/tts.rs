@@ -1,144 +1,41 @@
+//! `/speech/tts`: streaming text-to-speech over a WebSocket, in Gradium's text-to-speech
+//! protocol. The client sends `setup`, then `text` to buffer and `flush` to speak it, and
+//! `end_of_stream`; the server answers `ready`, then `audio` for each flush and `flushed`.
+
 use crate::encoder::{Encoder, Format};
-use crate::model::AppState;
 use crate::protocol::{TtsReply, TtsRequest, error_codes};
+use crate::session::{self, Channels, IDLE_TIMEOUT, cancelled};
+use crate::tts_model::TtsApp;
 use anyhow::Result;
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use ptts::synth::{Session, SpeechOptions};
-use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 #[cfg(test)]
-#[path = "handler_tests.rs"]
+#[path = "tts_tests.rs"]
 mod buffering_tests;
 
 const REPLY_QUEUE: usize = 16;
 const AUDIO_QUEUE: usize = 4;
-const REQUEST_QUEUE: usize = 16;
 const MAX_INPUT_CHARS: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a session may wait for its next message before it is closed and its slot freed.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub async fn ws_handler(
-    State(app): State<AppState>,
+    State(app): State<Option<TtsApp>>,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
-    let ws = ws.max_message_size(MAX_MESSAGE_BYTES);
-    use axum::response::IntoResponse;
-    let permit = match app.requests.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return (
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                "the server is busy; retry after an active WebSocket session closes",
-            )
-                .into_response();
-        }
+    let Some(app) = app else {
+        let message = "text-to-speech is not served here; start the server with --tts-model";
+        let reply = TtsReply::Error { code: error_codes::NOT_IMPLEMENTED, message: message.into() };
+        return session::not_served(ws, reply);
     };
-    async fn handle_socket(
-        socket: WebSocket,
-        app: AppState,
-        _permit: tokio::sync::OwnedSemaphorePermit,
-    ) {
-        if let Err(e) = serve(socket, app).await {
-            tracing::error!(error = %e, "ws session terminated");
-        }
-    }
-    // A session retains its primed voice and KV cache between messages, so its
-    // slot is held for the whole connection, including while idle.
-    ws.on_upgrade(move |socket| handle_socket(socket, app, permit))
-}
-
-async fn serve(socket: WebSocket, app: AppState) -> Result<()> {
-    use futures_util::StreamExt;
-    let (tx, rx) = socket.split();
-    let (reply_tx, reply_rx) = mpsc::channel(REPLY_QUEUE);
-    let (request_tx, mut request_rx) = mpsc::channel(REQUEST_QUEUE);
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    // Read independently so a peer Close cancels generation while the request queue has room.
-    let reader = tokio::spawn(read_requests(rx, request_tx, cancel_tx.clone()));
-    let forwarder = tokio::spawn(forward_replies(tx, reply_rx, cancel_rx.clone(), SEND_TIMEOUT));
-
-    let outcome = run_session(app, &mut request_rx, &reply_tx, &mut cancel_rx).await;
-    // run_session has joined any generation before it returns. Normal EOS still drains replies.
-    reader.abort();
-    let _ = reader.await;
-    drop(reply_tx);
-    let forwarded = forwarder.await?;
-    drop(cancel_tx);
-    tracing::info!("websocket session ended");
-    outcome.and(forwarded)
-}
-
-async fn read_requests<S, E>(
-    mut socket: S,
-    requests: mpsc::Sender<Message>,
-    cancel: watch::Sender<bool>,
-) where
-    S: futures_util::Stream<Item = std::result::Result<Message, E>> + Unpin,
-{
-    use futures_util::StreamExt;
-    while let Some(msg) = socket.next().await {
-        match msg {
-            Ok(Message::Close(_)) | Err(_) => break,
-            Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_)) => continue,
-            Ok(msg) => {
-                // A full queue pauses reading until generation catches up. A stalled socket
-                // writer still times out and closes the reply channel, stopping the session.
-                if requests.send(msg).await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    let _ = cancel.send(true);
-}
-
-async fn cancelled(cancel: &mut watch::Receiver<bool>) {
-    while !*cancel.borrow_and_update() {
-        if cancel.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-async fn forward_replies<S>(
-    mut socket: S,
-    mut replies: mpsc::Receiver<TtsReply>,
-    mut cancel: watch::Receiver<bool>,
-    timeout: Duration,
-) -> Result<()>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: std::fmt::Display,
-{
-    use futures_util::SinkExt;
-    loop {
-        let reply = tokio::select! {
-            biased;
-            _ = cancelled(&mut cancel) => return Ok(()),
-            reply = replies.recv() => match reply {
-                Some(reply) => reply,
-                None => break,
-            },
-        };
-        let json = serde_json::to_string(&reply)?;
-        tokio::select! {
-            biased;
-            _ = cancelled(&mut cancel) => return Ok(()),
-            sent = tokio::time::timeout(timeout, socket.send(Message::Text(json.into()))) => {
-                match sent {
-                    Ok(Ok(())) => {},
-                    Ok(Err(e)) => anyhow::bail!("websocket send failed: {e}"),
-                    Err(_) => anyhow::bail!("websocket client stopped reading for {} seconds", timeout.as_secs()),
-                }
-            }
-        }
-    }
-    let _ = tokio::time::timeout(timeout, socket.close()).await;
-    Ok(())
+    let ws = ws.max_message_size(MAX_MESSAGE_BYTES);
+    let slots = app.requests.clone();
+    session::accept(ws, &slots, "/speech/tts", REPLY_QUEUE, move |c: Channels<TtsReply>| {
+        let Channels { mut requests, replies, mut cancel } = c;
+        async move { run_session(app, &mut requests, &replies, &mut cancel).await }
+    })
 }
 
 enum SessionState {
@@ -147,7 +44,7 @@ enum SessionState {
 }
 
 async fn run_session(
-    app: AppState,
+    app: TtsApp,
     stream: &mut mpsc::Receiver<Message>,
     reply_tx: &mpsc::Sender<TtsReply>,
     cancel: &mut watch::Receiver<bool>,
@@ -244,7 +141,7 @@ async fn run_session(
 }
 
 async fn flush_buffer(
-    app: &AppState,
+    app: &TtsApp,
     session: &Session,
     text_buffer: &mut String,
     stream_id: &mut u32,
@@ -276,7 +173,7 @@ async fn flush_buffer(
 }
 
 async fn handle_setup(
-    app: &AppState,
+    app: &TtsApp,
     output_format: String,
     voice: Option<String>,
     voice_id: Option<String>,
@@ -399,7 +296,7 @@ fn resolve_voice(
 }
 
 async fn generate_one(
-    app: &AppState,
+    app: &TtsApp,
     session: &Session,
     text: &str,
     stream_id: u32,
@@ -532,7 +429,7 @@ mod tests {
     async fn session_limit_covers_idle_connections_and_releases_after_close() {
         use ptts::synth::{DeviceKind, Quant};
         let path = std::env::var("PTTS_TEST_MODEL").expect("set PTTS_TEST_MODEL");
-        let app = crate::model::load_ptts(
+        let app = crate::tts_model::load(
             &path,
             None,
             None,
@@ -549,7 +446,7 @@ mod tests {
         .unwrap();
         let router = axum::Router::new()
             .route("/speech/tts", axum::routing::any(ws_handler))
-            .with_state(app.clone());
+            .with_state(Some(app.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/speech/tts", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

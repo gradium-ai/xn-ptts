@@ -3,7 +3,7 @@ name = "ptts-ws-server"
 version.workspace = true
 edition = "2024"
 publish = false
-description.workspace = true
+description = "WebSocket server for Phonon text-to-speech and Graphon speech-to-text"
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -16,6 +16,7 @@ base64 = { workspace = true }
 byteorder = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
+graphon = { path = "../graphon", features = ["hub"] }
 kaudio = { workspace = true }
 ptts = { workspace = true, features = ["hf", "hub"] }
 rubato = { workspace = true }
@@ -34,9 +35,9 @@ tokio-tungstenite = "0.29"
 
 [features]
 default = []
-cuda = ["xn/cuda", "ptts/cuda"]
+cuda = ["xn/cuda", "ptts/cuda", "graphon/cuda"]
 vulkan = ["xn/vulkan", "ptts/vulkan"]
-metal = ["xn/metal", "ptts/metal"]
+metal = ["xn/metal", "ptts/metal", "graphon/metal"]
 webgpu = ["xn/webgpu", "ptts/webgpu"]
-accelerate = ["xn/accelerate", "ptts/accelerate"]
-kai = ["xn/kai", "ptts/kai"]
+accelerate = ["xn/accelerate", "ptts/accelerate", "graphon/accelerate"]
+kai = ["xn/kai", "ptts/kai", "graphon/kai"]

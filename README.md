@@ -461,7 +461,7 @@ Apps built on Phonon, in the [examples repository](https://github.com/gradium-ai
 
 Besides each integration's guide:
 
-- [WebSocket server](ptts-ws-server/README.md): streaming text and audio over one connection.
+- [WebSocket server](ptts-ws-server/README.md): streaming text-to-speech, and speech-to-text with Graphon, each over one connection.
 - [Development](docs/development.md): build packages, run the local demo, and develop from source.
 
 ### Questions and feedback
