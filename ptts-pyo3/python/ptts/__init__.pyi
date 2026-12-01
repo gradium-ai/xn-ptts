@@ -22,8 +22,11 @@ DEFAULT_VOICE_CATALOG: str
 __all__ = [
     "DEFAULT_MODEL",
     "DEFAULT_VOICE_CATALOG",
+    "STT",
     "TTS",
     "AudioStream",
+    "STTSession",
+    "Word",
     "__version__",
     "available_devices",
     "available_quants",
@@ -206,6 +209,111 @@ class AudioStream(Iterator[NDArray[np.float32]]):
         # `TypeError` at runtime and the stub should not type-check it.
         /,
     ) -> bool: ...
+
+class STT:
+    """A loaded speech-to-text model, Graphon or Graphlet.
+
+    `model` is a local export folder, or a Hugging Face repo as `"hf://owner/name"` or
+    `"hf://owner/name@revision"`, downloaded on first use and cached.
+
+    `quant` is `"f32"` (what `None` means) or `"q8_0"`, which reads the export's q8_0 GGUF files
+    when it has them and quantizes at load otherwise. `device` is `"auto"` (what `None` means),
+    `"cpu"` or `"cuda"`: Graphon runs on CUDA with f32 weights, and both models on the CPU
+    otherwise.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        device: str | None = None,
+        quant: str | None = None,
+    ) -> None: ...
+    @property
+    def sample_rate(self) -> int:
+        """Sample rate of the audio the model reads, in Hz. Audio at another rate is resampled."""
+
+    @property
+    def device(self) -> str:
+        """Device the model is running on, `"cpu"` or `"cuda"`."""
+
+    @property
+    def quant(self) -> str:
+        """Weight format loaded, `"f32"` or `"q8_0"`."""
+
+    @property
+    def languages(self) -> list[str]:
+        """The languages the export was made for; empty when it does not say."""
+
+    @property
+    def delay(self) -> float:
+        """Seconds the text runs behind the audio."""
+
+    @property
+    def inactivity_windows(self) -> list[float]:
+        """The windows of the end-of-turn heads, in seconds; empty for a model without them."""
+
+    def transcribe(
+        self,
+        audio: str | PathLike[str] | NDArray[np.float32],
+        *,
+        sample_rate: int | None = None,
+    ) -> str:
+        """Transcribe a whole recording and return its text.
+
+        `audio` is a path to an audio file, or a 1-D float32 array of mono samples in [-1, 1]
+        at `sample_rate`, which is the model's own rate when left out. A file carries its own
+        rate, so `sample_rate` with a path is a `ValueError`.
+        """
+
+    def session(self, *, sample_rate: int | None = None) -> STTSession:
+        """Start a live transcription: push audio as it arrives, get each word as it is written.
+
+        `sample_rate` is the rate of the audio that will be pushed, the model's own when left
+        out. Any number of sessions can run on one model.
+        """
+
+class STTSession:
+    """A live transcription of one stream of audio, from `STT.session`."""
+
+    @property
+    def sample_rate(self) -> int:
+        """Sample rate of the audio `push` takes, in Hz."""
+
+    @property
+    def inactivity(self) -> list[tuple[float, float]]:
+        """The probability that the speaker stays silent for each of the model's windows, as
+        `(window_s, probability)` after the last step of audio.
+
+        Empty before the first step and for a model without end-of-turn heads. A turn has
+        ended when the probability for a long window passes a threshold, 0.5 to start with.
+        """
+
+    def push(self, pcm: NDArray[np.float32]) -> list[Word]:
+        """Feed audio, in pieces of any length: a 1-D float32 array of mono samples in [-1, 1]
+        at `sample_rate`.
+
+        Returns the words the model finished writing, which run `STT.delay` behind the audio.
+        """
+
+    def flush(self) -> list[Word]:
+        """Bring out the last words of the audio pushed so far, by running the model's delay on
+        silence.
+
+        The session carries on after it: a flush ends a turn, not the session.
+        """
+
+class Word:
+    """A word (sometimes a few short ones) and about where it starts and ends in the audio."""
+
+    @property
+    def text(self) -> str: ...
+    @property
+    def start(self) -> float:
+        """Seconds into the audio."""
+
+    @property
+    def end(self) -> float:
+        """Seconds into the audio."""
 
 def get_num_threads() -> int:
     """Number of CPU threads used for tensor ops."""

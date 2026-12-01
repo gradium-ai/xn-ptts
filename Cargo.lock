@@ -2921,6 +2921,7 @@ dependencies = [
 name = "ptts-pyo3"
 version = "0.8.0"
 dependencies = [
+ "graphon",
  "numpy",
  "ptts",
  "pyo3",

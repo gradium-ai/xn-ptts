@@ -49,6 +49,34 @@ with tts.stream("A longer sentence.", voice=voice) as audio:
 
 `tts.voices` lists the voices that were found, and `tts.languages` the languages the checkpoint's config says it was trained for. When no voice is given, the checkpoint's configured default is used, then `default` if present, then the first by name. Pass `voice="name"` to any speech method to select one. A name the checkpoint does not have is looked up in the voice catalog, by name in any case and with or without accents, or by its voice ID. Only that voice is downloaded, on first use, and then joins `tts.voices`. The catalog is `ptts.DEFAULT_VOICE_CATALOG`, [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), unless `voice_catalog=` names another: an `hf://owner/name[@revision]` repo, or a local `voices.jsonl` or a folder holding one. `tts.add_voice("NAME", "voice.safetensors")` adds a voice file, such as one from the Gradium Studio scripts. `ptts.catalog_voices()` lists it without loading a model, and `ptts.catalog_voices(catalog)` another one. To change the speaking rate, pass `conditions={"duration_delta": -0.3}` to speak faster, or a positive value to speak slower.
 
+## Speech to text
+
+`ptts.STT` runs Graphon, the speech-to-text model, from an export folder or an `hf://owner/name[@revision]` repo. No released export is the default yet, so `model` is required:
+
+```python
+stt = ptts.STT("/path/to/export", quant="q8_0")
+print(stt.transcribe("speech.wav"))             # any format the decoder reads
+print(stt.transcribe(pcm, sample_rate=16000))   # or a 1-D float32 NumPy array
+```
+
+`quant="q8_0"` reads the export's q8_0 GGUF files when it has them and quantizes at load otherwise; the default is `f32`, which is what CUDA takes. Audio at another rate than `stt.sample_rate` is resampled, so pass the rate the samples have.
+
+For live audio, open a session and push the audio as it arrives. Each push returns the words the model finished writing, with about where each starts and ends in the audio, in seconds:
+
+```python
+session = stt.session(sample_rate=16000)
+for chunk in microphone:  # float32 arrays of any length
+    for word in session.push(chunk):
+        print(word.text, word.start, word.end)
+    if session.inactivity and session.inactivity[-1][1] > 0.5:
+        last = session.flush()  # the turn has ended: bring out its last words
+        break
+```
+
+The text runs `stt.delay` seconds behind the audio, and `flush` runs that delay on silence to bring out the last words; the session carries on after it, for the next turn. With an export that has end-of-turn heads, `session.inactivity` is the probability, after the audio pushed so far, that the speaker stays silent for each of `stt.inactivity_windows`, as `(window_s, probability)` pairs. Any number of sessions can run on one `STT`.
+
+Call `ptts.set_num_threads(4)` before loading a model: the default of one thread per core is slower for a single stream.
+
 ## Command line
 
 The package also provides the `ptts` command:
