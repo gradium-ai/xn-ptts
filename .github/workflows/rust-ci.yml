@@ -112,7 +112,7 @@ jobs:
       # longer exports fails to link. Argument types are not checked. With no model it can only
       # fail to load one, which still runs `ptts_new` and `ptts_last_error` through the C ABI.
       # Not on Windows, whose linker takes different flags.
-      - name: C example
+      - name: C examples
         if: runner.os != 'Windows' && matrix.rust == 'stable'
         shell: bash
         run: |
@@ -122,6 +122,11 @@ jobs:
             -L target/debug -lptts_ffi -Wl,-rpath,"$PWD/target/debug" -o "$RUNNER_TEMP/speak"
           status=0
           "$RUNNER_TEMP/speak" no-such-model en "Hello." "$RUNNER_TEMP/speech.wav" || status=$?
+          test "$status" = 1
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror ptts-ffi/examples/transcribe.c -I ptts-ffi/include \
+            -L target/debug -lptts_ffi -Wl,-rpath,"$PWD/target/debug" -o "$RUNNER_TEMP/transcribe"
+          status=0
+          "$RUNNER_TEMP/transcribe" no-such-export "$RUNNER_TEMP/speech.wav" || status=$?
           test "$status" = 1
       # Features that only build on this platform's SDK, or need an arm64 runner like `kai`.
       - name: macOS and arm64 features compile

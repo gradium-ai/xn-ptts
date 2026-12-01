@@ -2893,9 +2893,11 @@ dependencies = [
 name = "ptts-ffi"
 version = "0.8.0"
 dependencies = [
+ "graphon",
  "ptts",
  "ptts-coreml",
  "serde_json",
+ "xn",
 ]
 
 [[package]]

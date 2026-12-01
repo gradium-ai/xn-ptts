@@ -1,4 +1,4 @@
-//! C interface to Phonon. The PhononTTS Swift package wraps it, and Android apps call it
+//! C interface to Phonon and Graphon. The PhononTTS Swift package wraps it, and Android apps call it
 //! through JNA (`android/README.md`).
 //!
 //! The same calls run on one of two engines. On Apple platforms, `coreml` drives the Core ML
@@ -7,6 +7,8 @@
 //!
 //! `ptts_new` loads the model; it is the expensive call. `ptts_speak` may then be called
 //! repeatedly, streaming the audio to a callback as it is decoded.
+//!
+//! Speech to text is in [`stt`]: Graphon on the CPU, on every platform, behind `ptts_stt_` calls.
 //!
 //! Only the platform glue lives here. `include/ptts.h` declares this interface by hand, so any
 //! change to a signature or to `PttsResult` has to be made there too.
@@ -24,6 +26,7 @@ use coreml::Engine;
 mod cpu;
 #[cfg(not(target_vendor = "apple"))]
 use cpu::Engine;
+pub mod stt;
 
 /// Where the flow LM runs. Only `PTTS_UNIT_CPU` exists off Apple.
 pub const PTTS_UNIT_CPU: u32 = 0;
