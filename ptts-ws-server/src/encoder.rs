@@ -51,6 +51,14 @@ impl Format {
     pub fn alaw(sample_rate: usize) -> Self {
         Self::Pcm { sample_rate: Some(sample_rate), format: PcmFormat::Alaw }
     }
+
+    /// The rate of the audio sent in this format, or `None` for the model's own rate.
+    pub fn sample_rate(&self) -> Option<usize> {
+        match self {
+            Self::Pcm { sample_rate, .. } => *sample_rate,
+            Self::Wav | Self::OggOpus => None,
+        }
+    }
 }
 
 fn pcm_f32_to_s16(v: f32) -> i16 {

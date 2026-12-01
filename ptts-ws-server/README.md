@@ -16,7 +16,7 @@ A session retains its primed voice and KV cache between messages. Its slot is he
 
 ## Protocol
 
-Messages are JSON text frames.
+Messages are JSON text frames. In `ready`, `sample_rate` is the rate of the audio the session receives (48000 for `pcm_48000`, the model's rate for `pcm`, `wav` and `opus`), and `frame_size` the samples of one model frame at that rate.
 
 1. Send `{"type": "setup", "output_format": "pcm", "voice": "Zoey"}` first. `output_format` is `pcm` (16-bit mono at the model's rate), `pcm_8000`, `pcm_16000`, `pcm_22050`, `pcm_24000`, `pcm_44100`, `pcm_48000`, `ulaw_8000` (or `mulaw_8000`), `alaw_8000`, `wav` or `opus`. Leave out `voice` for the default voice. The server answers `{"type": "ready", "sample_rate": ..., "frame_size": ..., ...}`, or an `error`.
 2. Send text with `{"type": "text", "text": "..."}`. Text is buffered, up to 4096 characters.
