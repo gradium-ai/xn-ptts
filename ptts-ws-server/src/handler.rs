@@ -311,18 +311,19 @@ async fn handle_setup(
             return Ok(None);
         }
     };
-    let voice_name = voice_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or(voice.as_deref().filter(|s| !s.is_empty()))
-        .unwrap_or(&app.default_voice);
-    let voice_name =
-        if voice_name == "default" { &app.default_voice } else { voice_name }.to_string();
-    if !app.voices.contains(&voice_name) {
-        send_error(reply_tx, error_codes::NOT_FOUND, format!("unknown voice '{voice_name}'"))
-            .await?;
-        return Ok(None);
-    }
+    let voice_name = match resolve_voice(
+        &app.voices,
+        &app.voice_ids,
+        &app.default_voice,
+        voice.as_deref(),
+        voice_id.as_deref(),
+    ) {
+        Ok(name) => name,
+        Err(message) => {
+            send_error(reply_tx, error_codes::NOT_FOUND, message).await?;
+            return Ok(None);
+        }
+    };
     tracing::info!(?voice_name, "starting new TTS session");
     // Conditioning on the voice happens once here, not per request: every
     // generation below clones this primed state.
@@ -368,6 +369,33 @@ async fn handle_setup(
         stream_id: 0,
         encoder: Box::new(encoder),
     }))
+}
+
+/// The voice a setup asks for: `voice_id` if given, else `voice`, else the default. A
+/// `voice_id` is the name of a served voice or a catalog voice's `voice_id`, as the hosted API
+/// knows it.
+fn resolve_voice(
+    voices: &[String],
+    voice_ids: &std::collections::HashMap<String, String>,
+    default_voice: &str,
+    voice: Option<&str>,
+    voice_id: Option<&str>,
+) -> std::result::Result<String, String> {
+    let (voice, voice_id) = (voice.filter(|s| !s.is_empty()), voice_id.filter(|s| !s.is_empty()));
+    let name = match voice_id {
+        Some(id) if !voices.iter().any(|v| v == id) => match voice_ids.get(id) {
+            Some(name) => name.as_str(),
+            None => return Err(format!("unknown voice_id '{id}'")),
+        },
+        Some(id) => id,
+        None => voice.unwrap_or(default_voice),
+    };
+    let name = if name == "default" { default_voice } else { name };
+    if voices.iter().any(|v| v == name) {
+        Ok(name.to_string())
+    } else {
+        Err(format!("unknown voice '{name}'"))
+    }
 }
 
 async fn generate_one(
@@ -482,6 +510,22 @@ mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite;
+
+    #[test]
+    fn a_voice_id_names_a_voice_or_a_catalog_id() {
+        let voices = ["Everly".to_string(), "Zoey".to_string()];
+        let ids = [("vjFyp2BcCyTlUmYb".to_string(), "Everly".to_string())].into();
+        let resolve = |voice, voice_id| resolve_voice(&voices, &ids, "Zoey", voice, voice_id);
+        assert_eq!(resolve(None, Some("vjFyp2BcCyTlUmYb")).unwrap(), "Everly");
+        assert_eq!(resolve(Some("Zoey"), Some("vjFyp2BcCyTlUmYb")).unwrap(), "Everly");
+        assert_eq!(resolve(None, Some("Everly")).unwrap(), "Everly");
+        assert_eq!(resolve(Some("Everly"), None).unwrap(), "Everly");
+        assert_eq!(resolve(Some("Everly"), Some("")).unwrap(), "Everly");
+        assert_eq!(resolve(None, None).unwrap(), "Zoey");
+        assert_eq!(resolve(Some("default"), None).unwrap(), "Zoey");
+        assert_eq!(resolve(None, Some("nope")).unwrap_err(), "unknown voice_id 'nope'");
+        assert_eq!(resolve(Some("Nope"), None).unwrap_err(), "unknown voice 'Nope'");
+    }
 
     #[tokio::test]
     #[ignore = "requires PTTS_TEST_MODEL pointing to a q8 checkpoint"]
