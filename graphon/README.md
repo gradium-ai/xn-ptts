@@ -44,15 +44,37 @@ to the Hugging Face cache as Phonon's checkpoints are. `Weights` says which file
 an export has both kinds; each falls back to the other. `checkpoint.arch` tells the two models
 apart.
 
+## Command line
+
+The `graphon` command transcribes audio files, or live audio on standard input:
+
+```
+cargo install graphon --locked --features cli     # add accelerate on macOS, cuda for NVIDIA GPUs
+graphon --model <export> speech.wav               # the text, on one line
+graphon --model <export> a.wav b.flac             # one line per file, after its name
+graphon --model <export> --words speech.mp3       # a line per word: start, end, word
+arecord -q -f S16_LE -r 16000 -c 1 -t raw | graphon --model <export> -
+```
+
+`--model` takes a folder or an `hf://` repo. Files can be in any common format, at any rate. `-`
+reads raw 16-bit little-endian mono samples at `--rate` Hz (16000 by default) and prints each
+word as the model writes it. With a model that has end-of-turn heads, a turn's last words come
+out once the speaker has finished it, and each turn gets a line of its own.
+
+`--quant q8_0` quantizes the transformers' linears, or reads the GGUF files when the export has
+them; Graphon's SEANet convs always stay float32. `--device auto` runs Graphon on CUDA with f32
+weights in a build with the `cuda` feature, and everything else on the CPU. `--threads` defaults
+to four at most: one stream gets slower, not faster, with a thread per core.
+
 ## Transcribe
+
+The `transcribe` example is the stream used directly, for development: it also writes each
+step's voice activity with `--vad`.
 
 ```
 cargo run -r -p graphon --features accelerate --example transcribe -- \
     --model <export> [--quant q8_0] a.wav b.flac
 ```
-
-`--model` takes a folder or an `hf://` repo. `--quant q8_0` quantizes the transformers' linears,
-or reads the GGUF files when the export has them; Graphon's SEANet convs always stay float32.
 
 ## Live transcription
 
