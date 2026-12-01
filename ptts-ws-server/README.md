@@ -24,7 +24,7 @@ A route without a model answers each connection with an `error` of code 501 in i
 
 ## Text to speech: `/speech/tts`
 
-`--tts-model hf://gradium/phonon-40m-fr` with `--lang fr` loads another model. The checkpoint supplies its config, tokenizer, weights, and voices. The server also offers the voices in its `--lang` from the voice catalog [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start, or from the one `--voice-catalog` names: an `hf://` repo or a local `voices.jsonl`. `--voice-catalog ''` offers only the checkpoint's voices. `--tts-quant` (or `--quant`) and `--device` choose the weights and the device it runs on.
+`--tts-model hf://gradium/phonon-40m-fr` with `--lang fr` loads another model. The checkpoint supplies its config, tokenizer, weights, and voices. The server also offers the voices of the voice catalog [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start, or of the one `--voice-catalog` names (an `hf://` repo or a local `voices.jsonl`): those of every language the checkpoint's `config.json` lists plus `--lang`, or all of them with `--lang none`. A `--voice-dir` voice wins a name the catalog also has. `--voice-catalog ''` offers only the checkpoint's voices. `--tts-quant` (or `--quant`) and `--device` choose the weights and the device it runs on.
 
 ### Protocol
 

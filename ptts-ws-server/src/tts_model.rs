@@ -10,7 +10,7 @@ use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::hub::HubSource;
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
-use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
+use ptts::voice_catalog::{CatalogVoice, DEFAULT_VOICE_CATALOG, VoiceCatalog};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -105,21 +105,52 @@ fn drop_shadowed_catalog_voices(
     });
 }
 
+/// Keeps one entry per voice name, so a name shared by two languages maps to one embedding. The
+/// entry in `lang` wins, otherwise the first one; the others are logged and dropped.
+fn dedupe_by_name<'a>(voices: Vec<&'a CatalogVoice>, lang: &str) -> Vec<&'a CatalogVoice> {
+    let mut kept: Vec<&CatalogVoice> = vec![];
+    for voice in voices {
+        match kept.iter().position(|k| k.name == voice.name) {
+            None => kept.push(voice),
+            Some(i) => {
+                let wins = voice.language.as_deref() == Some(lang)
+                    && kept[i].language.as_deref() != Some(lang);
+                let (keep, drop) = if wins { (voice, kept[i]) } else { (kept[i], voice) };
+                tracing::warn!(
+                    voice = %voice.name,
+                    kept = ?keep.language,
+                    dropped = ?drop.language,
+                    "two catalog voices share a name; serving one"
+                );
+                kept[i] = keep;
+            }
+        }
+    }
+    kept
+}
+
 /// The voices of the catalog `source` names, each downloaded on first use: those in one of
-/// `langs` and those with no language, or all of them when `langs` is `None`. A voice that
-/// cannot be fetched is logged and skipped.
-async fn catalog_voices(source: &str, langs: Option<Vec<String>>) -> Result<Vec<FetchedVoice>> {
+/// `langs` and those with no language, or all of them when `langs` is `None`. A name two voices
+/// share is served once, preferring the one in `lang`. A voice that cannot be fetched is logged
+/// and skipped.
+async fn catalog_voices(
+    source: &str,
+    langs: Option<Vec<String>>,
+    lang: &str,
+) -> Result<Vec<FetchedVoice>> {
     let source = source.to_string();
+    let lang = lang.to_string();
     // The blocking Hub client runs its own runtime, which cannot be started inside this one.
     tokio::task::spawn_blocking(move || {
         let catalog = VoiceCatalog::new(&source)?;
         let mut voices = vec![];
-        for voice in catalog.voices()? {
-            let unwanted =
-                |l: &str| langs.as_ref().is_some_and(|langs| !langs.iter().any(|x| x == l));
-            if voice.language.as_deref().is_some_and(unwanted) {
-                continue;
-            }
+        let unwanted = |l: &str| langs.as_ref().is_some_and(|langs| !langs.iter().any(|x| x == l));
+        let wanted = catalog
+            .voices()?
+            .iter()
+            .filter(|v| !v.language.as_deref().is_some_and(unwanted))
+            .collect();
+        for voice in dedupe_by_name(wanted, &lang) {
             match catalog.fetch(voice) {
                 Ok(path) => voices.push(FetchedVoice {
                     name: voice.name.clone(),
@@ -171,7 +202,7 @@ pub async fn load(
     };
     if let Some(catalog) = voice_catalog {
         let langs = catalog_languages(normalize.as_str(), &m.config.languages);
-        match catalog_voices(catalog, langs).await {
+        match catalog_voices(catalog, langs, normalize.as_str()).await {
             Ok(mut voices) => {
                 drop_shadowed_catalog_voices(&extra_voices, &mut voices);
                 catalog_entries = voices;
@@ -191,24 +222,33 @@ pub async fn load(
     let mut synth = builder.build()?;
     m.register_voices(&mut synth);
     // Additional user voices remain optional and override names from the checkpoint.
+    for (name, path) in &extra_voices {
+        if let Err(e) = synth.add_voice_file(name, path) {
+            tracing::warn!(voice = %name, error = %e, "failed to load additional voice embedding")
+        }
+    }
+    // Read before the catalog's voices are added, so the catalog never changes the default. Only
+    // when the checkpoint and --voice-dir have no voice does the fallback below take a catalog
+    // voice: the first one in byte order, among the served languages.
+    let checkpoint_default = synth.default_voice();
     let mut voice_ids = HashMap::new();
-    let from_catalog = catalog_entries.into_iter().map(|v| (v.name, v.path, v.voice_id));
-    let from_dir = extra_voices.into_iter().map(|(name, path)| (name, path, None));
-    for (name, path, voice_id) in from_dir.chain(from_catalog) {
-        match synth.add_voice_file(&name, &path) {
+    for v in catalog_entries {
+        match synth.add_voice_file(&v.name, &v.path) {
             Ok(()) => {
-                if let Some(id) = voice_id {
-                    voice_ids.insert(id, name);
+                if let Some(id) = v.voice_id {
+                    voice_ids.insert(id, v.name.clone());
                 }
             }
             Err(e) => {
-                tracing::warn!(voice = %name, error = %e, "failed to load additional voice embedding")
+                tracing::warn!(voice = %v.name, error = %e, "failed to load additional voice embedding")
             }
         }
     }
 
     let voices = synth.voices();
-    let default_voice = synth.default_voice().context("no voice embeddings found in model")?;
+    let default_voice = checkpoint_default
+        .or_else(|| synth.default_voice())
+        .context("no voice embeddings found in model")?;
     let sample_rate = synth.sample_rate();
     let frame_size = (sample_rate as f64 / frame_rate).round() as u32;
     tracing::info!(
@@ -285,16 +325,48 @@ mod tests {
             voices.into_iter().map(|v| v.name).collect()
         };
         let langs = |langs: &[&str]| Some(langs.iter().map(|l| l.to_string()).collect());
-        assert_eq!(names(catalog_voices(source, langs(&["en"])).await.unwrap()), ["Zoey", "Mine"]);
         assert_eq!(
-            names(catalog_voices(source, langs(&["en", "de"])).await.unwrap()),
+            names(catalog_voices(source, langs(&["en"]), "en").await.unwrap()),
+            ["Zoey", "Mine"]
+        );
+        assert_eq!(
+            names(catalog_voices(source, langs(&["en", "de"]), "en").await.unwrap()),
             ["Zoey", "Annika", "Mine"]
         );
-        assert_eq!(names(catalog_voices(source, None).await.unwrap()), ["Zoey", "Annika", "Mine"]);
-        let annika = catalog_voices(source, langs(&["de"])).await.unwrap().remove(0);
+        assert_eq!(
+            names(catalog_voices(source, None, "none").await.unwrap()),
+            ["Zoey", "Annika", "Mine"]
+        );
+        let annika = catalog_voices(source, langs(&["de"]), "de").await.unwrap().remove(0);
         assert_eq!(annika.path, dir.join("voices/b.safetensors"));
         assert_eq!(annika.voice_id.as_deref(), Some("b2"));
-        assert!(catalog_voices(dir.join("missing").to_str().unwrap(), None).await.is_err());
+        assert!(catalog_voices(dir.join("missing").to_str().unwrap(), None, "none").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_name_two_languages_share_is_served_once_in_the_servers_language() {
+        let dir = std::env::temp_dir().join(format!("ptts-server-dupes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("voices.jsonl"),
+            r#"{"name": "Alex", "filename": "voices/de.safetensors", "language": "de", "voice_id": "id-de"}
+{"name": "Alex", "filename": "voices/en.safetensors", "language": "en", "voice_id": "id-en"}
+{"name": "Sam", "filename": "voices/sam-fr.safetensors", "language": "fr", "voice_id": "sam-fr"}
+{"name": "Sam", "filename": "voices/sam-de.safetensors", "language": "de", "voice_id": "sam-de"}
+"#,
+        )
+        .unwrap();
+        let source = dir.to_str().unwrap();
+        let all = || None;
+        let voices = catalog_voices(source, all(), "en").await.unwrap();
+        let names: Vec<&str> = voices.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["Alex", "Sam"]);
+        assert_eq!(voices[0].path, dir.join("voices/en.safetensors"));
+        // The id of the dropped voice must not reach `voice_ids`, which maps ids to names.
+        let ids: Vec<_> = voices.iter().filter_map(|v| v.voice_id.as_deref()).collect();
+        assert_eq!(ids, ["id-en", "sam-fr"]);
+        // With no entry in the server's language, the first one stays.
+        assert_eq!(voices[1].path, dir.join("voices/sam-fr.safetensors"));
     }
 }
 
@@ -350,5 +422,61 @@ mod checkpoint_tests {
         assert!(audio.len() > state.sample_rate as usize / 4);
         assert!(audio.iter().all(|x| x.is_finite()));
         assert!(audio.iter().any(|x| x.abs() > 0.01));
+    }
+
+    /// With no `default` voice in the checkpoint, a `--voice-dir` voice is the default, not a
+    /// catalog voice. The catalog's `Alice` (fr) sorts before `Zoey`, so it would win if the
+    /// catalog were read before the default is chosen.
+    #[tokio::test]
+    #[ignore = "requires PTTS_TEST_MODEL_DIR pointing to a local folder of the q8 checkpoint"]
+    async fn catalog_voices_do_not_change_the_default_voice() {
+        let source = std::path::PathBuf::from(
+            std::env::var("PTTS_TEST_MODEL_DIR").expect("set PTTS_TEST_MODEL_DIR"),
+        );
+        let suffix =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ptts-default-{}-{suffix}", std::process::id()));
+        let (model, voices, catalog) =
+            (root.join("model"), root.join("voices"), root.join("catalog"));
+        for dir in [&model, &voices, &catalog] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "default-voice.safetensors" {
+                std::os::unix::fs::symlink(entry.path(), model.join(entry.file_name())).unwrap();
+            }
+        }
+        let voice_file = source.join("default-voice.safetensors");
+        std::fs::copy(&voice_file, voices.join("Zoey.safetensors")).unwrap();
+        std::fs::create_dir_all(catalog.join("voices")).unwrap();
+        std::fs::copy(&voice_file, catalog.join("voices/alice.safetensors")).unwrap();
+        std::fs::write(
+            catalog.join("voices.jsonl"),
+            r#"{"name": "Alice", "filename": "voices/alice.safetensors", "language": "fr"}
+"#,
+        )
+        .unwrap();
+
+        let loaded = load(
+            model.to_str().unwrap(),
+            Some(&voices),
+            Some(catalog.to_str().unwrap()),
+            DeviceKind::Cpu,
+            Quant::Q80,
+            0.3,
+            7,
+            1024,
+            "en".parse::<Normalize>().unwrap(),
+            Rules::DEFAULT,
+            &[],
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .await;
+        std::fs::remove_dir_all(root).unwrap();
+        let state = loaded.unwrap();
+        assert!(state.voices.iter().any(|v| v == "Alice"));
+        assert_eq!(state.default_voice, "Zoey");
     }
 }

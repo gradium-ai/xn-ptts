@@ -237,7 +237,7 @@ fn hub_voice_paths_use_the_checkpoint_names_and_directory_precedence() {
 fn private_checkpoint_synthesizes_through_the_public_api() {
     let path = std::env::var("PTTS_TEST_MODEL").expect("set PTTS_TEST_MODEL");
     let ck =
-        Checkpoint::resolve(path, ResolveOptions { quant: Quant::Q80, weights: None }).unwrap();
+        Checkpoint::locate(&path, ResolveOptions { quant: Quant::Q80, weights: None }).unwrap();
     let mut synth = ck
         .builder(ptts::preprocess::Lang::En)
         .device(ptts::synth::DeviceKind::Cpu)
@@ -260,7 +260,7 @@ fn a_one_shot_call_normalizes_with_the_requests_language() {
 
     let path = std::env::var("PTTS_TEST_MODEL").expect("set PTTS_TEST_MODEL");
     let ck =
-        Checkpoint::resolve(path, ResolveOptions { quant: Quant::Q80, weights: None }).unwrap();
+        Checkpoint::locate(&path, ResolveOptions { quant: Quant::Q80, weights: None }).unwrap();
     let synth_for = |lang| {
         let mut synth = ck.builder(lang).device(DeviceKind::Cpu).build().unwrap();
         ck.register_voices(&mut synth);

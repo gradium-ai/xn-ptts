@@ -428,11 +428,12 @@ mod tests {
         let tok = Words::default();
         let plan = |lang| {
             let chunks =
-                chunks(&tok, "custa 10,50 R$", Normalize::for_lang(lang), 50, 12.5).unwrap();
+                chunks(&tok, "custa R$ 10,50", Normalize::for_lang(lang), 50, 12.5).unwrap();
             chunks.into_iter().map(|c| c.text).collect::<Vec<_>>()
         };
-        let (pt, en) = (plan(Lang::Pt), plan(Lang::En));
-        assert_ne!(pt, en, "pt {pt:?} en {en:?}");
+        // pt reads the decimal comma and the R$ prefix; en has no R$ and reads "10,50" as grouped.
+        assert_eq!(plan(Lang::Pt), ["Custa 10 vírgula 50 reais."]);
+        assert_eq!(plan(Lang::En), ["Custa R$ 1 thousand 50."]);
     }
 
     #[test]
@@ -444,11 +445,10 @@ mod tests {
                 chunks(&tok, "kostet 10,50 €", Normalize::for_lang(lang), 50, 12.5).unwrap();
             chunks.into_iter().map(|c| c.text).collect::<Vec<_>>()
         };
-        let en = plan(Lang::En);
-        for lang in [Lang::De, Lang::Fr] {
-            let own = plan(lang);
-            assert_ne!(own, en, "{lang:?} {own:?} en {en:?}");
-        }
+        // en groups thousands with a comma; de and fr read it as the decimal separator.
+        assert_eq!(plan(Lang::En), ["Kostet 1 thousand 50 euros."]);
+        assert_eq!(plan(Lang::De), ["Kostet 10 Komma 50 Euro."]);
+        assert_eq!(plan(Lang::Fr), ["Kostet 10 euros et 50 centimes."]);
     }
 
     #[test]
