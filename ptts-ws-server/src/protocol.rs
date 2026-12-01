@@ -76,9 +76,26 @@ pub enum AsrRequest {
     /// Bring out the words the model still holds for the audio sent so far, then answer
     /// `flushed` with the same id. The stream carries on.
     Flush {
+        #[serde(deserialize_with = "flush_id")]
         flush_id: u64,
     },
     EndOfStream,
+}
+
+/// A flush's id, a number from 0 to 2^64 - 1, or a string of one, as the hosted API takes it:
+/// Pipecat sends `"1"`.
+fn flush_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(u64),
+        Text(String),
+    }
+    match <Id as serde::Deserialize>::deserialize(d) {
+        Ok(Id::Number(id)) => Ok(id),
+        Ok(Id::Text(id)) if id.trim().parse::<u64>().is_ok() => Ok(id.trim().parse().unwrap()),
+        _ => Err(serde::de::Error::custom("flush_id must be a number from 0 to 2^64 - 1")),
+    }
 }
 
 /// As the hosted API: a WAV stream, header first.
