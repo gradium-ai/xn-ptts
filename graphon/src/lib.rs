@@ -19,6 +19,7 @@ pub mod gemimi;
 pub mod graphlet;
 pub mod quantize;
 pub mod tokenizer;
+pub mod transcriber;
 pub mod trunk;
 pub mod vad;
 pub mod words;

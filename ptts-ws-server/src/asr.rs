@@ -17,15 +17,15 @@
 //! forwards. The frame queue is bounded, so a client sending faster than real time is slowed
 //! down by the socket rather than buffered without limit.
 
-use crate::asr_model::{AsrApp, FRAME_SIZE, ModelInfo, Recognizer, RecognizerStream};
-use crate::decoder::{Decoder, SAMPLE_RATE};
+use crate::asr_model::AsrApp;
+use crate::decoder::Decoder;
 use crate::encoder::Format;
 use crate::protocol::{AsrReply, AsrRequest, VadPrediction, error_codes};
 use crate::session::{self, Channels, IDLE_TIMEOUT, cancelled};
 use anyhow::Result;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocketUpgrade};
-use graphon::words::{Word, Words};
+use graphon::transcriber::{Event, ModelInfo, SessionOptions, Transcriber};
 use tokio::sync::{mpsc, watch};
 
 #[cfg(test)]
@@ -33,6 +33,9 @@ use tokio::sync::{mpsc, watch};
 mod tests;
 
 const REPLY_QUEUE: usize = 64;
+/// The rate `ready` describes the stream at, as the hosted API does, and that `pcm` audio is at:
+/// the protocol's, whatever the model's.
+const PROTOCOL_RATE: usize = 24000;
 /// Inputs queued for the model: 1.28 s of audio in whole frames.
 const INPUT_QUEUE: usize = 16;
 /// About eight seconds of 24 kHz s16le audio, base64-encoded, per message.
@@ -64,7 +67,7 @@ pub async fn ws_handler(
 /// What the async side hands the inference thread.
 #[derive(Debug)]
 enum Input {
-    /// One frame of [`FRAME_SIZE`] samples of the client's audio.
+    /// One frame of the client's audio, at the model's rate.
     Frame(Vec<f32>),
     /// Run `partial`, the client's audio short of a frame, then the flush's silence, and answer
     /// `flushed`.
@@ -92,7 +95,8 @@ pub(crate) async fn run_session(
     // Set up once `setup` arrives: the input queue into the inference thread, and its handle.
     let mut worker: Option<(mpsc::Sender<Input>, tokio::task::JoinHandle<Result<()>>)> = None;
     let mut decoder: Option<Decoder> = None;
-    let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SIZE);
+    let mut pending: Vec<f32> = vec![];
+    let frame_size = app.transcriber.info().frame_size;
     let outcome = 'session: loop {
         let msg = tokio::select! {
             biased;
@@ -124,7 +128,7 @@ pub(crate) async fn run_session(
         };
         match (&worker, req) {
             (None, AsrRequest::Setup { model_name, input_format, json_config, log_level }) => {
-                let info = app.recognizer.info();
+                let info = app.transcriber.info();
                 let config = match setup(info, json_config.as_ref()) {
                     Ok(config) => config,
                     Err((code, message)) => {
@@ -132,7 +136,8 @@ pub(crate) async fn run_session(
                         continue;
                     }
                 };
-                match input_format.parse::<Format>().and_then(Decoder::new) {
+                let decoded = input_format.parse::<Format>();
+                match decoded.and_then(|format| Decoder::new(format, info.sample_rate)) {
                     Ok(d) => decoder = Some(d),
                     Err(e) => {
                         send_error(
@@ -148,8 +153,8 @@ pub(crate) async fn run_session(
                     request_id: uuid::Uuid::new_v4().to_string(),
                     model_name: if model_name.is_empty() { "default".into() } else { model_name },
                     model_ext: app.model_name.clone(),
-                    sample_rate: SAMPLE_RATE as u32,
-                    frame_size: FRAME_SIZE as u32,
+                    sample_rate: PROTOCOL_RATE as u32,
+                    frame_size: (PROTOCOL_RATE * info.frame_size / info.sample_rate) as u32,
                     delay_in_frames: info.delay_steps,
                     text_stream_names: vec!["asr_0".into()],
                 };
@@ -167,10 +172,10 @@ pub(crate) async fn run_session(
                 }
                 tracing::info!(?config, "starting asr session");
                 let (input_tx, input_rx) = mpsc::channel(INPUT_QUEUE);
-                let recognizer = app.recognizer.clone();
+                let transcriber = app.transcriber.clone();
                 let replies = reply_tx.clone();
                 let join = tokio::task::spawn_blocking(move || {
-                    infer(recognizer.as_ref(), &config, input_rx, &replies)
+                    infer(&transcriber, &config, input_rx, &replies)
                 });
                 worker = Some((input_tx, join));
             }
@@ -216,8 +221,8 @@ pub(crate) async fn run_session(
                         continue;
                     }
                 }
-                while pending.len() >= FRAME_SIZE {
-                    let frame: Vec<f32> = pending.drain(..FRAME_SIZE).collect();
+                while pending.len() >= frame_size {
+                    let frame: Vec<f32> = pending.drain(..frame_size).collect();
                     // A full queue waits for the model: that is the backpressure.
                     if inputs.send(Input::Frame(frame)).await.is_err() {
                         // The inference thread stopped; its error is reported below.
@@ -286,7 +291,7 @@ pub(crate) fn setup(
     let mut warnings = vec![];
     let mut config = SessionConfig {
         initial_silence_frames: INITIAL_SILENCE_FRAMES,
-        flush_frames: info.delay_steps + info.additional_flush_steps,
+        flush_frames: info.flush_steps,
         warnings: vec![],
     };
     if let Some(language) = map.remove("language").filter(|v| !v.is_null()) {
@@ -343,219 +348,54 @@ pub(crate) fn setup(
     Ok(config)
 }
 
-/// Where the model's audio stands against the client's: positions count every sample run
-/// through the model, at the client's rate, and the server's silence is left out of the
-/// client's times.
-#[derive(Debug, Default)]
-pub(crate) struct Timeline {
-    /// Ranges of the server's silence.
-    blanks: Vec<(u64, u64)>,
-    /// Samples run through the model so far.
-    pub pushed: u64,
-}
-
-impl Timeline {
-    /// Record `len` samples, the server's silence when `blank`.
-    pub fn push(&mut self, len: u64, blank: bool) {
-        if blank && len > 0 {
-            match self.blanks.last_mut() {
-                Some((_, end)) if *end == self.pushed => *end += len,
-                _ => self.blanks.push((self.pushed, self.pushed + len)),
-            }
-        }
-        self.pushed += len;
-    }
-
-    /// The client's samples before position `pos`.
-    pub fn client(&self, pos: u64) -> u64 {
-        let blank: u64 =
-            self.blanks.iter().map(|&(start, end)| pos.clamp(start, end) - start).sum();
-        pos - blank
-    }
-
-    /// The client time of position `pos`, in seconds.
-    pub fn seconds(&self, pos: u64) -> f64 {
-        self.client(pos) as f64 / SAMPLE_RATE as f64
-    }
-}
-
-/// The inference side of one session.
-struct Session<'a> {
-    recognizer: &'a dyn Recognizer,
-    replies: &'a mpsc::Sender<AsrReply>,
-    timeline: Timeline,
-    /// Samples waiting for a whole frame.
-    frame: Vec<f32>,
-    words: Words,
-    /// Model steps run so far.
-    steps: u64,
-    /// `step` messages sent so far.
-    reported: u64,
-}
-
-/// The client is gone: stop.
-struct Gone;
-
-impl Session<'_> {
-    fn send(&self, reply: AsrReply) -> std::result::Result<(), Gone> {
-        self.replies.blocking_send(reply).map_err(|_| Gone)
-    }
-
-    /// Run `pcm` through the model, the server's silence when `blank`.
-    fn feed(
-        &mut self,
-        stream: &mut dyn RecognizerStream,
-        pcm: &[f32],
-        blank: bool,
-    ) -> Result<std::result::Result<(), Gone>> {
-        self.timeline.push(pcm.len() as u64, blank);
-        self.frame.extend_from_slice(pcm);
-        while self.frame.len() >= FRAME_SIZE {
-            let frame: Vec<f32> = self.frame.drain(..FRAME_SIZE).collect();
-            for step in stream.push(&frame)? {
-                if self.on_step(step.token, step.inactivity)?.is_err() {
-                    return Ok(Err(Gone));
-                }
-            }
-        }
-        Ok(Ok(()))
-    }
-
-    fn on_step(
-        &mut self,
-        token: u32,
-        inactivity: Vec<f32>,
-    ) -> Result<std::result::Result<(), Gone>> {
-        let k = self.steps;
-        self.steps += 1;
-        let (start, end) = (k * FRAME_SIZE as u64, (k + 1) * FRAME_SIZE as u64);
-        // A frame of the server's silence alone is not the client's: no step for it.
-        if self.timeline.client(end) > self.timeline.client(start) {
-            let windows = &self.recognizer.info().vad_windows;
-            let vad = windows
-                .iter()
-                .zip(inactivity)
-                .map(|(&w, p)| VadPrediction { horizon_s: w as f64, inactivity_prob: p as f64 })
-                .collect();
-            let step = AsrReply::Step {
-                step_idx: self.reported,
-                step_duration_s: FRAME_SIZE as f64 / SAMPLE_RATE as f64,
-                total_duration_s: self.timeline.seconds(end),
-                vad,
-            };
-            self.reported += 1;
-            if self.send(step).is_err() {
-                return Ok(Err(Gone));
-            }
-        }
-        match self.words.push(token) {
-            Some(word) => self.send_word(word),
-            None => Ok(Ok(())),
-        }
-    }
-
-    /// `text` with the word's start, then `end_text` with where it ends.
-    fn send_word(&self, word: Word) -> Result<std::result::Result<(), Gone>> {
-        // The pieces carry the space before the word; the client joins words with its own.
-        let text = self.recognizer.decode(&word.tokens)?.trim().to_string();
-        if text.is_empty() {
-            return Ok(Ok(()));
-        }
-        let start_s = self.step_seconds(word.marker_step);
-        let stop_s = self.step_seconds(word.end_step).max(start_s);
-        let sent = self
-            .send(AsrReply::Text { text, start_s, stream_id: 0 })
-            .and_then(|()| self.send(AsrReply::EndText { stop_s, stream_id: 0 }));
-        Ok(sent)
-    }
-
-    /// The client time at which the audio of step `step`'s text starts: the delay before it.
-    fn step_seconds(&self, step: u64) -> f64 {
-        let delay = self.recognizer.info().delay_steps;
-        self.timeline.seconds(step.saturating_sub(delay) * FRAME_SIZE as u64)
-    }
-
-    /// Run `partial` and then `frames` frames of silence, and more until every step of that
-    /// silence has run (a model may need audio past a step's own frame), then close the word
-    /// in progress: everything the client sent has come out.
-    fn drain(
-        &mut self,
-        stream: &mut dyn RecognizerStream,
-        partial: &[f32],
-        frames: u64,
-    ) -> Result<std::result::Result<(), Gone>> {
-        if self.feed(stream, partial, false)?.is_err() {
-            return Ok(Err(Gone));
-        }
-        let end = self.timeline.pushed + frames * FRAME_SIZE as u64;
-        let silence = vec![0f32; FRAME_SIZE];
-        let mut fed = 0;
-        while self.steps * (FRAME_SIZE as u64) < end {
-            // The silence of the flush, then to the end of its last frame, then a frame at a
-            // time.
-            let pushed = self.timeline.pushed;
-            let len = if pushed < end {
-                ((end - pushed) as usize).min(FRAME_SIZE)
-            } else {
-                FRAME_SIZE - self.frame.len()
-            };
-            if self.feed(stream, &silence[..len], true)?.is_err() {
-                return Ok(Err(Gone));
-            }
-            fed += 1;
-            anyhow::ensure!(fed < frames + 64, "the model ran no step on {fed} frames of silence");
-        }
-        match self.words.close() {
-            Some(word) => self.send_word(word),
-            None => Ok(Ok(())),
-        }
-    }
-}
-
-/// The inference thread: one model step per frame, replies sent as they are produced.
+/// The inference thread: the session's steps run as frames arrive, replies sent as they are
+/// produced.
 fn infer(
-    recognizer: &dyn Recognizer,
+    transcriber: &Transcriber,
     config: &SessionConfig,
     mut inputs: mpsc::Receiver<Input>,
     replies: &mpsc::Sender<AsrReply>,
 ) -> Result<()> {
-    let info = recognizer.info();
-    let mut session = Session {
-        recognizer,
-        replies,
-        timeline: Timeline::default(),
-        frame: Vec::with_capacity(FRAME_SIZE),
-        words: Words::with_ids(info.padding_id, info.end_of_padding_id),
-        steps: 0,
-        reported: 0,
+    let options = SessionOptions {
+        initial_silence_steps: config.initial_silence_frames,
+        flush_steps: Some(config.flush_frames),
     };
-    let mut stream = recognizer.stream()?;
-    let stream = stream.as_mut();
-    let silence = vec![0f32; config.initial_silence_frames as usize * FRAME_SIZE];
-    if session.feed(stream, &silence, true)?.is_err() {
-        return Ok(());
-    }
+    let mut session = transcriber.session(&options)?;
+    let info = transcriber.info();
+    let step_duration_s = info.frame_size as f64 / info.sample_rate as f64;
+    // A reply the client is gone for is dropped: the loop below stops at the next input.
+    let mut emit = |event: Event| match event {
+        Event::Step { index, end_s, inactivity } => {
+            let vad = inactivity
+                .into_iter()
+                .map(|(w, p)| VadPrediction { horizon_s: w as f64, inactivity_prob: p as f64 })
+                .collect();
+            let step =
+                AsrReply::Step { step_idx: index, step_duration_s, total_duration_s: end_s, vad };
+            let _ = replies.blocking_send(step);
+        }
+        Event::Word { text, start_s, stop_s } => {
+            let _ = replies.blocking_send(AsrReply::Text { text, start_s, stream_id: 0 });
+            let _ = replies.blocking_send(AsrReply::EndText { stop_s, stream_id: 0 });
+        }
+    };
     while let Some(input) = inputs.blocking_recv() {
         if replies.is_closed() {
             return Ok(());
         }
-        let sent = match input {
-            Input::Frame(frame) => session.feed(stream, &frame, false)?,
+        match input {
+            Input::Frame(frame) => session.push(&frame, &mut emit)?,
             Input::Flush { flush_id, partial } => {
-                match session.drain(stream, &partial, config.flush_frames)? {
-                    Ok(()) => session.send(AsrReply::Flushed { flush_id }),
-                    Err(gone) => Err(gone),
-                }
+                session.push(&partial, &mut emit)?;
+                session.flush(&mut emit)?;
+                let _ = replies.blocking_send(AsrReply::Flushed { flush_id });
             }
             Input::Finish { partial } => {
-                if session.drain(stream, &partial, config.flush_frames)?.is_ok() {
-                    let _ = session.send(AsrReply::EndOfStream);
-                }
+                session.push(&partial, &mut emit)?;
+                session.flush(&mut emit)?;
+                let _ = replies.blocking_send(AsrReply::EndOfStream);
                 return Ok(());
             }
-        };
-        if sent.is_err() {
-            return Ok(());
         }
     }
     Ok(())

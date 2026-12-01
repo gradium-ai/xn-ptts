@@ -28,6 +28,13 @@ struct Args {
     #[arg(long, default_value = "1", value_parser = parse_request_limit)]
     max_concurrent_requests: std::num::NonZeroUsize,
 
+    /// Device the models run on: auto, cpu, cuda, vulkan or metal. `auto` picks the GPU backend
+    /// this build was compiled with, if any, and the CPU otherwise or when that GPU fails to
+    /// start. Speech-to-text runs on CUDA for Graphon with f32 weights, and on the CPU
+    /// otherwise: `auto` picks between them, and Metal or Vulkan take the CPU.
+    #[arg(long, default_value = "auto")]
+    device: String,
+
     /// Text-to-speech model to serve at `/speech/tts`: a local checkpoint folder or a
     /// `config.json` in one, or a Hugging Face repo as `hf://owner/name` or
     /// `hf://owner/name@revision`. Use a commit as the revision to reproduce a release. Defaults to
@@ -63,12 +70,6 @@ struct Args {
 
     #[arg(long, default_value_t = 4096, help_heading = "Text to speech")]
     max_seq_len: usize,
-
-    /// Device the text-to-speech model runs on: auto, cpu, cuda, vulkan or metal. `auto` picks
-    /// the GPU backend this build was compiled with, if any, and the CPU otherwise or when that
-    /// GPU fails to start. The speech-to-text model runs on the CPU.
-    #[arg(long, default_value = "auto", help_heading = "Text to speech")]
-    device: String,
 
     /// Quantization for the flow_lm transformer linear weights.
     /// One of: q8|q8_0, q8_1, q8k, q6k, q5|q5_0, q5_1, q5k, q4|q4_0, q4_1, q4k.
@@ -206,7 +207,9 @@ async fn load_asr(args: &Args) -> Result<Option<asr_model::AsrApp>> {
     if args.asr_model.is_empty() {
         return Ok(None);
     }
-    let app = asr_model::load(&args.asr_model, &args.asr_quant, args.max_concurrent_requests)
+    let device = args.device.parse::<DeviceKind>()?;
+    let limit = args.max_concurrent_requests;
+    let app = asr_model::load(&args.asr_model, &args.asr_quant, device, limit)
         .await
         .with_context(|| format!("--asr-model {}", args.asr_model))?;
     Ok(Some(app))
