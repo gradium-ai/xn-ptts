@@ -208,6 +208,9 @@ The rules differ from speaking in a few places:
 - **End of turn.** With an export that has end-of-turn heads, `ptts_stt_inactivity` gives, after
   each push, the probability that the speaker stays silent for each window. A turn has likely
   ended when the longest window's passes one half.
+- **Set the thread count** with `RAYON_NUM_THREADS` before the first `ptts_stt_new`, as for
+  speaking. One stream runs several times slower on one thread per core, the default, than on
+  four.
 - **Errors are per thread.** `ptts_stt_new` and `ptts_stt_session_new` return `NULL` on failure,
   and `ptts_stt_push` and `ptts_stt_flush` return `false`. Then `ptts_stt_last_error()`, on the
   same thread, says why.
