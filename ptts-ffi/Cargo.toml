@@ -14,9 +14,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [dependencies]
 # Text preparation, normalization and the tokenizer come from ptts, so both engines speak the
 # same prompt the other frontends do.
+ptts = { workspace = true, features = ["hf"] }
 # `audio`: speech to text takes audio at another rate than the model's.
-ptts = { workspace = true, features = ["hf", "audio"] }
-graphon = { path = "../graphon" }
+graphon = { path = "../graphon", features = ["audio"] }
 serde_json = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

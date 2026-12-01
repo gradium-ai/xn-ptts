@@ -14,7 +14,7 @@ anyhow = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
 clap = { workspace = true, features = ["env"] }
 futures-util = { workspace = true }
-graphon = { path = "../graphon", features = ["hub"] }
+graphon = { path = "../graphon", features = ["hub", "audio"] }
 kaudio = { workspace = true }
 ptts = { workspace = true, features = ["hf", "hub", "audio"] }
 serde = { workspace = true }

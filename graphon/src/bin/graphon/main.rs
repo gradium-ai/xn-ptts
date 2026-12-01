@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use graphon::checkpoint::{Checkpoint, Weights};
 use graphon::transcriber::{Event, Session, SessionOptions, Transcriber};
-use ptts::audio::Resampler;
 use ptts::synth::DeviceKind;
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -133,15 +132,15 @@ fn run(args: Args) -> Result<()> {
     let mut out = Output { stdout: std::io::stdout().lock(), words: args.words, line: 0 };
     if stdin {
         let start = Instant::now();
-        let mut live = Live::new(&transcriber, args.rate)?;
-        listen(&mut live, args.rate, &mut out)?;
-        report("standard input", live.session.duration_s(), start);
+        let mut session = session_at(&transcriber, args.rate)?;
+        listen(&mut session, args.rate, &mut out)?;
+        report("standard input", session.duration_s(), start);
         return Ok(());
     }
     for input in &args.inputs {
         let start = Instant::now();
         let (pcm, rate) = ptts::audio::decode_file(input.as_ref())?;
-        let mut live = Live::new(&transcriber, rate as usize)?;
+        let mut session = session_at(&transcriber, rate as usize)?;
         let mut words = vec![];
         let mut collect = |event| {
             words.extend(word(event));
@@ -150,25 +149,23 @@ fn run(args: Args) -> Result<()> {
         // A tenth of a second at a time, as a live stream comes, so the words are those the
         // same audio gives on standard input.
         for piece in pcm.chunks((rate as usize).div_ceil(10)) {
-            live.run(piece, false, &mut collect)?;
+            hear(&mut session, piece, false, &mut collect)?;
         }
-        live.run(&[], true, &mut collect)?;
+        hear(&mut session, &[], true, &mut collect)?;
         let name = (args.inputs.len() > 1).then_some(input.as_str());
         out.file(name, &words)?;
-        report(input, live.session.duration_s(), start);
+        report(input, session.duration_s(), start);
     }
     Ok(())
 }
 
 /// Transcribe standard input as it arrives, until it ends. With end-of-turn heads, a turn's
 /// last words are brought out once the speaker has finished it, and it ends its line.
-fn listen(live: &mut Live, rate: usize, out: &mut Output<impl Write>) -> Result<()> {
-    let windows = live.session.info().vad_windows.len();
+fn listen(session: &mut Session, rate: usize, out: &mut Output<impl Write>) -> Result<()> {
     let mut stdin = std::io::stdin().lock();
     // A tenth of a second at most per read, and less when that is all there is.
     let mut bytes = vec![0u8; rate.div_ceil(10) * 2];
     let mut odd = None;
-    let mut silent = 0f32;
     loop {
         let n = match stdin.read(&mut bytes) {
             Ok(0) => break,
@@ -185,19 +182,15 @@ fn listen(live: &mut Live, rate: usize, out: &mut Output<impl Write>) -> Result<
         let (pairs, tail) = rest.as_chunks::<2>();
         odd = tail.first().copied();
         pcm.extend(pairs.iter().map(|&b| sample(b)));
-        live.run(&pcm, false, &mut |event| match event {
-            Event::Step { inactivity, .. } if inactivity.len() == windows && windows > 0 => {
-                silent = inactivity[windows - 1].1;
-                Ok(())
-            }
-            event => out.live(event),
-        })?;
+        hear(session, &pcm, false, &mut |event| out.live(event))?;
+        // The longest window comes last.
+        let silent = session.inactivity().last().map_or(0.0, |&(_, p)| p);
         if out.line > 0 && silent > END_OF_TURN {
-            live.run(&[], true, &mut |event| out.live(event))?;
+            hear(session, &[], true, &mut |event| out.live(event))?;
             out.end_line()?;
         }
     }
-    live.run(&[], true, &mut |event| out.live(event))?;
+    hear(session, &[], true, &mut |event| out.live(event))?;
     out.end_line()
 }
 
@@ -215,50 +208,31 @@ fn word(event: Event) -> Option<Word> {
     }
 }
 
-/// A session, and the resampling the audio goes through on its way to it.
-struct Live {
-    session: Session,
-    /// `None` when the audio comes at the model's rate.
-    resample: Option<Resampler>,
+/// A session for audio at `rate` Hz.
+fn session_at(transcriber: &Transcriber, rate: usize) -> Result<Session> {
+    let options = SessionOptions { sample_rate: Some(rate), ..SessionOptions::default() };
+    Ok(transcriber.session(&options)?)
 }
 
-impl Live {
-    /// A session for audio at `rate` Hz.
-    fn new(transcriber: &Transcriber, rate: usize) -> Result<Self> {
-        let to = transcriber.info().sample_rate;
-        // In 10 ms chunks, as the servers resample their streams.
-        let resample = (rate != to).then(|| Resampler::new(rate, to, rate.div_ceil(100)));
-        let session = transcriber.session(&SessionOptions::default())?;
-        Ok(Self { session, resample: resample.transpose()? })
-    }
-
-    /// Run `pcm`, then the flush after it when `flush`; `emit` gets what the steps give.
-    fn run(
-        &mut self,
-        pcm: &[f32],
-        flush: bool,
-        emit: &mut dyn FnMut(Event) -> Result<()>,
-    ) -> Result<()> {
-        let mut pcm = match &mut self.resample {
-            Some(resample) => resample.push(pcm)?,
-            None => pcm.to_vec(),
-        };
-        if flush && let Some(resample) = &mut self.resample {
-            pcm.extend(resample.flush()?);
+/// Run `pcm`, then the flush after it when `flush`; `emit` gets what the steps give.
+fn hear(
+    session: &mut Session,
+    pcm: &[f32],
+    flush: bool,
+    emit: &mut dyn FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    // The session's callback cannot fail; the first error is kept and returned after.
+    let mut error = None;
+    let mut emit = |event| {
+        if error.is_none() {
+            error = emit(event).err();
         }
-        // The session's callback cannot fail; the first error is kept and returned after.
-        let mut error = None;
-        let mut emit = |event| {
-            if error.is_none() {
-                error = emit(event).err();
-            }
-        };
-        self.session.push(&pcm, &mut emit)?;
-        if flush {
-            self.session.flush(&mut emit)?;
-        }
-        error.map_or(Ok(()), Err)
+    };
+    session.push(pcm, &mut emit)?;
+    if flush {
+        session.flush(&mut emit)?;
     }
+    error.map_or(Ok(()), Err)
 }
 
 /// Where the words go.

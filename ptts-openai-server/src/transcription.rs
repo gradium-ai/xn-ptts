@@ -128,11 +128,8 @@ pub async fn transcriptions(State(app): State<Option<AsrApp>>, multipart: Multip
     let worker = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let info = worker.transcriber.info();
-        let pcm = match ptts::audio::decode_bytes(upload.audio.to_vec())
-            .and_then(|(pcm, rate)| ptts::audio::resample(pcm, rate as usize, info.sample_rate))
-        {
-            Ok(pcm) => pcm,
+        let (pcm, rate) = match ptts::audio::decode_bytes(upload.audio.to_vec()) {
+            Ok((pcm, rate)) => (pcm, rate as usize),
             Err(e) => {
                 let _ = decoded_tx.send(Err(e.to_string()));
                 return Ok(0.0);
@@ -141,7 +138,10 @@ pub async fn transcriptions(State(app): State<Option<AsrApp>>, multipart: Multip
         if decoded_tx.send(Ok(())).is_err() {
             return Ok(0.0);
         }
-        let mut session = worker.transcriber.session(&SessionOptions::default())?;
+        // At the file's rate, resampled as a live stream is, so the words are those the same
+        // audio gives live.
+        let options = SessionOptions { sample_rate: Some(rate), ..SessionOptions::default() };
+        let mut session = worker.transcriber.session(&options)?;
         // Only words are answered. A closed channel means the client is gone: the rest of the
         // audio is not run.
         let mut emit = |event: Event| {
@@ -149,7 +149,7 @@ pub async fn transcriptions(State(app): State<Option<AsrApp>>, multipart: Multip
                 let _ = tx.blocking_send(event);
             }
         };
-        for piece in pcm.chunks(info.sample_rate * PUSH_SECONDS) {
+        for piece in pcm.chunks(rate * PUSH_SECONDS) {
             session.push(piece, &mut emit)?;
             if tx.is_closed() {
                 return Ok(session.duration_s());

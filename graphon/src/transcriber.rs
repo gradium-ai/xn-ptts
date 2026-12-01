@@ -6,7 +6,8 @@
 //! A session also handles the silence around the speaker's audio that a stream needs: a little
 //! before it, and at a flush the model's delay and more, so that the last words come out. That
 //! silence is the session's own: no step is reported for it, and every time a session reports
-//! counts the caller's audio only.
+//! counts the caller's audio only. With the `audio` feature, a session takes audio at any rate
+//! and resamples it to the model's as it arrives.
 
 use crate::checkpoint::{Checkpoint, Weights};
 use crate::graphlet::Graphlet;
@@ -129,7 +130,14 @@ impl Transcriber {
     /// A new session.
     pub fn session(&self, options: &SessionOptions) -> Result<Session> {
         let info = self.model.info();
+        let rate = options.sample_rate.unwrap_or(info.sample_rate);
+        if rate == 0 {
+            xn::bail!("a session's sample rate must be positive")
+        }
         let mut session = Session {
+            sample_rate: rate,
+            resample: Resample::new(rate, info.sample_rate)?,
+            inactivity: vec![],
             model: self.model.clone(),
             stream: self.model.stream()?,
             timeline: Timeline::default(),
@@ -232,6 +240,9 @@ impl<S: SpeechStream + Send> ModelStream for Steps<S> {
 /// How a session runs.
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
+    /// The rate of the audio the session takes, in Hz; by default the model's
+    /// ([`ModelInfo::sample_rate`]). Another rate needs the `audio` feature.
+    pub sample_rate: Option<usize>,
     /// Steps of silence the stream starts on, before the caller's audio.
     pub initial_silence_steps: u64,
     /// Steps of silence a flush runs; by default [`ModelInfo::flush_steps`].
@@ -240,7 +251,7 @@ pub struct SessionOptions {
 
 impl Default for SessionOptions {
     fn default() -> Self {
-        Self { initial_silence_steps: 2, flush_steps: None }
+        Self { sample_rate: None, initial_silence_steps: 2, flush_steps: None }
     }
 }
 
@@ -256,8 +267,12 @@ pub enum Event {
     Word { text: String, start_s: f64, stop_s: f64 },
 }
 
-/// One stream of audio, at the model's rate ([`ModelInfo::sample_rate`]).
+/// One stream of audio, at [`Session::sample_rate`].
 pub struct Session {
+    sample_rate: usize,
+    resample: Resample,
+    /// The last step's voice activity, as `(window_s, probability)`.
+    inactivity: Vec<(f32, f32)>,
     model: Arc<dyn Model>,
     stream: Box<dyn ModelStream>,
     timeline: Timeline,
@@ -276,15 +291,33 @@ impl Session {
         self.model.info()
     }
 
-    /// Feed the caller's audio, in pieces of any length; `emit` gets what the steps it
-    /// completes give.
+    /// The rate of the audio the session takes, in Hz.
+    pub fn sample_rate(&self) -> usize {
+        self.sample_rate
+    }
+
+    /// The probability that no speech follows within each voice activity window, as
+    /// `(window_s, probability)`, after the last step of the caller's audio; empty before the
+    /// first step and for a model without the heads.
+    pub fn inactivity(&self) -> &[(f32, f32)] {
+        &self.inactivity
+    }
+
+    /// Feed the caller's audio, at [`Session::sample_rate`], in pieces of any length; `emit`
+    /// gets what the steps it completes give.
     pub fn push(&mut self, pcm: &[f32], emit: &mut dyn FnMut(Event)) -> Result<()> {
-        self.feed(pcm, false, emit)
+        match self.resample.push(pcm)? {
+            Some(pcm) => self.feed(&pcm, false, emit),
+            None => self.feed(pcm, false, emit),
+        }
     }
 
     /// Bring out every word of the audio pushed so far: complete its last step and run the
     /// flush's silence, then close the word in progress. The session carries on after it.
     pub fn flush(&mut self, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        // What the resampler still holds of the caller's audio comes first.
+        let rest = self.resample.flush()?;
+        self.feed(&rest, false, emit)?;
         let frame = self.info().frame_size as u64;
         let end = self.timeline.pushed + self.flush_steps * frame;
         let silence = vec![0f32; frame as usize];
@@ -337,7 +370,11 @@ impl Session {
         // A frame of the session's silence alone is not the caller's: no step for it.
         if self.timeline.client(end) > self.timeline.client(start) {
             let windows = &self.info().vad_windows;
-            let inactivity = windows.iter().copied().zip(step.inactivity).collect();
+            let inactivity: Vec<_> = windows.iter().copied().zip(step.inactivity).collect();
+            // A step that ran with others in one push carries none: the last one has them.
+            if !inactivity.is_empty() {
+                self.inactivity.clone_from(&inactivity);
+            }
             let end_s = self.timeline.seconds(end, rate);
             emit(Event::Step { index: self.reported, end_s, inactivity });
             self.reported += 1;
@@ -365,6 +402,51 @@ impl Session {
         let info = self.info();
         let at = step.saturating_sub(info.delay_steps) * info.frame_size as u64;
         self.timeline.seconds(at, info.sample_rate)
+    }
+}
+
+/// The caller's audio on its way to the model's rate.
+#[derive(Default)]
+struct Resample {
+    /// `None` when it comes at the model's rate.
+    #[cfg(feature = "audio")]
+    resampler: Option<Box<ptts::audio::Resampler>>,
+}
+
+impl Resample {
+    fn new(from: usize, to: usize) -> Result<Self> {
+        if from == to {
+            return Ok(Self::default());
+        }
+        #[cfg(feature = "audio")]
+        {
+            // In 10 ms chunks: the delay a live stream gets, at little cost.
+            let resampler = ptts::audio::Resampler::new(from, to, from.div_ceil(100))?;
+            Ok(Self { resampler: Some(Box::new(resampler)) })
+        }
+        #[cfg(not(feature = "audio"))]
+        xn::bail!(
+            "audio at {from} Hz for a model that reads {to} Hz: resampling needs the `audio` feature"
+        )
+    }
+
+    /// The resampled audio, or `None` when `pcm` needs none.
+    fn push(&mut self, pcm: &[f32]) -> Result<Option<Vec<f32>>> {
+        #[cfg(feature = "audio")]
+        if let Some(resampler) = &mut self.resampler {
+            return Ok(Some(resampler.push(pcm)?));
+        }
+        let _ = pcm;
+        Ok(None)
+    }
+
+    /// The rest of the audio pushed so far, after which it starts afresh.
+    fn flush(&mut self) -> Result<Vec<f32>> {
+        #[cfg(feature = "audio")]
+        if let Some(resampler) = &mut self.resampler {
+            return resampler.flush();
+        }
+        Ok(vec![])
     }
 }
 
@@ -406,6 +488,14 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "audio"))]
+    #[test]
+    fn another_rate_needs_the_audio_feature() {
+        let error = Resample::new(16000, 24000).err().unwrap().to_string();
+        assert!(error.contains("`audio` feature"), "{error}");
+        assert!(Resample::new(24000, 24000).is_ok());
+    }
 
     #[test]
     fn the_timeline_leaves_the_sessions_silence_out() {
