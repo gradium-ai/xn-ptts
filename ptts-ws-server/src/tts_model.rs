@@ -1,4 +1,5 @@
-//! Locating a checkpoint on disk or on the Hub, and loading it into a [`Synth`].
+//! Locating the text-to-speech checkpoint on disk or on the Hub, and loading it into a
+//! [`Synth`].
 //!
 //! Everything about *how* speech is generated lives in `ptts::synth`. What is
 //! left here is deciding which files to load, which voices to register, and
@@ -15,7 +16,7 @@ use std::sync::Arc;
 
 /// The loaded model and the request defaults, shared by every connection.
 #[derive(Clone)]
-pub struct AppState(Arc<Inner>);
+pub struct TtsApp(Arc<Inner>);
 
 pub struct Inner {
     pub synth: Synth,
@@ -33,7 +34,7 @@ pub struct Inner {
     pub frame_size: u32,
 }
 
-impl std::ops::Deref for AppState {
+impl std::ops::Deref for TtsApp {
     type Target = Inner;
 
     fn deref(&self) -> &Inner {
@@ -102,7 +103,7 @@ async fn catalog_voices(source: &str, lang: &str) -> Result<Vec<FetchedVoice>> {
 
 /// Load the model named by `model`. The source is required.
 #[allow(clippy::too_many_arguments)]
-pub async fn load_ptts(
+pub async fn load(
     model: &str,
     voice_dir: Option<&std::path::PathBuf>,
     voice_catalog: Option<&str>,
@@ -114,7 +115,7 @@ pub async fn load_ptts(
     normalize: Normalize,
     conditions: &[(String, String)],
     max_concurrent_requests: std::num::NonZeroUsize,
-) -> Result<AppState> {
+) -> Result<TtsApp> {
     anyhow::ensure!(
         max_concurrent_requests.get() <= tokio::sync::Semaphore::MAX_PERMITS,
         "--max-concurrent-requests must be at most {}",
@@ -179,7 +180,7 @@ pub async fn load_ptts(
         "model loaded"
     );
 
-    Ok(AppState(Arc::new(Inner {
+    Ok(TtsApp(Arc::new(Inner {
         synth,
         requests: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests.get())),
         model_name,
@@ -245,7 +246,7 @@ mod checkpoint_tests {
         std::fs::create_dir(&extra_dir).unwrap();
         std::fs::write(extra_dir.join("invalid.safetensors"), b"unreadable optional voice")
             .unwrap();
-        let loaded = load_ptts(
+        let loaded = load(
             path.to_str().unwrap(),
             Some(&extra_dir),
             None,

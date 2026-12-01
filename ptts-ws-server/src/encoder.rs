@@ -32,7 +32,7 @@ impl std::str::FromStr for Format {
             "wav" => Self::Wav,
             "opus" => Self::OggOpus,
             s => anyhow::bail!(
-                "unsupported output format '{s}', supported formats: 'pcm', 'pcm_24000', 'ulaw_8000', 'alaw_8000', 'wav', 'opus'"
+                "unsupported audio format '{s}', supported formats: 'pcm', 'pcm_24000', 'ulaw_8000', 'alaw_8000', 'wav', 'opus'"
             ),
         };
         Ok(format)
