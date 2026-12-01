@@ -26,3 +26,58 @@ Messages are JSON text frames. In `ready`, `sample_rate` is the rate of the audi
 Audio arrives as `{"type": "audio", "audio": "<base64>", "start_s": ..., "stop_s": ..., "stream_id": ...}`. Errors are `{"type": "error", "message": ..., "code": ...}`, with codes 400, 404, 408, 500 and 501.
 
 A setup can also name its voice with `voice_id`, which wins over `voice`: a voice's name, or the `voice_id` the voice catalog gives it, the id the hosted Gradium API knows the voice by. Clients written for that API send one.
+
+## Speech recognition (`/speech/asr`)
+
+With `--asr-model`, the same server also transcribes speech at `/speech/asr`, in Gradium's speech-to-text protocol, so clients written for the Gradium API (the LiveKit and Pipecat Gradium plugins, for instance) work against it unchanged. The model is a Graphon or Graphlet export folder (`config.json`, the weights and `tokenizer.json`, see `graphon/README.md`); it runs on the CPU.
+
+```bash
+RAYON_NUM_THREADS=4 cargo run --release -p ptts-ws-server -- --lang en --quant q8 \
+  --asr-model "$GRAPHON_DIR" --asr-quant q8_0
+```
+
+`--asr-quant q8_0` quantizes the model's linears at load, which runs faster than the default `f32`. A single stream runs faster on a few threads than on all of them: set `RAYON_NUM_THREADS` to the number of performance cores or fewer. Sessions are limited separately from `/speech/tts`: `--asr-max-concurrent-requests` (default 1), with the same HTTP 429, idle and slow-reader rules as above. A voice agent holds one speech-to-text connection for the conversation and one text-to-speech connection per reply. Without `--asr-model`, a connection to `/speech/asr` gets an `error` with code 501 and is closed.
+
+With the LiveKit Gradium plugin:
+
+```python
+from livekit.plugins import gradium
+
+stt = gradium.STT(model_endpoint="ws://localhost:8080/speech/asr", api_key="local")
+```
+
+The plugin ends a turn on the model's voice activity heads. For an export without them (no `vad` in its `config.json`), pass `vad_bucket=None` and end turns another way, for instance with a separate VAD.
+
+### Protocol
+
+Messages are JSON text frames with a `type`.
+
+Client to server:
+
+| `type` | Fields | |
+|---|---|---|
+| `setup` | `input_format`, `json_config`, `model_name`, `log_level` | First message. `input_format` must be `pcm`: s16le mono at 24 kHz. `json_config` is an object, or the same as a string; see below. `model_name` is echoed in `ready`. With `log_level` (`debug`, `info`, `warning` or `error`), the server sends `log` messages from that level up. |
+| `audio` | `audio` | Base64 of the audio, in chunks of any length. |
+| `flush` | `flush_id` | Bring out the words the model still holds for the audio sent so far; answered with `flushed`. The stream carries on. |
+| `end_of_stream` | | No more audio. |
+
+Server to client:
+
+| `type` | Fields | |
+|---|---|---|
+| `ready` | `request_id`, `model_name`, `model_ext` (the export's folder name), `sample_rate` (24000), `frame_size` (1920), `delay_in_frames`, `text_stream_names` | Answer to `setup`. |
+| `step` | `step_idx`, `step_duration_s` (0.08), `total_duration_s`, `vad` | One per 80 ms frame of the client's audio, in order. `total_duration_s` is where the frame ends in that audio. `vad` lists `{"horizon_s", "inactivity_prob"}` for each of the model's voice activity heads, the probability that no speech follows within the horizon, and is empty without them. |
+| `text` | `text`, `start_s`, `stream_id` (0) | A word (sometimes a few short ones), once the model has written it, `delay_in_frames` frames after it was spoken. |
+| `end_text` | `stop_s`, `stream_id` (0) | Right after each `text`: about where the word ends. |
+| `flushed` | `flush_id` | Answer to `flush`, after the words it brought out. |
+| `log` | `level`, `message` | A warning about the setup, such as `json_config` keys this server does not use. |
+| `error` | `code`, `message` | 400 for a bad request, 408 for an idle session, 500 for an inference failure, 501 for an unsupported input format or no model. Setup errors leave the session waiting for another `setup`. |
+| `end_of_stream` | | After the client's `end_of_stream` and the last words; the server then closes the connection. |
+
+`json_config` keys: `additional_flush_frames` (0 to 80; by default the model's own, which brings out every word) sets the silence a flush runs past the delay; `initial_silence_frames` (0 to 50, default 2) the silence the stream starts on; `language` is checked against the language the export was made for, and a mismatch only warns, since an export's language is fixed. Every other key is ignored with a warning.
+
+### Flushing
+
+A word arrives as `text` `delay_in_frames` frames after it was spoken, so when the speaker stops, their last words are still inside the model. `flush` gets them out by running that delay and `additional_flush_frames` more on silence through the stream, then answers `flushed`. The silence is the server's, not the client's: its frames get no `step`, and every `step_idx`, `total_duration_s`, `start_s` and `stop_s` leaves it out, so they keep counting the client's audio only. A voice agent flushes when the voice activity says the speaker has stopped, and ends the turn on `flushed`. `end_of_stream` runs the same silence, then answers `end_of_stream` and closes.
+
+Inference runs on a blocking thread per session. Audio arriving faster than the model consumes it is held in a bounded queue, after which the server stops reading the socket, so a client streaming a file faster than real time is slowed to the model's speed.

@@ -1,7 +1,11 @@
+mod asr;
+mod asr_handler;
+mod asr_protocol;
 mod encoder;
 mod handler;
 mod model;
 mod protocol;
+mod words;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -81,6 +85,22 @@ struct Args {
     /// not set take their defaults.
     #[arg(long = "condition", value_name = "NAME=VALUE")]
     conditions: Vec<String>,
+
+    /// Speech-to-text model to serve at `/speech/asr`: a Graphon or Graphlet export folder,
+    /// holding config.json, the weights and tokenizer.json. Without it `/speech/asr` answers
+    /// with an error.
+    #[arg(long)]
+    asr_model: Option<std::path::PathBuf>,
+
+    /// Weights of the speech-to-text model's linears, quantized at load: f32 or q8_0. It runs
+    /// on the CPU.
+    #[arg(long, default_value = "f32", requires = "asr_model")]
+    asr_quant: String,
+
+    /// Maximum open `/speech/asr` sessions, counted separately from `/speech/tts` so an agent
+    /// can hold one of each. Excess connections receive HTTP 429.
+    #[arg(long, default_value = "1", value_parser = parse_request_limit)]
+    asr_max_concurrent_requests: std::num::NonZeroUsize,
 }
 
 fn parse_request_limit(value: &str) -> Result<std::num::NonZeroUsize, String> {
@@ -114,14 +134,19 @@ async fn main() -> Result<()> {
     // The weight loading after the download is CPU-bound and blocks the runtime thread, which is
     // fine here: nothing is served until it is done.
     let app_state = build_app_state(&args).await?;
+    let asr_state = build_asr_state(&args)?;
+    let routes = if asr_state.0.is_some() { "/speech/tts, /speech/asr" } else { "/speech/tts" };
 
     let app = Router::new()
         .route("/speech/tts", any(handler::ws_handler))
         .with_state(app_state)
+        .merge(
+            Router::new().route("/speech/asr", any(asr_handler::ws_handler)).with_state(asr_state),
+        )
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
-    tracing::info!(addr = %args.addr, "listening on /speech/tts");
+    tracing::info!(addr = %args.addr, "listening on {routes}");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -160,6 +185,16 @@ async fn build_app_state(args: &Args) -> Result<model::AppState> {
         args.max_concurrent_requests,
     )
     .await
+}
+
+fn build_asr_state(args: &Args) -> Result<asr::AsrApp> {
+    let Some(dir) = &args.asr_model else { return Ok(asr::AsrApp(None)) };
+    tracing::info!(model = %dir.display(), quant = args.asr_quant, "loading the speech-to-text model");
+    let recognizer = asr::load(dir, &args.asr_quant)
+        .with_context(|| format!("loading --asr-model {}", dir.display()))?;
+    let absolute = std::fs::canonicalize(dir)?;
+    let name = absolute.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    Ok(asr::AsrApp::new(recognizer, name, args.asr_max_concurrent_requests))
 }
 
 #[cfg(test)]

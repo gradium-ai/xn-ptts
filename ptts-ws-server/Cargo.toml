@@ -16,6 +16,7 @@ base64 = { workspace = true }
 byteorder = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
+graphon = { path = "../graphon" }
 kaudio = { workspace = true }
 ptts = { workspace = true, features = ["hf", "hub"] }
 rubato = { workspace = true }
