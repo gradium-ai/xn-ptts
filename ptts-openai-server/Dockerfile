@@ -39,14 +39,15 @@ RUN apt-get update \
     && install -d -o phonon -g phonon /home/phonon/.cache /home/phonon/.cache/huggingface
 COPY --from=build /out/ /usr/local/
 LABEL org.opencontainers.image.source="https://github.com/gradium-ai/xn-ptts" \
-      org.opencontainers.image.description="OpenAI-compatible text-to-speech server for Phonon"
+      org.opencontainers.image.description="OpenAI-compatible text-to-speech and speech-to-text server for Phonon and Graphon"
 USER phonon
 # Every flag has an environment variable (`--help` lists them), so `docker run -e PTTS_LANG=fr`
 # or a compose file's `environment:` configures the server. q8 because this image runs on the
-# CPU, where it is faster than f32.
+# CPU, where it is faster than f32. Speech-to-text is served when PTTS_ASR_MODEL names a model.
 ENV HF_HOME=/home/phonon/.cache/huggingface \
     PTTS_LANG=en \
-    PTTS_QUANT=q8
+    PTTS_QUANT=q8 \
+    PTTS_ASR_QUANT=q8_0
 # 10200 is the Wyoming protocol, served only when PTTS_WYOMING_ADDR is set.
 EXPOSE 8880 10200
 ENTRYPOINT ["ptts-openai-server"]

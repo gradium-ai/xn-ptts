@@ -1,4 +1,4 @@
-//! Python bindings for Phonon.
+//! Python bindings for Phonon, and in `stt.rs` for Graphon.
 //!
 //! ```python
 //! import ptts
@@ -25,12 +25,14 @@ use pyo3::types::PyDict;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+mod stt;
+
 /// Map a `ptts` error onto the Python exception its class calls for.
 ///
 /// `ptts::Error`'s variants are failure classes rather than one per message, so this is a table
 /// rather than a pattern-match on prose -- and a misspelt voice stops being the same exception
 /// as an unreadable checkpoint, which is what `ValueError` throughout made it.
-fn to_py_err(e: ptts::Error) -> PyErr {
+pub(crate) fn to_py_err(e: ptts::Error) -> PyErr {
     use pyo3::exceptions as exc;
 
     let msg = e.to_string();
@@ -50,7 +52,7 @@ fn to_py_err(e: ptts::Error) -> PyErr {
     }
 }
 
-trait IntoPy<R> {
+pub(crate) trait IntoPy<R> {
     fn py(self) -> PyResult<R>;
 }
 
@@ -496,7 +498,7 @@ fn catalog_voices(
 
 /// A panic inside a `&mut self` method would leave the model half-updated, so a
 /// poisoned lock is reported rather than papered over.
-fn poisoned() -> PyErr {
+pub(crate) fn poisoned() -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err("the model is unusable: a previous call panicked")
 }
 
@@ -655,6 +657,9 @@ fn ptts_(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_VOICE_CATALOG", ptts::voice_catalog::DEFAULT_VOICE_CATALOG)?;
     m.add_class::<Tts>()?;
     m.add_class::<AudioStream>()?;
+    m.add_class::<stt::Stt>()?;
+    m.add_class::<stt::SttSession>()?;
+    m.add_class::<stt::Word>()?;
     m.add_function(wrap_pyfunction!(get_num_threads, m)?)?;
     m.add_function(wrap_pyfunction!(set_num_threads, m)?)?;
     m.add_function(wrap_pyfunction!(available_devices, m)?)?;

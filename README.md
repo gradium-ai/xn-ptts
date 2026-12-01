@@ -369,7 +369,7 @@ Start the speech server, which downloads the default model on first start:
 docker run --rm -p 127.0.0.1:8880:8880 -e PTTS_LANG=en -e PTTS_QUANT=q8 ghcr.io/gradium-ai/ptts-openai-server:latest
 ```
 
-`latest` follows the newest release; for a repeatable deployment, use a version tag such as `0.7.1`.
+`latest` follows the newest release; for a repeatable deployment, use a version tag such as `0.8.0`.
 
 In a second terminal:
 
@@ -461,7 +461,7 @@ Apps built on Phonon, in the [examples repository](https://github.com/gradium-ai
 
 Besides each integration's guide:
 
-- [WebSocket server](ptts-ws-server/README.md): streaming text and audio over one connection.
+- [WebSocket server](ptts-ws-server/README.md): streaming text-to-speech, and speech-to-text with Graphon, each over one connection.
 - [Development](docs/development.md): build packages, run the local demo, and develop from source.
 
 ### Questions and feedback

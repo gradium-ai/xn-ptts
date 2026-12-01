@@ -1,8 +1,10 @@
 use super::*;
+use crate::session::{REQUEST_QUEUE, SEND_TIMEOUT, forward_replies, read_requests};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 struct StalledSocket(Arc<tokio::sync::Notify>);
 
@@ -135,6 +137,25 @@ fn pending_text_is_limited_in_characters_and_a_rejected_append_preserves_it() {
     assert!(append_text(&mut buffer, "Hello."));
 }
 
+#[test]
+fn ready_describes_the_audio_as_sent() {
+    let cases = [
+        ("pcm", (24000, 1920)),
+        ("wav", (24000, 1920)),
+        ("opus", (24000, 1920)),
+        ("pcm_24000", (24000, 1920)),
+        ("pcm_48000", (48000, 3840)),
+        ("pcm_44100", (44100, 3528)),
+        ("pcm_22050", (22050, 1764)),
+        ("pcm_16000", (16000, 1280)),
+        ("ulaw_8000", (8000, 640)),
+        ("alaw_8000", (8000, 640)),
+    ];
+    for (format, expected) in cases {
+        assert_eq!(output_rate(format.parse().unwrap(), 24000, 1920), expected, "{format}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_full_request_queue_waits_without_cancelling_a_healthy_client() {
     use futures_util::StreamExt;
@@ -200,7 +221,6 @@ async fn closing_a_full_request_queue_releases_the_reader() {
 
 mod language_per_session {
     use super::*;
-    use crate::model::load_ptts;
     use ptts::preprocess::Lang;
 
     const PT: &str = "Temos R$ 10,50 e a Dra. Ana, em 2 de março, às 15h.";
@@ -289,9 +309,9 @@ mod language_per_session {
         assert!(warning.contains("ja") && warning.contains("fr"), "{warning}");
     }
 
-    async fn load(catalog: bool) -> AppState {
+    async fn load(catalog: bool) -> TtsApp {
         let model = std::env::var("PTTS_TEST_MODEL").expect("set PTTS_TEST_MODEL");
-        load_ptts(
+        crate::tts_model::load(
             &model,
             None,
             catalog.then_some(ptts::voice_catalog::DEFAULT_VOICE_CATALOG),
@@ -311,7 +331,7 @@ mod language_per_session {
 
     /// Runs one session through `setup`, one text and `end_of_stream`: the PCM, or the error.
     async fn speak(
-        app: &AppState,
+        app: &TtsApp,
         voice: Option<&str>,
         lang: Option<&str>,
         text: &str,

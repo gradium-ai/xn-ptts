@@ -20,6 +20,8 @@ on:
   pull_request:
     paths:
       - ptts-openai-server/**
+      - Cargo.toml
+      - Cargo.lock
       - .github/workflows/docker.yml
   workflow_dispatch:
 
