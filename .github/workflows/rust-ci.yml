@@ -59,6 +59,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: ptts, every optional feature on
         run: cargo clippy -p ptts --features cli --all-targets -- -D warnings
+      - name: graphon, with its command
+        run: cargo clippy -p graphon --features cli --all-targets -- -D warnings
       # The C interface as android/build.sh builds it, so it keeps compiling for Android. No NDK
       # is needed: nothing links and no build script compiles C.
       - name: ptts-ffi for Android
@@ -95,6 +97,9 @@ jobs:
         shell: bash
       - name: ptts, every optional feature on
         run: cargo test -p ptts --features cli --all-targets
+        shell: bash
+      - name: graphon, with its command
+        run: cargo test -p graphon --features cli --all-targets
         shell: bash
       # `-p ptts` rather than `--workspace`: it is the only crate with doctests, and selecting
       # the two `cdylib` crates only produces "doc tests are not supported for crate type(s)

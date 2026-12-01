@@ -3,6 +3,7 @@ name = "graphon"
 version.workspace = true
 edition = "2024"
 autoexamples = false
+autobins = false
 description = "Graphon streaming speech-to-text inference"
 readme = "README.md"
 repository.workspace = true
@@ -14,6 +15,9 @@ license.workspace = true
 features = ["hub"]
 
 [dependencies]
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 ptts = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -29,10 +33,17 @@ ptts = { workspace = true, features = ["audio", "hub"] }
 default = []
 # Download `hf://` exports in `checkpoint::Checkpoint::locate`.
 hub = ["ptts/hub"]
+# The `graphon` command; the library stays free of its dependencies by default.
+cli = ["hub", "ptts/audio", "dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
 accelerate = ["xn/accelerate", "ptts/accelerate"]
 metal = ["xn/metal", "ptts/metal"]
 kai = ["xn/kai", "ptts/kai"]
 cuda = ["xn/cuda", "ptts/cuda"]
+
+[[bin]]
+name = "graphon"
+path = "src/bin/graphon/main.rs"
+required-features = ["cli"]
 
 [[example]]
 name = "transcribe"
