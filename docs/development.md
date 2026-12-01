@@ -128,7 +128,7 @@ node --test ptts-wasm/js/test/*.test.mjs
 
 Do not use `--all-features`: CUDA requires its own SDK. The servers require libopus, and the HTTP server also uses LAME; their guides list the system packages. Release workflows set explicit CPU baselines rather than the checkout's `target-cpu=native` flags.
 
-Installed wheel tests run without weights by default. Set `PTTS_TEST_MODEL` to a local checkpoint folder or to `hf://OWNER/MODEL@COMMIT_SHA` to include the marked checkpoint tests. Keep private model files and credentials out of public artifacts and shared caches.
+Installed wheel tests run without weights by default. Set `PTTS_TEST_MODEL` to a local checkpoint folder or to `hf://OWNER/MODEL@COMMIT_SHA` to include the marked checkpoint tests. `PTTS_TEST_STT_MODEL` does the same for the speech-to-text ones, with a Graphon or Graphlet export. Keep private model files and credentials out of public artifacts and shared caches.
 
 ## Releasing the Swift package
 
