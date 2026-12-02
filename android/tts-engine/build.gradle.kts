@@ -1,6 +1,6 @@
 plugins {
-    id("com.android.application") version "8.13.0"
-    id("org.jetbrains.kotlin.android") version "2.2.20"
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
 }
 
 val workspaceVersion = Regex("(?m)^version = \"([^\"]+)\"")
@@ -33,6 +33,8 @@ android {
     }
     // What android/build.sh writes.
     sourceSets["main"].jniLibs.srcDir("../jniLibs")
+    // What both engine apps share: the model folder and its import.
+    sourceSets["main"].java.srcDir("../engine-common")
     buildTypes {
         release {
             isMinifyEnabled = true

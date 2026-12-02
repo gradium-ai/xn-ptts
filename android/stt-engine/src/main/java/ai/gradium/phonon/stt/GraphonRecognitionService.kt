@@ -116,7 +116,7 @@ class GraphonRecognitionService : RecognitionService() {
             val words = mutableListOf<String>()
             // Under the model's lock, so an import cannot free it in between; the session then
             // keeps it alive.
-            val (session, delay, heads) = synchronized(Model) {
+            val (session, delay, heads) = synchronized(graphon) {
                 Triple(graphon.session(source.rate), graphon.delay, graphon.inactivityWindows.isNotEmpty())
             }
             session.use {

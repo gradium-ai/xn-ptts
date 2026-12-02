@@ -1,14 +1,13 @@
 package ai.gradium.phonon.stt
 
+import ai.gradium.phonon.engine.ModelState
+import ai.gradium.phonon.engine.importFolder
 import android.Manifest
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Bundle
-import android.provider.DocumentsContract
-import android.provider.DocumentsContract.Document
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -19,7 +18,6 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import java.io.File
 import kotlin.concurrent.thread
 
 /**
@@ -133,7 +131,12 @@ class SettingsActivity : Activity() {
         refresh()
         thread {
             val error = try {
-                Model.install(this) { into -> copyExport(tree, into) }
+                Model.install(this) { into ->
+                    importFolder(contentResolver, tree, into, FILES) { name ->
+                        importing = getString(R.string.copying, name)
+                        runOnUiThread(::refresh)
+                    }
+                }
                 Model.await(this)
                 null
             } catch (e: Exception) {
@@ -149,48 +152,14 @@ class SettingsActivity : Activity() {
 
     private fun refresh() {
         importButton.isEnabled = importing == null
-        tryButton.isEnabled = Model.state is Model.State.Ready
+        tryButton.isEnabled = Model.state is ModelState.Ready
         status.text = importing ?: when (val s = Model.state) {
-            is Model.State.NotInstalled -> getString(R.string.not_installed)
-            is Model.State.Loading -> getString(R.string.loading)
-            is Model.State.Failed -> getString(R.string.load_failed, s.message)
-            is Model.State.Ready -> getString(R.string.ready, Model.languages(this).joinToString(", ").ifEmpty { "-" })
+            is ModelState.NotInstalled -> getString(R.string.not_installed)
+            is ModelState.Loading -> getString(R.string.loading)
+            is ModelState.Failed -> getString(R.string.load_failed, s.message)
+            is ModelState.Ready -> getString(R.string.ready, Model.languages(this).joinToString(", ").ifEmpty { "-" })
         }
-        if (Model.state is Model.State.Loading) status.postDelayed(::refresh, 500)
-    }
-
-    /** Copy the files an export needs from the picked folder into [into]. */
-    private fun copyExport(tree: Uri, into: File) {
-        val root = children(tree, DocumentsContract.getTreeDocumentId(tree))
-        // The library loads the GGUF files when they are there, so the float ones are not worth the space.
-        val skip = buildSet {
-            if ("model.q8.gguf" in root) add("model.safetensors")
-            if ("gemimi.q8.gguf" in root) add("gemimi.safetensors")
-        }
-        for ((name, entry) in root) {
-            val (id, isDir) = entry
-            if (!isDir && name in FILES && name !in skip) copy(tree, id, File(into, name))
-        }
-    }
-
-    /** A folder's entries by name: each one's document id and whether it is a folder. */
-    private fun children(tree: Uri, id: String): Map<String, Pair<String, Boolean>> {
-        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
-        val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
-        val out = mutableMapOf<String, Pair<String, Boolean>>()
-        contentResolver.query(uri, columns, null, null, null)?.use {
-            while (it.moveToNext()) out[it.getString(1)] = it.getString(0) to (it.getString(2) == Document.MIME_TYPE_DIR)
-        }
-        return out
-    }
-
-    private fun copy(tree: Uri, id: String, to: File) {
-        importing = getString(R.string.copying, to.name)
-        runOnUiThread(::refresh)
-        to.parentFile?.mkdirs()
-        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
-        val input = contentResolver.openInputStream(uri) ?: error("cannot read ${to.name}")
-        input.use { from -> to.outputStream().use { from.copyTo(it, 1 shl 20) } }
+        if (Model.state is ModelState.Loading) status.postDelayed(::refresh, 500)
     }
 
     private companion object {

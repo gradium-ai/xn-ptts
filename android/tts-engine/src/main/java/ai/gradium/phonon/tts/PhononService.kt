@@ -118,7 +118,7 @@ class PhononService : TextToSpeechService() {
     }
 
     /** The speakers to offer: the checkpoint's voices, or one stand-in when it has none. */
-    private fun speakers(model: Model.Loaded) = model.speakers.ifEmpty { listOf(NO_SPEAKER) }
+    private fun speakers(model: Loaded) = model.speakers.ifEmpty { listOf(NO_SPEAKER) }
 
     private fun name(lang: String, speaker: String) = "$lang-$speaker"
 
