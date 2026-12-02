@@ -75,7 +75,7 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[cfg(feature = "audio")]
+#[cfg(feature = "resample")]
 pub mod audio;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod checkpoint;

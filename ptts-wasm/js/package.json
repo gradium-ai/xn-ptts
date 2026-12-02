@@ -1,6 +1,6 @@
 {
   "name": "phonon-tts",
-  "description": "On-device text-to-speech in the browser: Phonon compiled to WebAssembly, streaming 24 kHz speech from a worker.",
+  "description": "On-device text-to-speech in the browser: Phonon compiled to WebAssembly, streaming 24 kHz speech from a worker. Speech to text with Graphon beside it.",
   "type": "module",
   "main": "./index.js",
   "types": "./index.d.ts",
@@ -26,6 +26,8 @@
     "worker.js",
     "fetch.js",
     "hub.js",
+    "stt.js",
+    "client.js",
     "wav.js",
     "threads.js",
     "device.js",
@@ -54,6 +56,7 @@
   "keywords": [
     "tts",
     "text-to-speech",
+    "speech-to-text",
     "speech-synthesis",
     "speech",
     "voice",

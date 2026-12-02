@@ -5,10 +5,8 @@
 
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
 import { GGML } from '../gpu/gguf.js';
-
-register('./worker/hooks.mjs', import.meta.url);
+import { serve, startWorker } from './worker/harness.mjs';
 
 /** A config the WebGPU engine runs: `gradium/phonon-31m-en`'s, one layer deep. */
 const CONFIG = {
@@ -65,18 +63,7 @@ const MODEL = {
   voices: { a: 'mem:voice-a', bad: 'mem:voice-bad' },
 };
 
-globalThis.fetch = async (url) => {
-  globalThis.phononFake.fetches.push(url);
-  const bytes = FILES.get(url);
-  if (!bytes) return new Response(null, { status: 404 });
-  return new Response(bytes.slice(), { headers: { 'content-length': String(bytes.length) } });
-};
-
-// The worker's yield, without a real MessagePort, which would keep node from exiting.
-globalThis.MessageChannel = class {
-  port1 = {};
-  port2 = { postMessage: () => setImmediate(() => this.port1.onmessage?.()) };
-};
+serve(FILES);
 
 /** A hardware adapter whose device starts, or fails as `phononFake` says. */
 const adapter = {
@@ -114,27 +101,11 @@ beforeEach(() => {
   console.warn = (...args) => globalThis.phononFake.warnings.push(args.join(' '));
 });
 
-let instances = 0;
-
 /** Starts a fresh worker.js and sends it `init`: its reply's value, or its error thrown. */
 async function init(options) {
-  const messages = [];
-  globalThis.self = {
-    crossOriginIsolated: false,
-    postMessage(message, transfer = []) {
-      // As a real postMessage does: what is transferred is gone from the worker.
-      const copy = structuredClone(message, { transfer });
-      if (copy.type === 'store') globalThis.phononFake.log.push(`store ${copy.url}`);
-      messages.push(copy);
-    },
-  };
-  // A new module instance each time, with its own model and voices.
-  await import(`../worker.js?instance=${instances++}`);
-  const data = { type: 'init', id: 0, options: { lang: 'en', quant: 'q8', model: MODEL, preload: [], cache: true, conditions: [], ...options } };
-  await self.onmessage({ data });
-  const reply = messages.find((m) => m.id === 0 && (m.type === 'result' || m.type === 'error'));
-  if (reply.type === 'error') throw new Error(reply.message);
-  return reply.value;
+  const worker = await startWorker();
+  const data = { type: 'init', options: { lang: 'en', quant: 'q8', model: MODEL, preload: [], cache: true, conditions: [], ...options } };
+  return worker.send(data);
 }
 
 const log = () => globalThis.phononFake.log.filter((e) => e !== 'wasm.init' && !e.startsWith('store'));

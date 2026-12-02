@@ -185,3 +185,11 @@ test('the default model is the one the native frontends use, pinned to a commit'
   assert.equal(DEFAULT_MODEL, native);
   assert.match(parseHubModel(DEFAULT_MODEL).revision, /^[0-9a-f]{40}$/);
 });
+
+test("a Graphon export's encoder is picked as the weights are, and only when there is one", async () => {
+  fakeHub(['config.json', 'tokenizer.json', 'model.q8.gguf', 'gemimi.q8.gguf', 'gemimi.safetensors']);
+  const spec = await resolveHubModel('hf://acme/speech');
+  assert.deepEqual(spec.encoder, { q8: `${BASE}/gemimi.q8.gguf`, f32: `${BASE}/gemimi.safetensors` });
+  fakeHub(CHECKPOINT);
+  assert.equal('encoder' in (await resolveHubModel('hf://acme/speech')), false);
+});

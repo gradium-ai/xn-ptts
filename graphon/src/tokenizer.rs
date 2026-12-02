@@ -32,10 +32,13 @@ pub struct Pieces {
 
 impl Pieces {
     pub fn load(path: &std::path::Path) -> xn::Result<Self> {
-        let json = std::fs::read_to_string(path)
-            .map_err(|e| xn::Error::msg(format!("reading {}: {e}", path.display())))?;
-        let file: File = serde_json::from_str(&json)
-            .map_err(|e| xn::Error::msg(format!("parsing {}: {e}", path.display())))?;
+        let file: File = crate::config::read_json(path)?;
+        Ok(Self { pieces: file.pieces })
+    }
+
+    /// The pieces of a `tokenizer.json` already read.
+    pub(crate) fn from_bytes(json: &[u8]) -> xn::Result<Self> {
+        let file: File = crate::config::parse_json(json, "tokenizer.json")?;
         Ok(Self { pieces: file.pieces })
     }
 }

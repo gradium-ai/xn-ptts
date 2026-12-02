@@ -50,6 +50,11 @@ impl Config {
         crate::config::read_json(path)
     }
 
+    /// The config of a `config.json` already read.
+    pub(crate) fn from_bytes(json: &[u8]) -> Result<Self> {
+        crate::config::parse_json(json, "config.json")
+    }
+
     /// The rate of the audio a stream takes.
     pub fn sample_rate(&self) -> usize {
         self.frontend.sampling_rate
@@ -208,9 +213,20 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
     pub fn load_files(config: Config, model: &std::path::Path, device: Q::B) -> Result<Self> {
         config.validate()?;
         let vb = crate::checkpoint::weights(model, &device)?;
+        Self::load_weights(config, &vb, device)
+    }
+
+    /// Load an export from its weights file's contents, a safetensors or a GGUF file.
+    pub fn load_bytes(config: Config, model: Vec<u8>, device: Q::B) -> Result<Self> {
+        config.validate()?;
+        let vb = crate::checkpoint::weights_from_bytes(model, &device)?;
+        Self::load_weights(config, &vb, device)
+    }
+
+    fn load_weights(config: Config, vb: &Path<Q::B>, device: Q::B) -> Result<Self> {
         let e = &config.encoder;
-        let encoder = Encoder::load(&vb, e, &config.frontend)?;
-        let lm = Lm::load(&vb, &config.lm, config.text.card, e.output_dims * e.stack)?;
+        let encoder = Encoder::load(vb, e, &config.frontend)?;
+        let lm = Lm::load(vb, &config.lm, config.text.card, e.output_dims * e.stack)?;
         Ok(Self { config, encoder, lm, device })
     }
 

@@ -4,7 +4,9 @@
 //! caller has already fetched. The `phonon-tts` npm package runs it in a worker and handles
 //! downloads, caching and voices by name. Most callers want that, not this.
 //!
-//! Two things are exported:
+//! Speech to text is in its own module, `stt`: a `Transcriber` and its sessions.
+//!
+//! Two things are exported for text to speech:
 //!
 //! - [`Model`] runs the whole model on the CPU, one 80 ms frame per call, because the worker it
 //!   runs in must yield to its event loop between calls to hear a cancel. It runs on one
@@ -13,6 +15,8 @@
 //!   from Rust, without the model: text normalization, sentence chunking and tokenization,
 //!   the voice files, and the conditioner sum. The GPU engine reads the transformer and Mimi
 //!   weights from the GGUF itself, so they never enter this module's memory.
+
+mod stt;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

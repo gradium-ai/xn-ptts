@@ -9,12 +9,16 @@
 //! counts the caller's audio only. With the `audio` feature, a session takes audio at any rate
 //! and resamples it to the model's as it arrives.
 
-use crate::checkpoint::{Checkpoint, Weights};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{InMemory, Weights};
 use crate::graphlet::Graphlet;
 use crate::tokenizer::Pieces;
 use crate::words::{Word, Words};
 use crate::{Arch, Graphon, SpeechStream};
 use ptts::Tokenizer as _;
+// `Synth`, and its device choice with it, is not built for wasm, where this crate runs on the CPU.
+#[cfg(not(target_arch = "wasm32"))]
 use ptts::synth::DeviceKind;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -76,6 +80,7 @@ impl Transcriber {
     /// float weights on CUDA (with the `cuda` feature); Graphlet runs on the CPU. `Auto` takes
     /// CUDA when the model and weights can run there and the build has it, else the CPU; Metal
     /// and Vulkan, which Graphon has no kernels tested on, take the CPU.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load(checkpoint: &Checkpoint, weights: Weights, device: DeviceKind) -> Result<Self> {
         let cuda_ok = checkpoint.arch == Arch::Graphon && weights == Weights::Float;
         let cuda = match device {
@@ -109,6 +114,17 @@ impl Transcriber {
         let model = match weights {
             Weights::Float => load::<xn::Unquantized<f32, xn::CpuDevice>>(checkpoint, xn::CPU)?,
             Weights::Q8 => load::<xn::quantized::Q80F32>(checkpoint, xn::CPU)?,
+        };
+        Ok(Self { model, device: "cpu" })
+    }
+
+    /// Load an export from its files' contents, on the CPU, with its linears' `weights`: for a
+    /// frontend that has no file system, the browser. `Weights::Q8` quantizes float weights at
+    /// load, as [`Transcriber::load`] does.
+    pub fn load_in_memory(files: InMemory, weights: Weights) -> Result<Self> {
+        let model = match weights {
+            Weights::Float => load_in_memory::<xn::Unquantized<f32, xn::CpuDevice>>(files)?,
+            Weights::Q8 => load_in_memory::<xn::quantized::Q80F32>(files)?,
         };
         Ok(Self { model, device: "cpu" })
     }
@@ -153,6 +169,7 @@ impl Transcriber {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load<Q: BackendQ>(checkpoint: &Checkpoint, device: Q::B) -> Result<Arc<dyn Model>>
 where
     Graphon<Q>: Send + Sync,
@@ -161,39 +178,74 @@ where
     crate::graphlet::Stream<Q, Q>: Send,
 {
     let pieces = Pieces::load(&checkpoint.tokenizer)?;
-    let model: Arc<dyn Model> = match checkpoint.arch {
+    Ok(match checkpoint.arch {
+        Arch::Graphon => graphon(Graphon::<Q>::load(checkpoint, device)?, pieces),
+        Arch::Graphlet => graphlet(Graphlet::<Q>::load(checkpoint, device)?, pieces),
+    })
+}
+
+fn load_in_memory<Q: BackendQ<B = xn::CpuDevice>>(files: InMemory) -> Result<Arc<dyn Model>>
+where
+    Graphon<Q>: Send + Sync,
+    Graphlet<Q>: Send + Sync,
+    crate::Stream<Q, Q>: Send,
+    crate::graphlet::Stream<Q, Q>: Send,
+{
+    let InMemory { config, tokenizer, weights, encoder } = files;
+    let pieces = Pieces::from_bytes(&tokenizer)?;
+    Ok(match Arch::from_config(&config)? {
         Arch::Graphon => {
-            let model = Arc::new(Graphon::<Q>::load(checkpoint, device)?);
-            let c = &model.config;
-            let info = ModelInfo {
-                sample_rate: c.sample_rate,
-                frame_size: c.frame_size(),
-                delay_steps: c.delay_steps as u64,
-                flush_steps: c.flush_steps() as u64,
-                vad_windows: model.vad.as_ref().map(|v| v.windows().to_vec()).unwrap_or_default(),
-                padding_id: c.text.padding_id,
-                end_of_padding_id: c.text.end_of_padding_id,
-                conditions: c.conditions.clone(),
+            let Some(encoder) = encoder else {
+                xn::bail!("a Graphon export needs its encoder's weights too, gemimi")
             };
-            Arc::new(Loaded { stream: move || model.stream(), pieces, info })
+            let config = crate::config::Config::from_bytes(&config)?;
+            graphon(Graphon::<Q>::load_bytes(config, weights, encoder, xn::CPU)?, pieces)
         }
         Arch::Graphlet => {
-            let model = Arc::new(Graphlet::<Q>::load(checkpoint, device)?);
-            let c = &model.config;
-            let info = ModelInfo {
-                sample_rate: c.sample_rate(),
-                frame_size: c.frame_size(),
-                delay_steps: c.delay_steps as u64,
-                flush_steps: c.flush_steps() as u64,
-                vad_windows: vec![],
-                padding_id: c.text.padding_id,
-                end_of_padding_id: c.text.end_of_padding_id,
-                conditions: c.conditions.clone(),
-            };
-            Arc::new(Loaded { stream: move || model.stream(), pieces, info })
+            let config = crate::graphlet::Config::from_bytes(&config)?;
+            graphlet(Graphlet::<Q>::load_bytes(config, weights, xn::CPU)?, pieces)
         }
+    })
+}
+
+fn graphon<Q: BackendQ>(model: Graphon<Q>, pieces: Pieces) -> Arc<dyn Model>
+where
+    Graphon<Q>: Send + Sync,
+    crate::Stream<Q, Q>: Send,
+{
+    let model = Arc::new(model);
+    let c = &model.config;
+    let info = ModelInfo {
+        sample_rate: c.sample_rate,
+        frame_size: c.frame_size(),
+        delay_steps: c.delay_steps as u64,
+        flush_steps: c.flush_steps() as u64,
+        vad_windows: model.vad.as_ref().map(|v| v.windows().to_vec()).unwrap_or_default(),
+        padding_id: c.text.padding_id,
+        end_of_padding_id: c.text.end_of_padding_id,
+        conditions: c.conditions.clone(),
     };
-    Ok(model)
+    Arc::new(Loaded { stream: move || model.stream(), pieces, info })
+}
+
+fn graphlet<Q: BackendQ>(model: Graphlet<Q>, pieces: Pieces) -> Arc<dyn Model>
+where
+    Graphlet<Q>: Send + Sync,
+    crate::graphlet::Stream<Q, Q>: Send,
+{
+    let model = Arc::new(model);
+    let c = &model.config;
+    let info = ModelInfo {
+        sample_rate: c.sample_rate(),
+        frame_size: c.frame_size(),
+        delay_steps: c.delay_steps as u64,
+        flush_steps: c.flush_steps() as u64,
+        vad_windows: vec![],
+        padding_id: c.text.padding_id,
+        end_of_padding_id: c.text.end_of_padding_id,
+        conditions: c.conditions.clone(),
+    };
+    Arc::new(Loaded { stream: move || model.stream(), pieces, info })
 }
 
 /// Either model, by the streams it makes.

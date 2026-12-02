@@ -89,11 +89,17 @@ export async function resolveHubModel(source, { cache = true } = {}) {
   const url = (file) =>
     `${HUB}/${repo}/resolve/${info.sha}/${file.split('/').map(encodeURIComponent).join('/')}`;
 
-  const weights = {};
-  for (const [quant, names] of Object.entries(WEIGHTS)) {
-    const found = names.find((name) => files.has(name));
-    if (found) weights[quant] = url(found);
-  }
+  // The weights per quant, from file stem `stem`: `model`, or a Graphon export's encoder, `gemimi`.
+  const weightsOf = (stem) => {
+    const weights = {};
+    for (const [quant, names] of Object.entries(WEIGHTS)) {
+      const found = names.map((name) => name.replace('model', stem)).find((name) => files.has(name));
+      if (found) weights[quant] = url(found);
+    }
+    return weights;
+  };
+  const weights = weightsOf('model');
+  const encoder = weightsOf('gemimi');
   const missing = ['config.json', 'tokenizer.json'].filter((name) => !files.has(name));
   if (!weights.q8) missing.push(`weights (${WEIGHTS.q8.join(' or ')})`);
   if (missing.length > 0) {
@@ -118,6 +124,7 @@ export async function resolveHubModel(source, { cache = true } = {}) {
   const defaultVoice = voiceFiles.has('default') ? 'default' : names[0];
   return {
     weights,
+    ...(encoder.q8 ? { encoder } : {}),
     tokenizer: url('tokenizer.json'),
     config: url('config.json'),
     voices: Object.fromEntries(names.map((name) => [name, url(voiceFiles.get(name))])),

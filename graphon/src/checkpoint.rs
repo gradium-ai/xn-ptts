@@ -118,6 +118,33 @@ pub(crate) fn weights<B: xn::Backend>(
     Ok(vb.root())
 }
 
+/// Weights already read, safetensors or GGUF by their first bytes.
+pub(crate) fn weights_from_bytes<B: xn::Backend>(
+    bytes: Vec<u8>,
+    device: &B,
+) -> Result<xn::nn::var_builder::Path<B>> {
+    let vb = if bytes.starts_with(b"GGUF") {
+        xn::nn::VB::load_gguf(std::io::Cursor::new(bytes), device.clone())?
+    } else {
+        xn::nn::VB::from_bytes(vec![bytes], device.clone())?
+    };
+    Ok(vb.root())
+}
+
+/// An export's files read into memory, for a frontend that has no file system to open them
+/// from: the browser.
+pub struct InMemory {
+    /// `config.json`.
+    pub config: Vec<u8>,
+    /// `tokenizer.json`.
+    pub tokenizer: Vec<u8>,
+    /// The text decoder's weights, and a Graphlet's encoder's: `model.q8.gguf` or
+    /// `model.safetensors`.
+    pub weights: Vec<u8>,
+    /// A Graphon's encoder, `gemimi.q8.gguf` or `gemimi.safetensors`; `None` for a Graphlet.
+    pub encoder: Option<Vec<u8>>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +173,37 @@ mod tests {
         std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
         let missing = Checkpoint::open(&dir, Weights::Float).unwrap_err().to_string();
         assert!(missing.contains("no tokenizer.json"), "{missing}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn weights_in_memory_load_as_the_same_file_does() -> Result<()> {
+        use xn::quantized::{GgmlDType, QStorage, QTensor, gguf_file};
+        let dir = std::env::temp_dir().join(format!("graphon-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let values: Vec<f32> = (0..64).map(|i| i as f32 / 7.0 - 3.0).collect();
+        let float = xn::Tensor::from_vec(values.clone(), (2, 32), &xn::CPU)?;
+        let st = dir.join("w.safetensors");
+        float.save_safetensors("w", &st)?;
+        let gguf = dir.join("w.gguf");
+        let stored = QTensor::new(QStorage::Cpu(Box::new(values.clone())), (2, 32))?;
+        let quantized = QTensor::quantize_f32(&values, float.shape(), GgmlDType::Q8_0)?;
+        let mut file = std::fs::File::create(&gguf).unwrap();
+        gguf_file::write(&mut file, &[], &[("w", &stored), ("q", &quantized)])?;
+        drop(file);
+        for path in [&st, &gguf] {
+            let from_file = weights(path, &xn::CPU)?;
+            let from_bytes = weights_from_bytes(std::fs::read(path).unwrap(), &xn::CPU)?;
+            let read = |vb: &xn::nn::var_builder::Path<xn::CpuDevice>, name| {
+                vb.tensor::<f32>(name, (2, 32))?.to_vec()
+            };
+            assert_eq!(read(&from_bytes, "w")?, read(&from_file, "w")?, "{}", path.display());
+            assert_eq!(read(&from_file, "w")?, values);
+            if path == &gguf {
+                assert_eq!(read(&from_bytes, "q")?, read(&from_file, "q")?);
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
         Ok(())
     }
