@@ -42,8 +42,7 @@ impl AsrApp {
 
     /// The languages the export was made for: its `lang` condition, which can list several.
     pub fn languages(&self) -> Vec<String> {
-        let lang = self.transcriber.info().conditions.get("lang");
-        lang.map(|l| l.split(',').map(|l| l.trim().to_string()).collect()).unwrap_or_default()
+        self.transcriber.info().languages()
     }
 }
 

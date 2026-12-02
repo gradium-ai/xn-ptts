@@ -49,10 +49,7 @@ fn set_error(e: &str) {
 
 impl PttsStt {
     fn new(transcriber: Transcriber) -> Self {
-        let lang = transcriber.info().conditions.get("lang");
-        let languages: Vec<String> =
-            lang.map(|l| l.split(',').map(|l| l.trim().to_string()).collect()).unwrap_or_default();
-        Self { language_blob: nul_separated(&languages), transcriber }
+        Self { language_blob: nul_separated(&transcriber.info().languages()), transcriber }
     }
 
     /// The export in `dir`, its linears as q8_0, on the CPU.
@@ -142,8 +139,7 @@ pub unsafe extern "C" fn ptts_stt_sample_rate(h: *const PttsStt) -> u32 {
 /// `h` must come from `ptts_stt_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ptts_stt_delay(h: *const PttsStt) -> f64 {
-    let info = unsafe { (*h).transcriber.info() };
-    (info.delay_steps * info.frame_size as u64) as f64 / info.sample_rate as f64
+    unsafe { (*h).transcriber.info().delay_s() }
 }
 
 /// The languages the export was made for, as one NUL-separated block ending in a second NUL;

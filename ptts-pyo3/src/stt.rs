@@ -122,15 +122,13 @@ impl Stt {
     /// The languages the export was made for; empty when it does not say.
     #[getter]
     fn languages(&self) -> Vec<String> {
-        let lang = self.inner.info().conditions.get("lang");
-        lang.map(|l| l.split(',').map(|l| l.trim().to_string()).collect()).unwrap_or_default()
+        self.inner.info().languages()
     }
 
     /// Seconds the text runs behind the audio.
     #[getter]
     fn delay(&self) -> f64 {
-        let info = self.inner.info();
-        (info.delay_steps * info.frame_size as u64) as f64 / info.sample_rate as f64
+        self.inner.info().delay_s()
     }
 
     /// The windows of the end-of-turn heads, in seconds; empty for a model without them.

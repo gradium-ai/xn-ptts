@@ -44,8 +44,7 @@ impl Transcriber {
 
     /// Seconds the words run behind the audio.
     pub fn delay(&self) -> f64 {
-        let info = self.inner.info();
-        (info.delay_steps * info.frame_size as u64) as f64 / info.sample_rate as f64
+        self.inner.info().delay_s()
     }
 
     /// The windows of the end-of-turn heads, in seconds; empty for a model without them.
