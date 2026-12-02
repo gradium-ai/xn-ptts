@@ -91,13 +91,14 @@ public final class Graphon: @unchecked Sendable {
     ///
     /// `threads` is how many CPU threads the model's work is split over. It is fixed for the
     /// whole process by the first model loaded, so only the first `load` sets it. Left out, it is
-    /// four, or fewer on a CPU with fewer cores: one stream gets slower, not faster, with a thread
-    /// per core. The `RAYON_NUM_THREADS` environment variable, when set, also wins over the default.
+    /// two: the heavy work runs in Accelerate and, on chips with SME2, in KleidiAI's kernels, and
+    /// more threads only make one stream slower. The `RAYON_NUM_THREADS` environment variable,
+    /// when set, also wins over the default.
     public static func load(model directory: URL, threads: Int? = nil) async throws -> Graphon {
         if let threads, threads < 1 {
             throw PhononError(description: "threads must be at least 1")
         }
-        let count = threads ?? min(4, ProcessInfo.processInfo.activeProcessorCount)
+        let count = threads ?? min(2, ProcessInfo.processInfo.activeProcessorCount)
         // Read by the CPU backend when it first runs: overwrite only a choice the caller made.
         setenv("RAYON_NUM_THREADS", String(count), threads == nil ? 0 : 1)
         let queue = DispatchQueue(label: "graphon-load", qos: .userInitiated)
