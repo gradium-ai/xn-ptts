@@ -154,11 +154,7 @@ class SettingsActivity : Activity() {
             is Model.State.NotInstalled -> getString(R.string.not_installed)
             is Model.State.Loading -> getString(R.string.loading)
             is Model.State.Failed -> getString(R.string.load_failed, s.message)
-            is Model.State.Ready -> getString(
-                R.string.ready,
-                Model.languages(this).joinToString(", ").ifEmpty { "-" },
-                if (s.graphon.inactivityWindows.isEmpty()) getString(R.string.no) else getString(R.string.yes),
-            )
+            is Model.State.Ready -> getString(R.string.ready, Model.languages(this).joinToString(", ").ifEmpty { "-" })
         }
         if (Model.state is Model.State.Loading) status.postDelayed(::refresh, 500)
     }

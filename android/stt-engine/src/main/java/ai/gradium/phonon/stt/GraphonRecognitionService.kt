@@ -12,6 +12,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.RemoteException
 import android.speech.RecognitionService
 import android.speech.RecognitionSupport
 import android.speech.RecognizerIntent
@@ -91,12 +92,16 @@ class GraphonRecognitionService : RecognitionService() {
                 listen()
             } catch (t: Throwable) {
                 Log.e(TAG, "recognition failed", t)
-                fail(SpeechRecognizer.ERROR_CLIENT)
+                fail(SpeechRecognizer.ERROR_SERVER)
             }
         }
 
         private fun fail(error: Int) {
-            if (!cancelled) listener.error(error)
+            // A caller that has gone away cannot be told; that is not this process's failure.
+            try {
+                if (!cancelled) listener.error(error)
+            } catch (e: RemoteException) {
+            }
         }
 
         private fun listen() {
@@ -108,9 +113,13 @@ class GraphonRecognitionService : RecognitionService() {
             val graphon = Model.await(context) ?: return fail(SpeechRecognizer.ERROR_SERVER)
             val source = open() ?: return
             val partial = intent.getBooleanExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            val (delay, heads) = graphon.delay to graphon.inactivityWindows.isNotEmpty()
             val words = mutableListOf<String>()
-            graphon.session(source.rate).use { session ->
+            // Under the model's lock, so an import cannot free it in between; the session then
+            // keeps it alive.
+            val (session, delay, heads) = synchronized(Model) {
+                Triple(graphon.session(source.rate), graphon.delay, graphon.inactivityWindows.isNotEmpty())
+            }
+            session.use {
                 source.use {
                     listener.readyForSpeech(Bundle())
                     var heard = 0.0 // seconds of audio read
@@ -132,7 +141,7 @@ class GraphonRecognitionService : RecognitionService() {
                     }
                 }
                 if (cancelled) return
-                listener.endOfSpeech()
+                if (words.isNotEmpty()) listener.endOfSpeech()
                 words += session.flush().map { it.text }
             }
             if (cancelled) return
@@ -149,19 +158,16 @@ class GraphonRecognitionService : RecognitionService() {
                 null
             }
             if (passed != null) {
-                val encoding = intent.getIntExtra(
-                    RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT,
-                )
-                if (encoding != AudioFormat.ENCODING_PCM_16BIT && encoding != AudioFormat.ENCODING_PCM_FLOAT) {
+                // 16-bit mono, at any rate.
+                val encoding = intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                if (encoding != AudioFormat.ENCODING_PCM_16BIT ||
+                    intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1) != 1
+                ) {
                     fail(SpeechRecognizer.ERROR_AUDIO)
                     return null
                 }
-                return Stream(
-                    ParcelFileDescriptor.AutoCloseInputStream(passed),
-                    intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, RATE),
-                    intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1),
-                    encoding == AudioFormat.ENCODING_PCM_FLOAT,
-                )
+                val rate = intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, RATE)
+                return Stream(ParcelFileDescriptor.AutoCloseInputStream(passed), rate)
             }
             val context = this@GraphonRecognitionService
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -226,15 +232,9 @@ class GraphonRecognitionService : RecognitionService() {
         }
     }
 
-    /** The caller's audio, as `EXTRA_AUDIO_SOURCE` and its format extras describe it. */
-    private class Stream(
-        private val input: InputStream,
-        override val rate: Int,
-        private val channels: Int,
-        private val float: Boolean,
-    ) : Source {
-        private val width = if (float) 4 else 2
-        private val bytes = ByteArray(rate / 10 * channels * width)
+    /** The caller's audio, 16-bit mono, as `EXTRA_AUDIO_SOURCE` passes it. */
+    private class Stream(private val input: InputStream, override val rate: Int) : Source {
+        private val bytes = ByteArray(rate / 10 * 2)
 
         override fun read(): FloatArray? {
             var n = 0
@@ -243,14 +243,9 @@ class GraphonRecognitionService : RecognitionService() {
                 if (got < 0) break
                 n += got
             }
-            val frames = n / (width * channels)
-            if (frames == 0) return null
-            val buf = ByteBuffer.wrap(bytes, 0, n).order(ByteOrder.LITTLE_ENDIAN)
-            // The first channel.
-            return FloatArray(frames) {
-                val at = it * width * channels
-                if (float) buf.getFloat(at) else buf.getShort(at) / 32768f
-            }
+            if (n < 2) return null
+            val samples = ByteBuffer.wrap(bytes, 0, n).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            return FloatArray(samples.remaining()) { samples.get(it) / 32768f }
         }
 
         override fun close() = input.close()

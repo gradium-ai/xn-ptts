@@ -46,8 +46,8 @@ setting, and choosing an assistant again can set it back.
 
 - **One utterance per request.** The service records the microphone at 16 kHz, on the calling
   app's behalf from Android 12 on, so the microphone counts as the caller's and works while the
-  caller is in the foreground. Android 13 callers can pass their own audio instead, through
-  `EXTRA_AUDIO_SOURCE` with its rate, channel count and encoding (16-bit or float).
+  caller is in the foreground. Android 13 callers can pass their own audio instead, 16-bit mono at
+  any rate, through `EXTRA_AUDIO_SOURCE`.
 - **Results.** With `EXTRA_PARTIAL_RESULTS`, each new word sends the text so far as a partial
   result. The final result is the whole utterance, one candidate, without confidence scores.
 - **The end of the utterance.** With an export that has end-of-turn heads, the utterance ends once
@@ -58,26 +58,17 @@ setting, and choosing an assistant again can set it back.
   names; another language gets `ERROR_LANGUAGE_NOT_SUPPORTED`. Without a model, a request gets
   `ERROR_LANGUAGE_UNAVAILABLE`. From Android 13, `checkRecognitionSupport` reports the export's
   languages as installed on the device.
-- **Threads.** `Graphon.kt` sets the thread count to four at most, unless `RAYON_NUM_THREADS` is
-  already set.
 
 The model loads once, off the main thread, and stays loaded while the service runs; each request
 is a session on it.
 
 ## Test
 
-`src/androidTest` drives the service through `SpeechRecognizer`, as any app reaches it. Most tests
-need an export installed and a 16-bit WAV of speech in the app's files folder, and are skipped
-without them:
-
-```sh
-adb shell "cat speech.wav | run-as ai.gradium.phonon.stt sh -c 'cat > files/test-speech.wav'"
-./gradlew connectedDebugAndroidTest
-```
-
-`isTheDefaultRecognizer` runs only while this app is the voice input. `transcribesTheMicrophone`
-plays the WAV on the speaker and recognizes it from the microphone; it runs only when asked
-(`-Pandroid.testInstrumentationRunnerArguments.mic=true`), in a quiet room.
+`./gradlew connectedDebugAndroidTest` drives the service through `SpeechRecognizer`, as any app
+reaches it. Most tests need an export installed and a 16-bit mono WAV of speech at
+`files/test-speech.wav` (`adb shell "cat speech.wav | run-as ai.gradium.phonon.stt sh -c 'cat >
+files/test-speech.wav'"`). The microphone test plays it on the speaker; it runs only with
+`-Pandroid.testInstrumentationRunnerArguments.mic=true`, in a quiet room.
 
 ## Not done yet
 

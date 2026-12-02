@@ -44,15 +44,6 @@ object Model {
         if (!File(dir, "model.q8.gguf").isFile && !File(dir, "model.safetensors").isFile) {
             return "model.q8.gguf or model.safetensors"
         }
-        // Graphon has an audio encoder of its own; Graphlet does not.
-        val graphon = try {
-            JSONObject(File(dir, "config.json").readText()).has("gemimi")
-        } catch (e: Exception) {
-            return "a readable config.json"
-        }
-        if (graphon && !File(dir, "gemimi.q8.gguf").isFile && !File(dir, "gemimi.safetensors").isFile) {
-            return "gemimi.q8.gguf or gemimi.safetensors"
-        }
         return null
     }
 

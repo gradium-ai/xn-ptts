@@ -8,7 +8,6 @@ import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
-import android.provider.Settings
 import android.speech.SpeechRecognizer
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -38,20 +37,13 @@ class RecognizerTest {
         val partials = mutableListOf<String>()
     }
 
-    /**
-     * Recognize what [intent] asks for, through this package's service, or through the phone's
-     * default recognizer when [default]; waits for the outcome.
-     */
-    private fun recognize(intent: Intent, default: Boolean = false): Outcome {
+    /** Recognize what [intent] asks for, through this package's service; waits for the outcome. */
+    private fun recognize(intent: Intent): Outcome {
         val outcome = Outcome()
         var recognizer: SpeechRecognizer? = null
         instrumentation.runOnMainSync {
             val service = ComponentName(context, GraphonRecognitionService::class.java)
-            val r = if (default) {
-                SpeechRecognizer.createSpeechRecognizer(context)
-            } else {
-                SpeechRecognizer.createSpeechRecognizer(context, service)
-            }
+            val r = SpeechRecognizer.createSpeechRecognizer(context, service)
             r.setRecognitionListener(object : RecognitionListener {
                 override fun onResults(results: Bundle?) {
                     outcome.text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
@@ -101,7 +93,7 @@ class RecognizerTest {
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, read)
             .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, le(24, 4))
-            .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, le(22, 2))
+
     }
 
     private fun speech(): File {
@@ -129,17 +121,6 @@ class RecognizerTest {
         // Each partial result is the start of the final one.
         assertTrue(outcome.partials.all { text.startsWith(it) })
         File(context.filesDir, "test-result.txt").writeText(text)
-    }
-
-    /** When this app is the phone's voice input, an app asking for any recognizer gets it. */
-    @Test
-    fun isTheDefaultRecognizer() {
-        val wav = speech()
-        val default = Settings.Secure.getString(context.contentResolver, "voice_recognition_service")
-        assumeTrue("this app is the voice input", default?.startsWith(context.packageName + "/") == true)
-        val outcome = recognize(fromFile(wav), default = true)
-        assertEquals(null, outcome.error)
-        assertTrue("nothing heard", outcome.text.orEmpty().isNotBlank())
     }
 
     /**

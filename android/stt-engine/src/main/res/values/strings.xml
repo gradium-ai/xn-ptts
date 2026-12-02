@@ -11,9 +11,7 @@
     <string name="loading">Loading the model…</string>
     <string name="importing">Importing…</string>
     <string name="copying">Copying %1$s…</string>
-    <string name="ready">Ready.\nLanguages: %1$s\nEnd-of-turn detection: %2$s</string>
-    <string name="yes">yes</string>
-    <string name="no">no, the utterance ends after a pause</string>
+    <string name="ready">Ready.\nLanguages: %1$s</string>
     <string name="load_failed">The model failed to load: %1$s</string>
     <string name="import_failed">Import failed: %1$s</string>
 </resources>
