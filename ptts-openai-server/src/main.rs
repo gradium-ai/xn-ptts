@@ -72,6 +72,13 @@ struct Args {
     #[arg(long, env = "PTTS_VOICE_CATALOG", default_value = ptts::voice_catalog::DEFAULT_VOICE_CATALOG, help_heading = "Text to speech")]
     voice_catalog: String,
 
+    /// The voice of requests that name none or ask for `default`, over the HTTP API and
+    /// Wyoming: a voice of this server, in any case, from the checkpoint, --voice-dir or the
+    /// catalog. Not set, the checkpoint's own default voice, which speaks English in the
+    /// published checkpoints, so set it when --lang is another language.
+    #[arg(long, env = "PTTS_VOICE", help_heading = "Text to speech")]
+    voice: Option<String>,
+
     #[arg(long, default_value_t = 0.3, env = "PTTS_TEMPERATURE", help_heading = "Text to speech")]
     temperature: f32,
 
@@ -302,6 +309,8 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
         &source,
         args.voice_dir.as_ref(),
         Some(args.voice_catalog.as_str()).filter(|c| !c.is_empty()),
+        // Compose files pass `PTTS_VOICE=` for none.
+        args.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()),
         device,
         quant,
         args.temperature,

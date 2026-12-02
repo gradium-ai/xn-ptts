@@ -29,6 +29,9 @@ pub struct Inner {
     /// How text is normalized. Wyoming lists the voices in its language.
     pub normalize: Normalize,
     pub voices: Vec<String>,
+    /// The voice of requests that name none, or name `default`: `--voice`, else the
+    /// checkpoint's.
+    pub default_voice: String,
     /// Other names requests may give for those voices.
     pub aliases: Aliases,
     /// Accept a `speed` other than 1 and speak at the normal rate.
@@ -119,6 +122,7 @@ pub async fn load(
     model: &str,
     voice_dir: Option<&std::path::PathBuf>,
     voice_catalog: Option<&str>,
+    default_voice: Option<&str>,
     device: DeviceKind,
     quant: Quant,
     temperature: f32,
@@ -171,7 +175,14 @@ pub async fn load(
     }
 
     let voices = synth.voices();
-    let default_voice = synth.default_voice().context("no voice embeddings found in model")?;
+    let default_voice = match default_voice.map(|name| crate::compat::resolve(name, &voices)) {
+        Some(Ok(Some(voice))) => voice,
+        Some(Err(e)) => anyhow::bail!("--voice: {e}"),
+        // Not set, or `default`.
+        Some(Ok(None)) | None => {
+            synth.default_voice().context("no voice embeddings found in model")?
+        }
+    };
     let aliases = Aliases::new(compat, &voices)?;
     let sample_rate = synth.sample_rate();
     let frame_size = (sample_rate as f64 / frame_rate).round() as u32;
@@ -191,6 +202,7 @@ pub async fn load(
         model_url,
         normalize,
         voices,
+        default_voice,
         aliases,
         ignore_speed: compat.ignore_speed,
         seed_base,
@@ -274,6 +286,7 @@ mod checkpoint_tests {
         let loaded = load(
             path.to_str().unwrap(),
             Some(&extra_dir),
+            None,
             None,
             DeviceKind::Cpu,
             Quant::Q80,

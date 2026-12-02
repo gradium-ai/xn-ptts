@@ -88,7 +88,7 @@ fn is_voice(name: &str, voices: &[String]) -> bool {
 }
 
 /// The voice `name` names, matched as a request's `voice` is.
-fn resolve(name: &str, voices: &[String]) -> Result<Target, String> {
+pub fn resolve(name: &str, voices: &[String]) -> Result<Target, String> {
     if let Some(voice) = voices.iter().find(|v| v.eq_ignore_ascii_case(name)) {
         Ok(Some(voice.clone()))
     } else if name.eq_ignore_ascii_case("default") {

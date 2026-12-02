@@ -74,6 +74,8 @@ pub struct Server<S> {
 struct Tts<S> {
     speaker: S,
     voices: Vec<String>,
+    /// The voice of a request that names none, or `default`.
+    default_voice: String,
     requests: Arc<Semaphore>,
     seed_base: u64,
     sample_rate: u32,
@@ -98,6 +100,7 @@ impl Server<TtsApp> {
                 Some(Tts {
                     speaker: app.clone(),
                     voices: app.voices.clone(),
+                    default_voice: app.default_voice.clone(),
                     requests: app.requests.clone(),
                     seed_base: app.seed_base,
                     sample_rate: app.sample_rate,
@@ -163,15 +166,15 @@ fn asr_program(app: &AsrApp) -> Value {
 }
 
 impl<S> Tts<S> {
-    /// The voice a request's `voice` names, in any case, or `None` for the default.
+    /// The voice a request's `voice` names, in any case, or the default voice.
     fn voice(&self, voice: Option<&Value>) -> Result<Option<String>, String> {
         let Some(name) = voice.and_then(|v| v.get("name")).and_then(Value::as_str) else {
-            return Ok(None);
+            return Ok(Some(self.default_voice.clone()));
         };
         match self.voices.iter().find(|v| v.eq_ignore_ascii_case(name)) {
             Some(voice) => Ok(Some(voice.clone())),
             // `default` means the default voice, as on the HTTP API.
-            None if name.eq_ignore_ascii_case("default") => Ok(None),
+            None if name.eq_ignore_ascii_case("default") => Ok(Some(self.default_voice.clone())),
             None => {
                 Err(format!("unknown voice '{name}'; this server has {}", self.voices.join(", ")))
             }
@@ -678,6 +681,7 @@ mod tests {
         let tts = Tts {
             speaker: words.clone(),
             voices: vec!["alba".into(), "marius".into()],
+            default_voice: "marius".into(),
             requests: Arc::new(Semaphore::new(1)),
             seed_base: 0,
             sample_rate: 24000,
@@ -716,6 +720,8 @@ mod tests {
             event("synthesize", json!({ "text": " " })),
             // `default` is the default voice, though no voice has that name.
             event("synthesize", json!({ "text": "Good morning.", "voice": { "name": "default" } })),
+            // As is no voice at all, which is what Home Assistant's `tts.speak` sends.
+            event("synthesize", json!({ "text": "Lights on." })),
         ])
         .await;
         let expected = [
@@ -735,11 +741,16 @@ mod tests {
             "audio-chunk",
             "audio-chunk",
             "audio-stop",
+            "audio-start",
+            "audio-chunk",
+            "audio-chunk",
+            "audio-stop",
         ];
         assert_eq!(received, expected);
         let expected = [
             ("Hello there everyone.".to_string(), Some("alba".to_string())),
-            ("Good morning.".to_string(), None),
+            ("Good morning.".to_string(), Some("marius".to_string())),
+            ("Lights on.".to_string(), Some("marius".to_string())),
         ];
         assert_eq!(spoken, expected);
     }

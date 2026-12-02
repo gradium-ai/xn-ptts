@@ -146,10 +146,8 @@ pub async fn speech(State(app): State<Option<TtsApp>>, body: Bytes) -> Response 
         Ok(permit) => permit,
         Err(_) => return busy(),
     };
-    let mut opts = SpeechOptions::default().seed(next_seed(app.seed_base));
-    if let Some(voice) = voice {
-        opts = opts.voice(voice);
-    }
+    let voice = voice.unwrap_or_else(|| app.default_voice.clone());
+    let opts = SpeechOptions::default().seed(next_seed(app.seed_base)).voice(voice);
 
     // Synthesis and encoding share one blocking thread. The response starts only once the
     // stream has, so a request the model refuses gets an error, not a 200 with no audio.
@@ -318,6 +316,7 @@ mod tests {
         let path = std::env::var("PTTS_TEST_MODEL").expect("set PTTS_TEST_MODEL");
         let app = crate::tts_model::load(
             &path,
+            None,
             None,
             None,
             DeviceKind::Cpu,
