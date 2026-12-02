@@ -13,3 +13,8 @@ add_executable(qnn_fade_test fade.cpp)
 target_compile_features(qnn_fade_test PRIVATE cxx_std_17)
 target_include_directories(qnn_fade_test PRIVATE ..)
 add_test(NAME qnn_fade COMMAND qnn_fade_test)
+
+add_executable(qnn_text_embedding_test text_embedding.cpp)
+target_compile_features(qnn_text_embedding_test PRIVATE cxx_std_17)
+target_include_directories(qnn_text_embedding_test PRIVATE ..)
+add_test(NAME qnn_text_embedding COMMAND qnn_text_embedding_test)

@@ -1,6 +1,7 @@
 #include "phonon.hpp"
 #include "bundle.hpp"
 #include "fade.hpp"
+#include "text_embedding.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -77,6 +78,18 @@ Phonon::Phonon(const Options& o) : rng_(o.seed) {
   for (int d : bos.at("shape")) bos_count *= d;
   bos_ = read_raw<f16>(dir + std::string(bos.at("file")), bos_count);
 
+  // The text table prefill's input is looked up in. Bundles exported before it was added take
+  // token ids in prefill instead, and have none.
+  if (gen.contains("text_embedding")) {
+    const auto& table = gen.at("text_embedding");
+    const auto& shape = table.at("shape");
+    if (shape.size() != 2 || table.value("dtype", "float16") != "float16")
+      throw std::runtime_error("text_embedding must be float16 [vocab, dim]");
+    text_vocab_ = shape[0];
+    text_dim_ = shape[1];
+    text_embedding_ = read_raw<f16>(dir + std::string(table.at("file")), text_vocab_ * text_dim_);
+  }
+
   for (const auto& v : meta.at("voices")) {
     Voice voice;
     voice.name = v.at("name");
@@ -129,7 +142,18 @@ void Phonon::alloc_buffers() {
   auto i = [&](const TensorInfo& t) { return static_cast<int32_t*>(model_->alloc(t)); };
   buf_.kv = f(prefill.input("kv_cache"));  // step's kv_cache has the same shape
   buf_.kv_count = prefill.input("kv_cache").count;
-  buf_.tokens = i(prefill.input("tokens"));
+  bool takes_emb = false;
+  for (const auto& t : prefill.inputs) takes_emb |= t.name == "emb";
+  if (takes_emb) {
+    const TensorInfo& emb = prefill.input("emb");
+    if (text_embedding_.empty())
+      throw std::runtime_error("prefill takes embeddings, but the bundle has no text_embedding");
+    if (emb.count != size_t(prefill_tokens_) * text_dim_)
+      throw std::runtime_error("text_embedding does not match prefill's emb input");
+    buf_.text_emb = f(emb);
+  } else {
+    buf_.tokens = i(prefill.input("tokens"));
+  }
   buf_.pos = i(prefill.input("pos"));
   buf_.frame = i(step.input("frame"));
   buf_.prefill_kv = f(prefill.output("output_0"));
@@ -239,11 +263,18 @@ void Phonon::generate_chunk(const Chunk& chunk, const Voice& voice,
     for (int first = 0; first < n; first += prefill_tokens_) {
       if (should_stop && should_stop()) { stats.cancelled = true; return; }
       const int count = std::min(prefill_tokens_, n - first);
-      std::fill(buf_.tokens, buf_.tokens + prefill_tokens_, 0);
-      std::copy(ids.begin() + first, ids.begin() + first + count, buf_.tokens);
       *buf_.pos = pos;
-      model_->execute(prefill, {{"tokens", buf_.tokens}, {"kv_cache", kv}, {"pos", buf_.pos}},
-                      {{"output_0", buf_.prefill_kv}});
+      if (buf_.text_emb) {
+        embed_tokens(text_embedding_.data(), text_vocab_, text_dim_, ids.data() + first, count, buf_.text_emb,
+                     prefill_tokens_);
+        model_->execute(prefill, {{"emb", buf_.text_emb}, {"kv_cache", kv}, {"pos", buf_.pos}},
+                        {{"output_0", buf_.prefill_kv}});
+      } else {
+        std::fill(buf_.tokens, buf_.tokens + prefill_tokens_, 0);
+        std::copy(ids.begin() + first, ids.begin() + first + count, buf_.tokens);
+        model_->execute(prefill, {{"tokens", buf_.tokens}, {"kv_cache", kv}, {"pos", buf_.pos}},
+                        {{"output_0", buf_.prefill_kv}});
+      }
       write_kv(buf_.prefill_kv, prefill_tokens_, count, pos);
       pos += count;
     }
