@@ -17,11 +17,11 @@ Android SDK with platform 36.
 ```sh
 export ANDROID_NDK_HOME=/path/to/ndk
 ./android/build.sh                 # the native library, into android/jniLibs
-cd android/tts-engine
+cd android                         # one Gradle build for both engine apps
 export ANDROID_HOME=/path/to/sdk
-./gradlew assembleDebug            # build/outputs/apk/debug/phonon-tts-engine-debug.apk
-./gradlew assembleRelease          # minified, signed with the debug key; use your own to publish
-adb install -r build/outputs/apk/debug/phonon-tts-engine-debug.apk
+./gradlew :tts-engine:assembleDebug     # tts-engine/build/outputs/apk/debug/tts-engine-debug.apk
+./gradlew :tts-engine:assembleRelease   # minified, signed with the debug key; use your own to publish
+adb install -r tts-engine/build/outputs/apk/debug/tts-engine-debug.apk
 ```
 
 The APK carries `arm64-v8a` for phones and `x86_64` for emulators on x86 machines.
@@ -86,7 +86,7 @@ English voice, and checks that `QUEUE_FLUSH` cuts a long utterance short. Withou
 that every language reports missing data and synthesis fails cleanly.
 
 ```sh
-./gradlew connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true
+./gradlew :tts-engine:connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true
 adb shell run-as ai.gradium.phonon.tts ls files   # the WAVs it wrote
 ```
 

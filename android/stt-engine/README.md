@@ -17,11 +17,11 @@ Android SDK with platform 36.
 ```sh
 export ANDROID_NDK_HOME=/path/to/ndk
 ./android/build.sh                 # the native library, into android/jniLibs
-cd android/stt-engine
+cd android                         # one Gradle build for both engine apps
 export ANDROID_HOME=/path/to/sdk
-./gradlew assembleDebug            # build/outputs/apk/debug/graphon-stt-engine-debug.apk
-./gradlew assembleRelease          # minified, signed with the debug key; use your own to publish
-adb install -r -g build/outputs/apk/debug/graphon-stt-engine-debug.apk
+./gradlew :stt-engine:assembleDebug     # stt-engine/build/outputs/apk/debug/stt-engine-debug.apk
+./gradlew :stt-engine:assembleRelease   # minified, signed with the debug key; use your own to publish
+adb install -r -g stt-engine/build/outputs/apk/debug/stt-engine-debug.apk
 ```
 
 ## Install a model
@@ -64,7 +64,7 @@ is a session on it.
 
 ## Test
 
-`./gradlew connectedDebugAndroidTest` drives the service through `SpeechRecognizer`, as any app
+`./gradlew :stt-engine:connectedDebugAndroidTest`, from `android/`, drives the service through `SpeechRecognizer`, as any app
 reaches it. Most tests need an export installed and a 16-bit mono WAV of speech at
 `files/test-speech.wav` (`adb shell "cat speech.wav | run-as ai.gradium.phonon.stt sh -c 'cat >
 files/test-speech.wav'"`). The microphone test plays it on the speaker; it runs only with
