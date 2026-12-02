@@ -72,7 +72,8 @@ class Phonon {
   // HTP) and reused. What step feeds back to itself has two copies that swap.
   struct Buffers {
     f16* kv = nullptr;  // the flow LM cache, [2L, H, slots, D]
-    int32_t* tokens = nullptr;
+    int32_t* tokens = nullptr;  // prefill's input in bundles without a text table
+    f16* text_emb = nullptr;    // prefill's input otherwise: the tokens' rows of it, [1, S, E]
     int32_t* pos = nullptr;
     int32_t* frame = nullptr;
     f16* prefill_kv = nullptr;  // prefill's new keys and values
@@ -93,6 +94,8 @@ class Phonon {
   std::unique_ptr<PttsText> text_;
   std::vector<Voice> voices_;
   std::vector<f16> bos_;
+  std::vector<f16> text_embedding_;  // [vocab, E]; empty for a bundle whose prefill takes token ids
+  size_t text_vocab_ = 0, text_dim_ = 0;
   std::mt19937_64 rng_;
 
   int sample_rate_ = 24000;
