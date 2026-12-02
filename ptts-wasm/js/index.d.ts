@@ -199,3 +199,89 @@ export declare function encodeWav(pcm: Float32Array, sampleRate: number): Blob;
 
 /** Join PCM chunks into one buffer. */
 export declare function concatPcm(chunks: Float32Array[]): Float32Array;
+
+/** Where a Graphon or Graphlet export's files are. Relative URLs resolve against the page. */
+export interface SpeechModelSpec {
+  /** The text decoder's weights per format, safetensors or GGUF (and a Graphlet's encoder's). */
+  weights: Partial<Record<Quant, string | URL>>;
+  /** A Graphon export's encoder weights (`gemimi`), per format. A Graphlet export has none. */
+  encoder?: Partial<Record<Quant, string | URL>>;
+  /** The export's `tokenizer.json`. */
+  tokenizer: string | URL;
+  /** The export's `config.json`. */
+  config: string | URL;
+}
+
+export interface SpeechLoadOptions {
+  /**
+   * Required. Where the export's files are, or a public Hugging Face repo as
+   * `'hf://owner/name'` or `'hf://owner/name@revision'`.
+   */
+  model: SpeechModelSpec | string;
+  /** Default `'q8'`, which quantizes float weights at load. */
+  quant?: Quant;
+  /** Keep downloads in the Cache API, so the model is fetched once per browser. Default `true`. */
+  cache?: boolean;
+  /** `file` is `'config'`, `'tokenizer'`, `'weights'` or `'encoder'`. */
+  onProgress?: (progress: LoadProgress) => void;
+  workerUrl?: string | URL;
+  wasmUrl?: string | URL;
+  threadsWasmUrl?: string | URL;
+  simdWasmUrl?: string | URL;
+  threadsSimdWasmUrl?: string | URL;
+  /** As for `PhononTTS`: `'auto'` (the default) or a number of threads. */
+  threads?: 'auto' | number;
+}
+
+/** A word (sometimes a few short ones), and about where it starts and ends in the audio, in seconds. */
+export interface TranscribedWord {
+  text: string;
+  start: number;
+  end: number;
+}
+
+/** Speech to text with Graphon or Graphlet, on the CPU, in a worker. */
+export declare class GraphonSTT {
+  /** Download (or read from cache) an export and start it in a worker. */
+  static load(options: SpeechLoadOptions): Promise<GraphonSTT>;
+  private constructor();
+  /** The rate of the audio the model reads, in Hz. Sessions take any rate and resample it. */
+  readonly sampleRate: number;
+  /** Seconds the words run behind the audio. */
+  readonly delay: number;
+  /** The languages the export was made for; empty when it does not say. */
+  readonly languages: string[];
+  /** The windows of the end-of-turn heads, in seconds; empty for a model without them. */
+  readonly inactivityWindows: number[];
+  readonly features: Record<string, boolean>;
+  readonly threads: number;
+  readonly threadsReason: string;
+  /** Start a stream of audio at `sampleRate` Hz, the model's own when left out. */
+  session(options?: { sampleRate?: number }): Promise<GraphonSession>;
+  /** Transcribe a whole recording, as a live session would. */
+  transcribe(
+    pcm: Float32Array | number[],
+    options?: { sampleRate?: number; signal?: AbortSignal },
+  ): Promise<TranscribedWord[]>;
+  /** Stop the worker and free the model. */
+  dispose(): void;
+}
+
+/** One stream of audio on a `GraphonSTT`. */
+export declare class GraphonSession {
+  private constructor();
+  readonly sampleRate: number;
+  /**
+   * The probability that the speaker stays silent for each of `GraphonSTT.inactivityWindows`,
+   * after the last push or flush.
+   */
+  readonly inactivity: number[];
+  /** Feed samples in pieces of any length; resolves to the words the model finished writing. */
+  push(pcm: Float32Array | number[]): Promise<TranscribedWord[]>;
+  /** Bring out the last words of the audio pushed so far. The session carries on after it. */
+  flush(): Promise<TranscribedWord[]>;
+  /** Whether the longest window's probability of silence is past `threshold` (default 0.5). */
+  turnEnded(threshold?: number): boolean;
+  /** Free the session. */
+  close(): Promise<void>;
+}

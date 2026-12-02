@@ -7,8 +7,9 @@
 //! example module no dependent can reach. The servers' speech-to-text routes decode uploads
 //! with [`decode_bytes`] and resample streams as they arrive with [`Resampler`].
 //!
-//! Behind the `audio` feature: `symphonia` and `rubato` are large and neither
-//! belongs in the wasm build.
+//! Decoding is behind the `audio` feature (`symphonia`), resampling behind `resample` (`rubato`),
+//! which `audio` turns on too. Neither is on by default; the browser build takes `resample` alone,
+//! for speech to text, as it reads no audio files.
 
 use xn::Result;
 
@@ -16,6 +17,7 @@ use xn::Result;
 /// and the file's own sample rate.
 ///
 /// Format is detected from the stream, so anything `symphonia` supports works.
+#[cfg(feature = "audio")]
 pub fn decode_file(path: &std::path::Path) -> Result<(Vec<f32>, u32)> {
     let file = std::fs::File::open(path)
         .map_err(|e| xn::Error::msg(format!("cannot open {}: {e}", path.display())))?;
@@ -23,11 +25,13 @@ pub fn decode_file(path: &std::path::Path) -> Result<(Vec<f32>, u32)> {
 }
 
 /// [`decode_file`] for a file already in memory, such as an upload.
+#[cfg(feature = "audio")]
 pub fn decode_bytes(bytes: Vec<u8>) -> Result<(Vec<f32>, u32)> {
     decode(Box::new(std::io::Cursor::new(bytes)), "the audio")
 }
 
 /// Decode `source`, named `name` in errors.
+#[cfg(feature = "audio")]
 fn decode(
     source: Box<dyn symphonia::core::io::MediaSource>,
     name: &str,
@@ -108,6 +112,7 @@ fn decode(
     Ok((pcm, sample_rate))
 }
 
+#[cfg(feature = "audio")]
 fn append<T>(pcm: &mut Vec<f32>, buf: std::borrow::Cow<'_, symphonia::core::audio::AudioBuffer<T>>)
 where
     T: symphonia::core::sample::Sample,
@@ -222,6 +227,7 @@ impl Resampler {
 /// # Ok(())
 /// # }
 /// ```
+#[cfg(feature = "audio")]
 pub fn load_mono_at(path: &std::path::Path, sample_rate: u32) -> Result<Vec<f32>> {
     let (pcm, file_rate) = decode_file(path)?;
     tracing::info!(?path, samples = pcm.len(), rate = file_rate, "decoded audio");
@@ -232,6 +238,7 @@ pub fn load_mono_at(path: &std::path::Path, sample_rate: u32) -> Result<Vec<f32>
 mod tests {
     use super::*;
 
+    #[cfg(feature = "audio")]
     #[test]
     fn a_written_wav_decodes_to_the_same_samples() {
         let pcm: Vec<f32> =
@@ -284,6 +291,7 @@ mod tests {
         assert!((peak as i64 - 6000).abs() <= 2, "peak at {peak}");
     }
 
+    #[cfg(feature = "audio")]
     #[test]
     fn bytes_decode_as_a_file_does() {
         let pcm: Vec<f32> = (0..2400).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
@@ -295,6 +303,7 @@ mod tests {
         assert!(decode_bytes(b"not audio".to_vec()).unwrap_err().to_string().contains("the audio"));
     }
 
+    #[cfg(feature = "audio")]
     #[test]
     fn a_missing_file_names_itself() {
         let err = decode_file("/nope/not-audio.wav".as_ref()).unwrap_err().to_string();

@@ -34,9 +34,9 @@ default = []
 # Download `hf://` exports in `checkpoint::Checkpoint::locate`.
 hub = ["ptts/hub"]
 # Sessions that take audio at any rate (`transcriber::SessionOptions::sample_rate`).
-audio = ["ptts/audio"]
+audio = ["ptts/resample"]
 # The `graphon` command; the library stays free of its dependencies by default.
-cli = ["hub", "audio", "dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
+cli = ["hub", "audio", "ptts/audio", "dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
 accelerate = ["xn/accelerate", "ptts/accelerate"]
 metal = ["xn/metal", "ptts/metal"]
 kai = ["xn/kai", "ptts/kai"]

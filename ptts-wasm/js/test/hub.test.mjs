@@ -185,3 +185,23 @@ test('the default model is the one the native frontends use, pinned to a commit'
   assert.equal(DEFAULT_MODEL, native);
   assert.match(parseHubModel(DEFAULT_MODEL).revision, /^[0-9a-f]{40}$/);
 });
+
+test('a speech-to-text export: its encoder when it has one, and no voices', async () => {
+  const { resolveHubSpeechModel } = await import('../hub.js');
+  fakeHub(['config.json', 'tokenizer.json', 'model.q8.gguf', 'gemimi.q8.gguf', 'gemimi.safetensors', 'voices/a.safetensors']);
+  assert.deepEqual(await resolveHubSpeechModel('hf://acme/speech'), {
+    weights: { q8: `${BASE}/model.q8.gguf`, f32: `${BASE}/model.q8.gguf` },
+    encoder: { q8: `${BASE}/gemimi.q8.gguf`, f32: `${BASE}/gemimi.safetensors` },
+    tokenizer: `${BASE}/tokenizer.json`,
+    config: `${BASE}/config.json`,
+  });
+  // A Graphlet export has no encoder file.
+  fakeHub(['config.json', 'tokenizer.json', 'model.safetensors']);
+  assert.deepEqual(await resolveHubSpeechModel('hf://acme/speech'), {
+    weights: { q8: `${BASE}/model.safetensors`, f32: `${BASE}/model.safetensors` },
+    tokenizer: `${BASE}/tokenizer.json`,
+    config: `${BASE}/config.json`,
+  });
+  fakeHub(['config.json', 'model.q8.gguf']);
+  await assert.rejects(resolveHubSpeechModel('hf://acme/speech'), /has no tokenizer\.json/);
+});

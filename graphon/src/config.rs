@@ -4,10 +4,14 @@ use std::collections::HashMap;
 
 /// Read and parse a JSON file, naming it in the error.
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> xn::Result<T> {
-    let json = std::fs::read_to_string(path)
+    let json = std::fs::read(path)
         .map_err(|e| xn::Error::msg(format!("reading {}: {e}", path.display())))?;
-    serde_json::from_str(&json)
-        .map_err(|e| xn::Error::msg(format!("parsing {}: {e}", path.display())))
+    parse_json(&json, &path.display().to_string())
+}
+
+/// Parse JSON already read, naming its file `name` in the error.
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(json: &[u8], name: &str) -> xn::Result<T> {
+    serde_json::from_slice(json).map_err(|e| xn::Error::msg(format!("parsing {name}: {e}")))
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -30,6 +34,11 @@ pub struct Config {
 impl Config {
     pub fn load(path: &std::path::Path) -> xn::Result<Self> {
         read_json(path)
+    }
+
+    /// The config of a `config.json` already read.
+    pub fn from_bytes(json: &[u8]) -> xn::Result<Self> {
+        parse_json(json, "config.json")
     }
 
     /// Steps of silence a stream needs at its end for its last words to come out: the text delay

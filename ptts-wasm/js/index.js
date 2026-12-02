@@ -1,8 +1,8 @@
-// phonon-tts: on-device text-to-speech in the browser.
+// phonon-tts: on-device text-to-speech in the browser, and speech to text beside it.
 //
-// `PhononTTS` is the public API. The model runs in a dedicated worker (`worker.js`), so
-// generating never blocks the page; this file only posts requests to it and turns its
-// replies into promises and async iterators.
+// `PhononTTS` is the public API for speech, and `GraphonSTT` (`stt.js`) for speech to text.
+// The model runs in a dedicated worker (`worker.js`), so generating never blocks the page;
+// this file only posts requests to it and turns its replies into promises and async iterators.
 
 import { DEFAULT_MODEL, resolveHubModel } from './hub.js';
 import { concatPcm, encodeWav } from './wav.js';
@@ -11,6 +11,7 @@ import { storeBytes } from './fetch.js';
 export { clearCache } from './fetch.js';
 export { DEFAULT_MODEL } from './hub.js';
 export { encodeWav, concatPcm } from './wav.js';
+export { GraphonSTT, GraphonSession } from './stt.js';
 
 const LANGS = [
   'en', 'fr', 'de', 'es', 'pt', 'ar', 'hi', 'ko', 'pl', 'sv', 'fi', 'no', 'it', 'nl', 'ja',

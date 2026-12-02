@@ -118,6 +118,33 @@ pub(crate) fn weights<B: xn::Backend>(
     Ok(vb.root())
 }
 
+/// Weights already read, safetensors or GGUF by their first bytes.
+pub(crate) fn weights_from_bytes<B: xn::Backend>(
+    bytes: Vec<u8>,
+    device: &B,
+) -> Result<xn::nn::var_builder::Path<B>> {
+    let vb = if bytes.starts_with(b"GGUF") {
+        xn::nn::VB::load_gguf(std::io::Cursor::new(bytes), device.clone())?
+    } else {
+        xn::nn::VB::from_bytes(vec![bytes], device.clone())?
+    };
+    Ok(vb.root())
+}
+
+/// An export's files read into memory, for a frontend that has no file system to open them
+/// from: the browser.
+pub struct InMemory {
+    /// `config.json`.
+    pub config: Vec<u8>,
+    /// `tokenizer.json`.
+    pub tokenizer: Vec<u8>,
+    /// The text decoder's weights, and a Graphlet's encoder's: `model.q8.gguf` or
+    /// `model.safetensors`.
+    pub weights: Vec<u8>,
+    /// A Graphon's encoder, `gemimi.q8.gguf` or `gemimi.safetensors`; `None` for a Graphlet.
+    pub encoder: Option<Vec<u8>>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

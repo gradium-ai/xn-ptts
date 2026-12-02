@@ -82,7 +82,9 @@ kai = ["xn/kai"]
 # Hugging Face `tokenizers` support in `ptts::tok`.
 hf = ["dep:tokenizers"]
 # Decoding and resampling audio files (`ptts::audio`), for voice cloning.
-audio = ["dep:symphonia", "dep:rubato"]
+audio = ["resample", "dep:symphonia"]
+# Resampling alone (`ptts::audio::Resampler`), for speech to text where no file is read.
+resample = ["dep:rubato"]
 
 [[example]]
 name = "say"

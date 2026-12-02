@@ -44,11 +44,20 @@ pub enum Arch {
 impl Arch {
     /// Read an export's `config.json`: a Graphlet's has an `lm`, a Graphon's a `trunk`.
     pub(crate) fn read(path: &std::path::Path) -> Result<Self> {
-        let config: serde_json::Value = config::read_json(path)?;
+        Self::of(&config::read_json(path)?)
+            .map_err(|e| xn::Error::msg(format!("{}: {e}", path.display())))
+    }
+
+    /// Tell the two apart by the contents of a `config.json`.
+    pub fn from_config(json: &[u8]) -> Result<Self> {
+        Self::of(&config::parse_json(json, "config.json")?)
+    }
+
+    fn of(config: &serde_json::Value) -> Result<Self> {
         match (config.get("trunk"), config.get("lm")) {
             (Some(_), None) => Ok(Self::Graphon),
             (None, Some(_)) => Ok(Self::Graphlet),
-            _ => xn::bail!("{}: neither a Graphon nor a Graphlet config", path.display()),
+            _ => xn::bail!("neither a Graphon nor a Graphlet config"),
         }
     }
 }
@@ -78,14 +87,36 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         gemimi: &std::path::Path,
         device: Q::B,
     ) -> Result<Self> {
-        let gemimi = Gemimi::load(&checkpoint::weights(gemimi, &device)?, &config.gemimi)?;
-        let vb = checkpoint::weights(model, &device)?;
-        let mut trunk =
-            Trunk::load(&vb, &config.trunk, config.text.card, config.gemimi.latent_dim)?;
+        let gemimi = checkpoint::weights(gemimi, &device)?;
+        let model = checkpoint::weights(model, &device)?;
+        Self::load_weights(config, &model, &gemimi, device)
+    }
+
+    /// Load an export from its files' contents: the bytes of `model` and `gemimi`, each a
+    /// safetensors or a GGUF file.
+    pub fn load_bytes(
+        config: Config,
+        model: Vec<u8>,
+        gemimi: Vec<u8>,
+        device: Q::B,
+    ) -> Result<Self> {
+        let gemimi = checkpoint::weights_from_bytes(gemimi, &device)?;
+        let model = checkpoint::weights_from_bytes(model, &device)?;
+        Self::load_weights(config, &model, &gemimi, device)
+    }
+
+    fn load_weights(
+        config: Config,
+        vb: &xn::nn::var_builder::Path<Q::B>,
+        gemimi: &xn::nn::var_builder::Path<Q::B>,
+        device: Q::B,
+    ) -> Result<Self> {
+        let gemimi = Gemimi::load(gemimi, &config.gemimi)?;
+        let mut trunk = Trunk::load(vb, &config.trunk, config.text.card, config.gemimi.latent_dim)?;
         let vad = match &config.vad {
             Some(cfg) => {
                 trunk.set_taps(&cfg.layers)?;
-                Some(Vad::load(&vb, cfg, config.trunk.layer.dim)?)
+                Some(Vad::load(vb, cfg, config.trunk.layer.dim)?)
             }
             None => None,
         };
