@@ -87,14 +87,15 @@ fn is_voice(name: &str, voices: &[String]) -> bool {
     name.eq_ignore_ascii_case("default") || voices.iter().any(|v| v.eq_ignore_ascii_case(name))
 }
 
-/// The voice `name` names, matched as a request's `voice` is.
+/// The voice `name` names: one of `voices` in any case, or `None` for `default`. The one rule
+/// for a request's `voice`, over HTTP and Wyoming, and for the voices settings name.
 pub fn resolve(name: &str, voices: &[String]) -> Result<Target, String> {
     if let Some(voice) = voices.iter().find(|v| v.eq_ignore_ascii_case(name)) {
         Ok(Some(voice.clone()))
     } else if name.eq_ignore_ascii_case("default") {
         Ok(None)
     } else {
-        Err(format!("no voice '{name}'; this server has {}", voices.join(", ")))
+        Err(format!("unknown voice '{name}'; this server has {}", voices.join(", ")))
     }
 }
 

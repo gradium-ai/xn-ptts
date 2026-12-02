@@ -74,13 +74,16 @@ async fn locate(model: &str, quant: Quant) -> Result<(Checkpoint, String, String
 
 /// The voices of the catalog `source` names, each downloaded on first use: those in `lang` and
 /// those with no language, or all of them when `lang` is `none`. A voice that cannot be fetched
-/// is logged and skipped.
-async fn catalog_voices(source: &str, lang: &str) -> Result<Vec<(String, std::path::PathBuf)>> {
+/// is logged and skipped, and counted in the second value.
+async fn catalog_voices(
+    source: &str,
+    lang: &str,
+) -> Result<(Vec<(String, std::path::PathBuf)>, usize)> {
     let (source, lang) = (source.to_string(), lang.to_string());
     // The blocking Hub client runs its own runtime, which cannot be started inside this one.
     tokio::task::spawn_blocking(move || {
         let catalog = VoiceCatalog::new(&source)?;
-        let mut voices = vec![];
+        let (mut voices, mut failed) = (vec![], 0);
         for voice in catalog.voices()? {
             if lang != "none" && voice.language.as_deref().is_some_and(|l| l != lang) {
                 continue;
@@ -88,11 +91,12 @@ async fn catalog_voices(source: &str, lang: &str) -> Result<Vec<(String, std::pa
             match catalog.fetch(voice) {
                 Ok(path) => voices.push((voice.name.clone(), path)),
                 Err(e) => {
-                    tracing::warn!(voice = %voice.name, error = %e, "failed to fetch catalog voice")
+                    tracing::warn!(voice = %voice.name, error = %e, "failed to fetch catalog voice");
+                    failed += 1;
                 }
             }
         }
-        Ok(voices)
+        Ok((voices, failed))
     })
     .await?
 }
@@ -150,12 +154,18 @@ pub async fn load(
     } else {
         Vec::new()
     };
+    // Whether a voice that may have been there failed to load, as it can offline.
+    let mut voices_missing = false;
     if let Some(catalog) = voice_catalog {
         match catalog_voices(catalog, normalize.as_str()).await {
-            Ok(voices) => extra_voices.extend(voices),
+            Ok((voices, failed)) => {
+                extra_voices.extend(voices);
+                voices_missing |= failed > 0;
+            }
             // Offline, a server that needs no catalog voice still starts.
             Err(e) if catalog == DEFAULT_VOICE_CATALOG => {
-                tracing::warn!(error = %e, "the default voice catalog could not be read")
+                tracing::warn!(error = %e, "the default voice catalog could not be read");
+                voices_missing = true;
             }
             Err(e) => return Err(e.context(format!("voice catalog {catalog}"))),
         }
@@ -171,18 +181,13 @@ pub async fn load(
     for (name, path) in extra_voices {
         if let Err(e) = synth.add_voice_file(&name, &path) {
             tracing::warn!(voice = %name, error = %e, "failed to load additional voice embedding");
+            voices_missing = true;
         }
     }
 
     let voices = synth.voices();
-    let default_voice = match default_voice.map(|name| crate::compat::resolve(name, &voices)) {
-        Some(Ok(Some(voice))) => voice,
-        Some(Err(e)) => anyhow::bail!("--voice: {e}"),
-        // Not set, or `default`.
-        Some(Ok(None)) | None => {
-            synth.default_voice().context("no voice embeddings found in model")?
-        }
-    };
+    let default_voice =
+        pick_default_voice(default_voice, &voices, voices_missing, || synth.default_voice())?;
     let aliases = Aliases::new(compat, &voices)?;
     let sample_rate = synth.sample_rate();
     let frame_size = (sample_rate as f64 / frame_rate).round() as u32;
@@ -211,9 +216,52 @@ pub async fn load(
     })))
 }
 
+/// The voice of requests that name none: `requested` (`--voice`) matched as a request's `voice`
+/// is, else the checkpoint's own. An unknown name is an error, so a typo stops the server,
+/// unless `voices_missing` says a voice failed to load: then it may be that one, and the server
+/// starts in the checkpoint's voice rather than failing until the network is back.
+fn pick_default_voice(
+    requested: Option<&str>,
+    voices: &[String],
+    voices_missing: bool,
+    checkpoint: impl FnOnce() -> Option<String>,
+) -> Result<String> {
+    let checkpoint = || checkpoint().context("no voice embeddings found in model");
+    match requested.map(|name| crate::compat::resolve(name, voices)) {
+        Some(Ok(Some(voice))) => Ok(voice),
+        Some(Err(e)) if voices_missing => {
+            let voice = checkpoint()?;
+            tracing::warn!(
+                "--voice: {e}. Some voices failed to load, so speaking in {voice} until a \
+                 restart finds it"
+            );
+            Ok(voice)
+        }
+        Some(Err(e)) => anyhow::bail!("--voice: {e}"),
+        // Not set, or `default`.
+        Some(Ok(None)) | None => checkpoint(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_voice_flag_matches_in_any_case_and_refuses_unknown_names() {
+        let voices = vec!["Jette".to_string(), "marius".to_string()];
+        let pick = |requested, missing| {
+            pick_default_voice(requested, &voices, missing, || Some("marius".to_string()))
+        };
+        assert_eq!(pick(Some("jette"), false).unwrap(), "Jette");
+        assert_eq!(pick(Some("Default"), false).unwrap(), "marius");
+        assert_eq!(pick(None, false).unwrap(), "marius");
+        let err = pick(Some("Annika"), false).unwrap_err().to_string();
+        assert!(err.contains("'Annika'") && err.contains("Jette"), "{err}");
+        // Annika may be a catalog voice that could not be downloaded.
+        assert_eq!(pick(Some("Annika"), true).unwrap(), "marius");
+        assert!(pick_default_voice(None, &[], false, || None).is_err());
+    }
 
     #[test]
     fn gain_raises_the_level_without_clipping() {
@@ -252,12 +300,12 @@ mod tests {
         let names = |voices: Vec<(String, std::path::PathBuf)>| -> Vec<String> {
             voices.into_iter().map(|(name, _)| name).collect()
         };
-        assert_eq!(names(catalog_voices(source, "en").await.unwrap()), ["Zoey", "Mine"]);
+        assert_eq!(names(catalog_voices(source, "en").await.unwrap().0), ["Zoey", "Mine"]);
         assert_eq!(
-            names(catalog_voices(source, "none").await.unwrap()),
+            names(catalog_voices(source, "none").await.unwrap().0),
             ["Zoey", "Annika", "Mine"]
         );
-        let (_, path) = catalog_voices(source, "de").await.unwrap().remove(0);
+        let (_, path) = catalog_voices(source, "de").await.unwrap().0.remove(0);
         assert_eq!(path, dir.join("voices/b.safetensors"));
         assert!(catalog_voices(dir.join("missing").to_str().unwrap(), "en").await.is_err());
     }

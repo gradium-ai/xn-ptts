@@ -113,22 +113,18 @@ fn check(
     };
     let voice = match req.voice {
         None => None,
+        // An alias is never a voice's name or `default`, so it is looked up last.
         Some(Voice::Name(name) | Voice::Custom { id: name }) => {
-            if let Some(voice) = voices.iter().find(|v| v.eq_ignore_ascii_case(&name)) {
-                Some(voice.clone())
-            } else if let Some(target) = aliases.get(&name) {
-                target.clone()
-            } else if name.eq_ignore_ascii_case("default") {
-                // `default` means the default voice, as on `ptts-ws-server`.
-                None
-            } else {
-                let mut message =
-                    format!("unknown voice '{name}'; this server has {}", voices.join(", "));
-                if OPENAI_VOICES.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
-                    message += ". OpenAI's voice names work once the server is started with \
-                                --openai-voices or --voice-alias";
+            match (crate::compat::resolve(&name, voices), aliases.get(&name)) {
+                (Ok(target), _) => target,
+                (Err(_), Some(target)) => target.clone(),
+                (Err(mut message), None) => {
+                    if OPENAI_VOICES.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
+                        message += ". OpenAI's voice names work once the server is started with \
+                                    --openai-voices or --voice-alias";
+                    }
+                    return Err((Some("voice"), message));
                 }
-                return Err((Some("voice"), message));
             }
         }
     };
