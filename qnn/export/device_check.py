@@ -88,7 +88,7 @@ def main():
 
     record = {}
     with torch.no_grad():
-        out = run(graph_call(ph.graphs), ph.dims, kv, pos, tokens, ph.bos_emb, list(noise[:, None]),
+        out = run(graph_call(ph.graphs), ph.dims, kv, pos, tokens, ph.text_embed, ph.bos_emb, list(noise[:, None]),
                   min(m["eos"]["max_frames_used"], len(noise)), m["eos"]["frames_after_eos"], m["eos"]["threshold"],
                   io_dtype=torch.float16, record=record)
         mac = {n: [[t.float().numpy() for t in as_tuple(ph.graphs[n](*ins))] for ins in calls] for n, calls in record.items()}

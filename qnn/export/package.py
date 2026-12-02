@@ -24,13 +24,17 @@ from load import load
 OUT = Path(os.environ.get("PHONON_OUT", Path(__file__).parent / "out"))
 GRAPHS = ["prefill", "step"]
 NAME = "phonon"
+# The QAIRT the binaries are compiled and linked with, which must be the one the bundle's runtime
+# ships (bundle.py's qairt_build): a runtime rejects a binary from a newer QAIRT. AI Hub's
+# default moves on by itself (2.51 since 2026-11), so it is pinned.
+QAIRT = "2.50"
 
 
 def example_inputs(ph, dtype=torch.float16):
     d = ph.dims
     kv = torch.zeros(2 * d.layers, d.heads, CACHE, d.head_dim, dtype=dtype)
     return {
-        "prefill": (torch.zeros(1, PREFILL, dtype=torch.int32), kv, int32(0)),
+        "prefill": (torch.zeros(1, PREFILL, d.d_model, dtype=dtype), kv, int32(0)),
         "step": (ph.bos_emb.to(dtype), torch.zeros(1, d.ldim, dtype=dtype), kv, int32(0), int32(0),
                  *mimi_zero_states(d, dtype)),
     }
@@ -78,7 +82,8 @@ def main():
             device=device,
             name=NAME,
             graph_names=GRAPHS,
-            compile_options=args.compile_options,
+            compile_options=f"{args.compile_options} --qairt_version {QAIRT}",
+            link_options=f"--qairt_version {QAIRT}",
         )
         compile_jobs = dict(zip(GRAPHS, jobs_list))
         jobs = {"device": args.device, "compile": {n: j.job_id for n, j in compile_jobs.items()}}

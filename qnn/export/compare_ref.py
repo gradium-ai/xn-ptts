@@ -35,7 +35,7 @@ def compare(ph, case: Path, dtype, tag: str, teacher: bool = False):
     tokens = torch.tensor([m["text"]["token_ids"]], dtype=torch.int32)
     emb = voice_embedding(W, m["voice"]["path"])
     noise = read(case, "noise.bin", m)
-    text_rows = ph.graphs["prefill"].embed[tokens[0].long()]
+    text_rows = ph.text_embed[tokens[0].long()]
     prefix = torch.cat([emb[0], text_rows])
     ref = {k: read(case, f"{k}.bin", m) for k in ["prefix_embeddings", "frame_bias", "step_inputs", "latents", "eos_logits", "audio"]}
 
@@ -44,7 +44,7 @@ def compare(ph, case: Path, dtype, tag: str, teacher: bool = False):
 
     kv, pos = voice_cache(ph, emb, dtype)
     max_frames = min(m["eos"]["max_frames_used"], len(noise))
-    out = run(graph_call(ph.graphs), ph.dims, kv, pos, tokens, ph.bos_emb, list(noise[:, None]), max_frames,
+    out = run(graph_call(ph.graphs), ph.dims, kv, pos, tokens, ph.text_embed, ph.bos_emb, list(noise[:, None]), max_frames,
               m["eos"]["frames_after_eos"], m["eos"]["threshold"], io_dtype=dtype,
               teacher=ref["latents"] if teacher else None, input_linear=ph.graphs["step"].head.input_linear)
     n = min(len(out["latents"]), len(ref["latents"]))

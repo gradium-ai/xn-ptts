@@ -6,7 +6,8 @@ follows `ptts`'s `synth::run_backbone` for one text chunk:
 
 1. The voice prompt fills cache slots 0..V-1 (`prompt_audio`; here a
    precomputed KV cache, see `voice_cache`).
-2. The chunk's text tokens fill the next n slots in one prefill (`prompt_text`).
+2. The chunk's text tokens, looked up in the text table here, fill the next n
+   slots in one prefill (`prompt_text`).
 3. Steps from BOS: each feeds the previous latent, and emits a latent and an EOS
    logit. A frame whose logit is above `eos_threshold` (4.0) starts a countdown of
    `frames_after_eos` (3 for texts of up to 4 words, else 1); the EOS frame and
@@ -92,9 +93,12 @@ def noise_source(ldim: int, temperature: float = TEMPERATURE, seed: int = 0):
     return lambda: torch.randn(1, ldim, generator=g) * std
 
 
-def run(call, dims: Dims, kv, pos, tokens, bos_emb, noises, max_frames=None, frames_after_eos=1,
+def run(call, dims: Dims, kv, pos, tokens, text_embed, bos_emb, noises, max_frames=None, frames_after_eos=1,
         eos_threshold=None, io_dtype=torch.float16, record=None, stop_at_eos=True, teacher=None, input_linear=None):
     """Generate audio for `tokens` [1, n] after a voice cache `kv` of length `pos`.
+
+    `text_embed` is the text table [n_bins + 1, d_model] (`Phonon.text_embed`): prefill
+    takes the chunk's rows of it, padded with zeros to PREFILL.
 
     `noises[i]` is frame i's noise [1, ldim], already scaled by sqrt(temperature).
     `kv` must be in `io_dtype` and is written in place.
@@ -118,8 +122,8 @@ def run(call, dims: Dims, kv, pos, tokens, bos_emb, noises, max_frames=None, fra
             record.setdefault(name, []).append([t.clone() for t in inputs])
         return call(name, *inputs)
 
-    padded = torch.zeros(1, PREFILL, dtype=torch.int32)
-    padded[:, :n] = tokens
+    padded = torch.zeros(1, PREFILL, text_embed.shape[1], dtype=io_dtype)
+    padded[0, :n] = text_embed[tokens[0].long()].to(io_dtype)
     (kv_new,) = invoke("prefill", padded, kv, int32(pos))
     kv[:, :, pos : pos + n] = kv_new[:, :, :n]
     pos += n
