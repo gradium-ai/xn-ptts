@@ -15,6 +15,8 @@ There is no Gradle package: you build the library and copy what you need into yo
 
 To use Phonon as the phone's system voice, for TalkBack and any app that speaks through Android's
 `TextToSpeech`, build the engine app in [`tts-engine/`](tts-engine/README.md) instead.
+Its counterpart for speech to text, [`stt-engine/`](stt-engine/README.md), makes Graphon a system
+speech recognizer for apps that recognize speech through Android's `SpeechRecognizer`.
 
 ## 1. Build the library
 
