@@ -36,7 +36,7 @@ Without `@COMMIT_SHA` the repo's `main` is used, so the cache retains files but 
 
 The cache remains after `docker compose down`; `down --volumes` deletes it. Use `PTTS_IMAGE=ghcr.io/gradium-ai/ptts-openai-server:<version>` to select a release in either Compose file. First startup downloads and loads the checkpoint; follow progress with `docker compose -f ptts-openai-server/compose.hub.yaml logs -f`.
 
-Every flag below has an environment variable, so the image is configured with `-e`. Additional voices can be mounted with `-v ./voices:/voices:ro -e PTTS_VOICE_DIR=/voices`. The server also serves the voices of a voice catalog that are in its language, `PTTS_LANG`. The catalog is [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start and cached, unless `PTTS_VOICE_CATALOG` names another: an `hf://owner/name[@revision]` repo, or a local JSONL file with one `{"name", "filename"}` object per line and `filename` relative to the catalog, such as `/voices/voices.jsonl`. An empty `PTTS_VOICE_CATALOG` serves only the checkpoint's voices. [compose.yaml](compose.yaml) mounts the folder named by `MODEL_DIR`:
+Every flag below has an environment variable, so the image is configured with `-e`. Additional voices can be mounted with `-v ./voices:/voices:ro -e PTTS_VOICE_DIR=/voices`. The server also serves the voices of a voice catalog that are in its language, `PTTS_LANG`. The catalog is [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start and cached, unless `PTTS_VOICE_CATALOG` names another: an `hf://owner/name[@revision]` repo, or a local JSONL file with one `{"name", "filename"}` object per line and `filename` relative to the catalog, such as `/voices/voices.jsonl`. An empty `PTTS_VOICE_CATALOG` serves only the checkpoint's voices. `PTTS_VOICE` (`--voice`) picks the voice of requests that name none, any of these in any case; left out, it is the checkpoint's own, which in the published checkpoints speaks English, so set it with any other `PTTS_LANG`. A name the server does not have stops it at startup, unless a voice failed to load, as catalog voices can offline: then it starts in the checkpoint's voice and logs a warning. [compose.yaml](compose.yaml) mounts the folder named by `MODEL_DIR`:
 
 ```bash
 docker compose -f ptts-openai-server/compose.yaml up
@@ -84,7 +84,7 @@ client.audio.speech.create(model="tts-1", voice="default", input="Hello.").write
 | Field | What the server does |
 |---|---|
 | `input` | Required, up to 4096 characters. Long text is split at sentence ends. |
-| `voice` | A voice of this server, in any case (`GET /v1/audio/voices` lists them), or `default`, which is also what a missing `voice` means. Any other name, such as OpenAI's own `alloy`, is a 400 unless it is set as an [alias](#openai-clients). |
+| `voice` | A voice of this server, in any case (`GET /v1/audio/voices` lists them), or `default`, which is also what a missing `voice` means: `--voice` (`PTTS_VOICE`) if set, else the checkpoint's default voice. Any other name, such as OpenAI's own `alloy`, is a 400 unless it is set as an [alias](#openai-clients). |
 | `response_format` | `mp3` (the default), `opus`, `wav` or `pcm` (headerless 16-bit mono at 24 kHz). `aac` and `flac` are a 400. |
 | `speed` | Only `1.0`: the model has no rate control yet, so other values are a 400. With `--ignore-speed`, any value from `0.25` to `4.0` is accepted and ignored. Values outside that range are always a 400. |
 | `model`, `instructions`, `stream_format` | Accepted and ignored. The reply is always the audio bytes, streamed as they are generated. |
@@ -158,6 +158,6 @@ Then, in Home Assistant, add the **Wyoming Protocol** integration with this mach
 - **Streaming.** Home Assistant sends an assistant's reply while it is still being written. The server speaks it a sentence at a time, so speech starts with the first sentence, not after the last.
 - **Speech to text.** The audio runs through the model as Home Assistant sends it, and the transcript so far comes back while the user is still speaking, so the answer at the end is the flush of the last words, not the whole recording.
 - **Busy server.** Wyoming requests share the HTTP API's `--max-concurrent-requests` slots for their direction. They wait for a free slot instead of failing.
-- **Voices.** Home Assistant offers the voices the server lists, so [aliases](#openai-clients) apply to the HTTP API only.
+- **Voices.** Home Assistant offers the voices the server lists, so [aliases](#openai-clients) apply to the HTTP API only. A `tts.speak` action without a `voice` option, and an assistant with no voice picked, names none: those get `--voice` (`PTTS_VOICE`), so set it to a voice in your language, such as `-e PTTS_LANG=de -e PTTS_VOICE=Jette`.
 - **Volume.** Phonon speaks somewhat more quietly than some other engines. `--gain-db` (`PTTS_GAIN_DB`) raises the level without clipping, so announcements from different engines can play at one volume.
 - **Access.** Like the HTTP API, the Wyoming port has no authentication. Publish it only on a network you trust.

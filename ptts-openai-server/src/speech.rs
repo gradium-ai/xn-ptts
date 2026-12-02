@@ -113,22 +113,18 @@ fn check(
     };
     let voice = match req.voice {
         None => None,
+        // An alias is never a voice's name or `default`, so it is looked up last.
         Some(Voice::Name(name) | Voice::Custom { id: name }) => {
-            if let Some(voice) = voices.iter().find(|v| v.eq_ignore_ascii_case(&name)) {
-                Some(voice.clone())
-            } else if let Some(target) = aliases.get(&name) {
-                target.clone()
-            } else if name.eq_ignore_ascii_case("default") {
-                // `default` means the default voice, as on `ptts-ws-server`.
-                None
-            } else {
-                let mut message =
-                    format!("unknown voice '{name}'; this server has {}", voices.join(", "));
-                if OPENAI_VOICES.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
-                    message += ". OpenAI's voice names work once the server is started with \
-                                --openai-voices or --voice-alias";
+            match (crate::compat::resolve(&name, voices), aliases.get(&name)) {
+                (Ok(target), _) => target,
+                (Err(_), Some(target)) => target.clone(),
+                (Err(mut message), None) => {
+                    if OPENAI_VOICES.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
+                        message += ". OpenAI's voice names work once the server is started with \
+                                    --openai-voices or --voice-alias";
+                    }
+                    return Err((Some("voice"), message));
                 }
-                return Err((Some("voice"), message));
             }
         }
     };
@@ -146,10 +142,8 @@ pub async fn speech(State(app): State<Option<TtsApp>>, body: Bytes) -> Response 
         Ok(permit) => permit,
         Err(_) => return busy(),
     };
-    let mut opts = SpeechOptions::default().seed(next_seed(app.seed_base));
-    if let Some(voice) = voice {
-        opts = opts.voice(voice);
-    }
+    let voice = voice.unwrap_or_else(|| app.default_voice.clone());
+    let opts = SpeechOptions::default().seed(next_seed(app.seed_base)).voice(voice);
 
     // Synthesis and encoding share one blocking thread. The response starts only once the
     // stream has, so a request the model refuses gets an error, not a 200 with no audio.
@@ -318,6 +312,7 @@ mod tests {
         let path = std::env::var("PTTS_TEST_MODEL").expect("set PTTS_TEST_MODEL");
         let app = crate::tts_model::load(
             &path,
+            None,
             None,
             None,
             DeviceKind::Cpu,

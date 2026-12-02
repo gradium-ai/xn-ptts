@@ -74,6 +74,8 @@ pub struct Server<S> {
 struct Tts<S> {
     speaker: S,
     voices: Vec<String>,
+    /// The voice of a request that names none, or `default`.
+    default_voice: String,
     requests: Arc<Semaphore>,
     seed_base: u64,
     sample_rate: u32,
@@ -98,6 +100,7 @@ impl Server<TtsApp> {
                 Some(Tts {
                     speaker: app.clone(),
                     voices: app.voices.clone(),
+                    default_voice: app.default_voice.clone(),
                     requests: app.requests.clone(),
                     seed_base: app.seed_base,
                     sample_rate: app.sample_rate,
@@ -163,19 +166,14 @@ fn asr_program(app: &AsrApp) -> Value {
 }
 
 impl<S> Tts<S> {
-    /// The voice a request's `voice` names, in any case, or `None` for the default.
-    fn voice(&self, voice: Option<&Value>) -> Result<Option<String>, String> {
+    /// The voice a request's `voice` names, matched as on the HTTP API, or the default voice
+    /// when it names none or `default`.
+    fn voice(&self, voice: Option<&Value>) -> Result<String, String> {
         let Some(name) = voice.and_then(|v| v.get("name")).and_then(Value::as_str) else {
-            return Ok(None);
+            return Ok(self.default_voice.clone());
         };
-        match self.voices.iter().find(|v| v.eq_ignore_ascii_case(name)) {
-            Some(voice) => Ok(Some(voice.clone())),
-            // `default` means the default voice, as on the HTTP API.
-            None if name.eq_ignore_ascii_case("default") => Ok(None),
-            None => {
-                Err(format!("unknown voice '{name}'; this server has {}", self.voices.join(", ")))
-            }
-        }
+        let voice = crate::compat::resolve(name, &self.voices)?;
+        Ok(voice.unwrap_or_else(|| self.default_voice.clone()))
     }
 }
 
@@ -206,7 +204,7 @@ pub async fn serve<S: Speaker>(listener: tokio::net::TcpListener, server: Arc<Se
 /// Text in progress between `synthesize-start` and `synthesize-stop`.
 struct Stream {
     /// An unknown voice is `Err`: the error has been sent, and the rest of the stream is ignored.
-    voice: Result<Option<String>, String>,
+    voice: Result<String, String>,
     pending: String,
     /// Whether `audio-start` has been sent.
     started: bool,
@@ -250,7 +248,11 @@ where
             send(&mut write, &error("this server serves no speech-to-text")).await?;
             continue;
         }
-        let voice = server.tts.as_ref().map_or(Ok(None), |t| t.voice(event.data.get("voice")));
+        // Only asked for by `synthesize` events, which a server without text-to-speech refused.
+        let voice = || match &server.tts {
+            Some(tts) => tts.voice(event.data.get("voice")),
+            None => Err("this server serves no text-to-speech".to_string()),
+        };
         match kind {
             "describe" => send(&mut write, &server.info).await?,
             "ping" => send(&mut write, &encode("pong", &json!({ "text": text }), &[])).await?,
@@ -259,7 +261,7 @@ where
             "synthesize" if stream.is_some() => {}
             "synthesize" => {
                 let mut started = false;
-                match voice {
+                match voice() {
                     Ok(voice) => {
                         speak(&server, &mut write, text, voice, false, &mut started).await?
                     }
@@ -272,6 +274,7 @@ where
                 send(&mut write, &encode("audio-stop", &json!({}), &[])).await?;
             }
             "synthesize-start" => {
+                let voice = voice();
                 if let Err(message) = &voice {
                     send(&mut write, &error(message)).await?;
                 }
@@ -452,7 +455,7 @@ async fn speak<W: AsyncWrite + Unpin, S: Speaker>(
     server: &Arc<Server<S>>,
     write: &mut W,
     text: String,
-    voice: Option<String>,
+    voice: String,
     streamed: bool,
     started: &mut bool,
 ) -> io::Result<()> {
@@ -467,10 +470,7 @@ async fn speak<W: AsyncWrite + Unpin, S: Speaker>(
         // Released once the stream below has stopped.
         let _permit = permit;
         let Some(tts) = &generator.tts else { return };
-        let mut opts = SpeechOptions::default().seed(next_seed(tts.seed_base));
-        if let Some(voice) = voice {
-            opts = opts.voice(voice);
-        }
+        let opts = SpeechOptions::default().seed(next_seed(tts.seed_base)).voice(voice);
         let pcm = match tts.speaker.speak(&text, &opts) {
             Ok(pcm) => pcm,
             Err(e) => {
@@ -678,6 +678,7 @@ mod tests {
         let tts = Tts {
             speaker: words.clone(),
             voices: vec!["alba".into(), "marius".into()],
+            default_voice: "marius".into(),
             requests: Arc::new(Semaphore::new(1)),
             seed_base: 0,
             sample_rate: 24000,
@@ -716,6 +717,8 @@ mod tests {
             event("synthesize", json!({ "text": " " })),
             // `default` is the default voice, though no voice has that name.
             event("synthesize", json!({ "text": "Good morning.", "voice": { "name": "default" } })),
+            // As is no voice at all, which is what Home Assistant's `tts.speak` sends.
+            event("synthesize", json!({ "text": "Lights on." })),
         ])
         .await;
         let expected = [
@@ -735,11 +738,16 @@ mod tests {
             "audio-chunk",
             "audio-chunk",
             "audio-stop",
+            "audio-start",
+            "audio-chunk",
+            "audio-chunk",
+            "audio-stop",
         ];
         assert_eq!(received, expected);
         let expected = [
             ("Hello there everyone.".to_string(), Some("alba".to_string())),
-            ("Good morning.".to_string(), None),
+            ("Good morning.".to_string(), Some("marius".to_string())),
+            ("Lights on.".to_string(), Some("marius".to_string())),
         ];
         assert_eq!(spoken, expected);
     }
