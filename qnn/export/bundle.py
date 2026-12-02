@@ -16,6 +16,8 @@ The layout qnn/runner reads:
                        ptts's text front end (normalization, chunking, tokenization)
     bos.bin            fp16 [1, 1, d_model]: step's `emb` for the first frame (step adds
                        the frame bias itself)
+    text_embedding.bin fp16 [vocab, d_model]: the text table; prefill's `emb` is the rows
+                       of a chunk's token ids, padded with zeros to prefill_tokens
     voices/<name>.bin  fp16 [2L, H, n, D]: the voice's keys and values, for slots 0..n-1
 
 Each --binary is a package.py output directory (package.json and its context binary) and
@@ -89,6 +91,7 @@ def main():
     shutil.copy(TEXT_FFI / "android-arm64-v8a/libptts_text.so", out / "lib/android-arm64/libptts_text.so")
     shutil.copy(TEXT_FFI / "linux-arm64/libptts_text.so", out / "lib/linux-arm64/libptts_text.so")
     phonon.bos_emb.half().numpy().tofile(out / "bos.bin")
+    phonon.text_embed.half().numpy().tofile(out / "text_embedding.bin")
 
     catalog = {}
     if args.catalog:
@@ -152,6 +155,8 @@ def main():
             "frames_after_eos": {"words_at_most_4": 4, "otherwise": 2},
             "max_frames": "ceil((tokens / 3 + 2) * frame_rate)",
             "bos": {"file": "bos.bin", "shape": [1, 1, fl["d_model"]], "dtype": "float16"},
+            "text_embedding": {"file": "text_embedding.bin", "shape": list(phonon.text_embed.shape),
+                               "dtype": "float16"},
             "conditions": {**conditions, "note": "baked into step as a per-frame bias"},
             "layout": {"kv_cache": "[2 * layers, heads, slots, head_dim]; layer l keys at 2l, values at 2l + 1",
                        "layers": fl["num_layers"], "heads": fl["num_heads"],

@@ -16,7 +16,8 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-from graphs import Backbone, MimiStep, Prefill, Step, Tables, VoicePrefill, gelu_approximate, summed_conditions
+from graphs import (Backbone, MimiStep, Prefill, Step, Tables, VoicePrefill, gelu_approximate, summed_conditions,
+                    text_embedding)
 from host import CACHE, PREFILL, Dims
 
 # The checkpoint directory (config.json, model.safetensors, tokenizer.json,
@@ -35,6 +36,7 @@ class Phonon:
     frame_bias: torch.Tensor  # [d_model]: the summed conditioners, added to every frame's input
     backbone: Backbone
     tables: Tables
+    text_embed: torch.Tensor  # [n_bins + 1, d_model]: the text table prefill's input is looked up in
 
 
 def remap_key(name: str) -> str | None:
@@ -95,14 +97,14 @@ def load(checkpoint: Path = CHECKPOINT, io_half: bool = True, conditions: dict |
     tables = Tables(dims, CACHE, PREFILL)
     frame_bias = summed_conditions(W, config, conditions or {})
     graphs = {
-        "prefill": Prefill(W, backbone, tables, PREFILL, io_half).eval(),
+        "prefill": Prefill(backbone, tables, PREFILL, io_half).eval(),
         "step": Step(W, config, backbone, tables, mimi_step, frame_bias, io_half).eval(),
     }
     if voice_frames:  # a voice_prefill graph for voice prompts of this many frames
         graphs["voice_prefill"] = VoicePrefill(backbone, tables, voice_frames, io_half).eval()
     bos = W["flow_lm.bos_emb"]
     bos_emb = (bos @ W["flow_lm.input_linear.weight"].T)[None, None].clone()
-    return Phonon(config, W, dims, graphs, bos_emb, frame_bias, backbone, tables)
+    return Phonon(config, W, dims, graphs, bos_emb, frame_bias, backbone, tables, text_embedding(W))
 
 
 def voice_embedding(W: dict, name_or_path) -> torch.Tensor:

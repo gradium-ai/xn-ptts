@@ -28,7 +28,7 @@ def check(io_half: bool, voice: str):
     nxt = noise_source(ph.dims.ldim)
     noises = [nxt() for _ in range(4)]
     rec = {}
-    run(graph_call(ph.graphs), ph.dims, kv, pos, tokens, ph.bos_emb, noises, 4, io_dtype=dtype, record=rec, stop_at_eos=False)
+    run(graph_call(ph.graphs), ph.dims, kv, pos, tokens, ph.text_embed, ph.bos_emb, noises, 4, io_dtype=dtype, record=rec, stop_at_eos=False)
     d = ph.dims
     rec["voice_prefill"] = [[emb.to(dtype), torch.zeros(2 * d.layers, d.heads, CACHE, d.head_dim, dtype=dtype), int32(0)]]
     variant = "npu (fp16 I/O)" if io_half else "cpu (fp32 I/O, overlap-add)"

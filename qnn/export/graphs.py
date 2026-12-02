@@ -2,8 +2,9 @@
 
 The same design as the pocket-tts export this was first built for:
 
-- Prefill: a chunk of text tokens through the flow LM backbone, returning the
-  chunk's new keys and values.
+- Prefill: a chunk of text token embeddings through the flow LM backbone,
+  returning the chunk's new keys and values. The host looks the tokens up in the
+  text table (`text_embedding`).
 - Step: one autoregressive step of the flow LM, then the Mimi decoder on the
   latent it produced: 80 ms of audio, the EOS logit, the next step's input
   embedding, the step's new keys and values, and the updated Mimi states.
@@ -537,33 +538,40 @@ class Tables(nn.Module):
         return cos, sin, torch.where(valid, 0.0, NEG)[None, None]
 
 
+def text_embedding(W) -> torch.Tensor:
+    """The text table [n_bins + 1, d_model] the host looks token ids up in.
+
+    The learnt padding row `ptts` appends is never looked up. A low-rank table goes
+    through its output_proj once, here, as `LUTConditioner::load` does.
+    """
+    embed = W["flow_lm.conditioner.embed.weight"].clone()
+    if "flow_lm.conditioner.output_proj.weight" in W:
+        embed = embed @ W["flow_lm.conditioner.output_proj.weight"].T
+    return embed
+
+
 class Prefill(nn.Module):
-    """tokens [1, S] int32, kv_cache [2L, H, T, D], pos [1] int32 -> new keys/values [2L, H, S, D].
+    """emb [1, S, E] (a chunk's text embeddings), kv_cache [2L, H, T, D], pos [1] int32
+    -> new keys/values [2L, H, S, D].
+
+    The host looks the token ids up in `text_embedding`, so the graph has no lookup of
+    its own. AI Hub's converter has compiled each form of it wrongly on the device: a
+    gather read each position's next token, and since 2026-11 a one-hot matmul,
+    (tokens == vocab) @ embed, returns almost nothing.
 
     Float I/O is fp16, or fp32 with io_half=False (QNN's CPU backend cannot run the casts).
     """
 
-    def __init__(self, W, backbone, tables, chunk: int, io_half: bool = True):
+    def __init__(self, backbone, tables, chunk: int, io_half: bool = True):
         super().__init__()
         self.io_half = io_half
-        # n_bins + 1 rows; the learnt padding row `ptts` appends is never looked up.
-        # A low-rank table goes through its output_proj once, here, as `LUTConditioner::load` does.
-        embed = W["flow_lm.conditioner.embed.weight"].clone()
-        if "flow_lm.conditioner.output_proj.weight" in W:
-            embed = embed @ W["flow_lm.conditioner.output_proj.weight"].T
-        self.register_buffer("embed", embed)
-        self.register_buffer("vocab", torch.arange(embed.shape[0], dtype=torch.int32))
         self.backbone = backbone
         self.tables = tables
         self.chunk = chunk
 
-    def forward(self, tokens, kv_cache, pos):
+    def forward(self, emb, kv_cache, pos):
         cos, sin, mask = self.tables.flow(pos, self.chunk)
-        # One-hot matmul, not a gather: next to the RoPE table gathers, QAIRT 2.50
-        # compiled a token gather that read each position's next token on the device.
-        onehot = (tokens.view(-1, 1) == self.vocab[None]).float()
-        x = (onehot @ self.embed)[None]
-        _, kv_new = self.backbone(x, kv_cache.float(), cos, sin, mask)
+        _, kv_new = self.backbone(emb.float(), kv_cache.float(), cos, sin, mask)
         return kv_new.half() if self.io_half else kv_new
 
 

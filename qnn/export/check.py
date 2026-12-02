@@ -68,7 +68,7 @@ def main():
 
     dtype = torch.float16 if args.half else torch.float32
     kv, pos = voice_cache(ph, emb, dtype)
-    out = run(graph_call(ph.graphs), ph.dims, kv, pos, tokens, ph.bos_emb, noises, frames, frames_after_eos,
+    out = run(graph_call(ph.graphs), ph.dims, kv, pos, tokens, ph.text_embed, ph.bos_emb, noises, frames, frames_after_eos,
               io_dtype=dtype, stop_at_eos=stop)
 
     n = min(len(ref["latents"]), len(out["latents"]))
