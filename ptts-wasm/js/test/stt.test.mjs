@@ -3,9 +3,7 @@
 
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
-
-register('./worker/hooks.mjs', import.meta.url);
+import { serve, startWorker } from './worker/harness.mjs';
 
 const enc = (s) => new TextEncoder().encode(s);
 const FILES = new Map([
@@ -18,44 +16,17 @@ const FILES = new Map([
 const GRAPHON = { config: 'mem:graphon-config', tokenizer: 'mem:tokenizer', weights: { q8: 'mem:weights' }, encoder: { q8: 'mem:encoder' } };
 const GRAPHLET = { config: 'mem:graphlet-config', tokenizer: 'mem:tokenizer', weights: { q8: 'mem:weights' } };
 
-globalThis.fetch = async (url) => {
-  globalThis.phononFake.fetches.push(url);
-  const bytes = FILES.get(url);
-  if (!bytes) return new Response(null, { status: 404 });
-  return new Response(bytes.slice(), { headers: { 'content-length': String(bytes.length) } });
-};
-globalThis.MessageChannel = class {
-  port1 = {};
-  port2 = { postMessage: () => setImmediate(() => this.port1.onmessage?.()) };
-};
+serve(FILES);
 
 beforeEach(() => {
   globalThis.phononFake = { log: [], fetches: [], warnings: [] };
   Object.defineProperty(globalThis, 'navigator', { configurable: true, writable: true, value: { hardwareConcurrency: 8 } });
 });
 
-let instances = 0;
-
 /** A fresh worker.js; `send` posts a message and resolves to its reply's value, or throws its error. */
 async function worker() {
-  const replies = new Map();
-  globalThis.self = {
-    crossOriginIsolated: false,
-    postMessage(message, transfer = []) {
-      const copy = structuredClone(message, { transfer });
-      if (copy.type === 'store') globalThis.phononFake.log.push(`store ${copy.url}`);
-      if (copy.type === 'result' || copy.type === 'error') replies.set(copy.id, copy);
-    },
-  };
-  await import(`../worker.js?stt=${instances++}`);
-  let id = 0;
-  return async (data, transfer = []) => {
-    const message = structuredClone({ ...data, id: id++ }, { transfer });
-    await self.onmessage({ data: message });
-    const reply = replies.get(message.id);
-    if (reply.type === 'error') throw new Error(reply.message);
-    return reply.value;
-  };
+  const w = await startWorker();
+  return (data, transfer) => w.send(data, transfer);
 }
 
 const init = (model, quant = 'q8') => ({ type: 'stt_init', options: { model, quant, cache: true } });
@@ -67,6 +38,7 @@ test('a Graphon export loads with its encoder, a Graphlet one without', async ()
   assert.deepEqual(info.inactivityWindows, [0.5, 2]);
   assert.equal(info.sampleRate, 24000);
   assert.equal(info.threads, 1);
+  assert.deepEqual(Object.keys(info).sort(), ['delay', 'inactivityWindows', 'sampleRate', 'threads']);
   send = await worker();
   await send(init(GRAPHLET));
   assert.deepEqual(log(), ['Transcriber.load graphon q8', 'Transcriber.load graphlet q8']);
@@ -99,23 +71,6 @@ test('sessions push and flush, and report the end-of-turn values after each', as
   assert.deepEqual(log().slice(1), ['session 16000', 'session 8000', 'session.free']);
 });
 
-test('transcribe runs a session of its own, and stops on a cancel', async () => {
-  const send = await worker();
-  await send(init(GRAPHLET));
-  const pcm = new Float32Array(3 * 24000).fill(0.5);
-  const r = await send({ type: 'stt_transcribe', pcm, sampleRate: 24000 });
-  assert.deepEqual(r.words.map((w) => w.text), ['w1', 'w2', 'w3', 'last']);
-  assert.equal(r.cancelled, false);
-  assert.ok(log().includes('session.free'));
-
-  // The second request on this worker; its cancel lands on the yield after the first second.
-  const running = send({ type: 'stt_transcribe', pcm: new Float32Array(3 * 24000).fill(0.5), sampleRate: 24000 });
-  self.onmessage({ data: { type: 'cancel', id: 2 } });
-  const stopped = await running;
-  assert.deepEqual(stopped, { words: [{ text: 'w1', start: 0, end: 0 }], cancelled: true });
-  assert.equal(log().filter((e) => e === 'session.free').length, 2);
-});
-
 test('nothing but init before a model loads', async () => {
   const send = await worker();
   await assert.rejects(send({ type: 'stt_session', sampleRate: 16000 }), /no speech-to-text model is loaded/);
@@ -136,4 +91,33 @@ test('GraphonSTT checks its options before it starts a worker', async () => {
   await assert.rejects(GraphonSTT.load({ model: { ...GRAPHON, encoder: { f32: 'x' } } }), /model\.encoder has no 'q8'/);
   await assert.rejects(GraphonSTT.load({ model: { weights: { q8: 'w' } } }), /model\.tokenizer is required/);
   assert.equal(started, 0);
+});
+
+test('transcribe pushes a second at a time through a session, and stops on an abort', async () => {
+  const log = [];
+  const controller = new AbortController();
+  let abortOnPush = Infinity;
+  globalThis.Worker = class {
+    postMessage({ type, id, pcm }) {
+      log.push(pcm ? `${type} ${pcm.length}` : type);
+      const value = {
+        stt_init: { sampleRate: 4, delay: 0, inactivityWindows: [], threads: 1 },
+        stt_session: 7,
+        stt_push: { words: [{ text: `w${log.length}` }], inactivity: [] },
+        stt_flush: { words: [{ text: 'last' }], inactivity: [] },
+      }[type];
+      if (type === 'stt_push' && log.filter((e) => e.startsWith('stt_push')).length === abortOnPush) controller.abort();
+      queueMicrotask(() => this.onmessage({ data: { type: 'result', id, value } }));
+    }
+    terminate() {}
+  };
+  const { GraphonSTT } = await import('../index.js');
+  const stt = await GraphonSTT.load({ model: GRAPHLET });
+  const words = await stt.transcribe(new Float32Array(10), { sampleRate: 4 });
+  assert.deepEqual(words.map((w) => w.text), ['w3', 'w4', 'w5', 'last']);
+  log.length = 0;
+  abortOnPush = 2;
+  const stopped = await stt.transcribe(new Float32Array(10), { sampleRate: 4, signal: controller.signal });
+  assert.equal(stopped.length, 2);
+  assert.deepEqual(log, ['stt_session', 'stt_push 4', 'stt_push 4', 'stt_close']);
 });

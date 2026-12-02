@@ -176,4 +176,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         Ok(())
     }
+
+    #[test]
+    fn weights_in_memory_load_as_the_same_file_does() -> Result<()> {
+        use xn::quantized::{GgmlDType, QStorage, QTensor, gguf_file};
+        let dir = std::env::temp_dir().join(format!("graphon-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let values: Vec<f32> = (0..64).map(|i| i as f32 / 7.0 - 3.0).collect();
+        let float = xn::Tensor::from_vec(values.clone(), (2, 32), &xn::CPU)?;
+        let st = dir.join("w.safetensors");
+        float.save_safetensors("w", &st)?;
+        let gguf = dir.join("w.gguf");
+        let stored = QTensor::new(QStorage::Cpu(Box::new(values.clone())), (2, 32))?;
+        let quantized = QTensor::quantize_f32(&values, float.shape(), GgmlDType::Q8_0)?;
+        let mut file = std::fs::File::create(&gguf).unwrap();
+        gguf_file::write(&mut file, &[], &[("w", &stored), ("q", &quantized)])?;
+        drop(file);
+        for path in [&st, &gguf] {
+            let from_file = weights(path, &xn::CPU)?;
+            let from_bytes = weights_from_bytes(std::fs::read(path).unwrap(), &xn::CPU)?;
+            let read = |vb: &xn::nn::var_builder::Path<xn::CpuDevice>, name| {
+                vb.tensor::<f32>(name, (2, 32))?.to_vec()
+            };
+            assert_eq!(read(&from_bytes, "w")?, read(&from_file, "w")?, "{}", path.display());
+            assert_eq!(read(&from_file, "w")?, values);
+            if path == &gguf {
+                assert_eq!(read(&from_bytes, "q")?, read(&from_file, "q")?);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        Ok(())
+    }
 }

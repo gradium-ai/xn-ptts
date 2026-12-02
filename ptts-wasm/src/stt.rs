@@ -48,12 +48,6 @@ impl Transcriber {
         (info.delay_steps * info.frame_size as u64) as f64 / info.sample_rate as f64
     }
 
-    /// The languages the export was made for; empty when it does not say.
-    pub fn languages(&self) -> Vec<String> {
-        let lang = self.inner.info().conditions.get("lang");
-        lang.map(|l| l.split(',').map(|l| l.trim().to_string()).collect()).unwrap_or_default()
-    }
-
     /// The windows of the end-of-turn heads, in seconds; empty for a model without them.
     pub fn inactivity_windows(&self) -> Vec<f32> {
         self.inner.info().vad_windows.clone()
@@ -96,11 +90,6 @@ impl TranscriberSession {
     /// last step; empty before the first step and for a model without end-of-turn heads.
     pub fn inactivity(&self) -> Vec<f32> {
         self.session.inactivity().iter().map(|&(_, p)| p).collect()
-    }
-
-    /// Seconds of audio pushed so far.
-    pub fn duration(&self) -> f64 {
-        self.session.duration_s()
     }
 }
 

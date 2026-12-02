@@ -37,7 +37,7 @@ impl Pieces {
     }
 
     /// The pieces of a `tokenizer.json` already read.
-    pub fn from_bytes(json: &[u8]) -> xn::Result<Self> {
+    pub(crate) fn from_bytes(json: &[u8]) -> xn::Result<Self> {
         let file: File = crate::config::parse_json(json, "tokenizer.json")?;
         Ok(Self { pieces: file.pieces })
     }

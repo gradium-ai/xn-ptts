@@ -42,15 +42,18 @@ export function parseHubModel(source) {
 }
 
 /**
- * A public repo's files at the commit `source` names: the set of their names, a URL for each
- * pinned to that commit, and `save` to keep the Hub's answer in the cache once the repo turned
- * out usable.
+ * The ModelSpec of a public Hugging Face repo, with every URL pinned to the commit the
+ * revision points at, so a cached download is never served after the repo changes.
  *
- * With `cache`, the Hub's answer is used when the Hub cannot be reached or fails (a 5xx or
- * 429), so a model whose files are cached still loads offline. A branch then means the commit
- * it pointed at when it was last looked up.
+ * With `cache`, the Hub's answer is kept beside the downloads, and used when the Hub cannot be
+ * reached or fails (a 5xx or 429), so a model whose files are cached still loads offline. A
+ * branch then means the commit it pointed at when it was last looked up.
+ *
+ * @param {string} source `hf://owner/name` or `hf://owner/name@revision`
+ * @param {{ cache?: boolean }} [options]
+ * @returns {Promise<import('./index.js').ModelSpec>}
  */
-async function lookUp(source, cache) {
+export async function resolveHubModel(source, { cache = true } = {}) {
   const { repo, revision } = parseHubModel(source);
   const api = `${HUB}/api/models/${repo}/revision/${encodeURIComponent(revision)}`;
   const store = cache ? await openCache() : null;
@@ -81,44 +84,26 @@ async function lookUp(source, cache) {
     );
   }
   if (!response.ok) throw new Error(`cannot look up ${source}: HTTP ${response.status}`);
-  return {
-    sha: info.sha,
-    files: new Set((info.siblings ?? []).map((s) => s.rfilename)),
-    url: (file) => `${HUB}/${repo}/resolve/${info.sha}/${file.split('/').map(encodeURIComponent).join('/')}`,
-    save: () => store?.put(api, new Response(JSON.stringify(info))).catch(() => {}),
+
+  const files = new Set((info.siblings ?? []).map((s) => s.rfilename));
+  const url = (file) =>
+    `${HUB}/${repo}/resolve/${info.sha}/${file.split('/').map(encodeURIComponent).join('/')}`;
+
+  // The weights per quant, from file stem `stem`: `model`, or a Graphon export's encoder, `gemimi`.
+  const weightsOf = (stem) => {
+    const weights = {};
+    for (const [quant, names] of Object.entries(WEIGHTS)) {
+      const found = names.map((name) => name.replace('model', stem)).find((name) => files.has(name));
+      if (found) weights[quant] = url(found);
+    }
+    return weights;
   };
-}
-
-/** The weights URL of each quant, the files tried in `WEIGHTS`'s order for file stem `stem`. */
-function weightsOf({ files, url }, stem = 'model') {
-  const weights = {};
-  for (const [quant, names] of Object.entries(WEIGHTS)) {
-    const found = names.map((name) => name.replace(/^model/, stem)).find((name) => files.has(name));
-    if (found) weights[quant] = url(found);
-  }
-  return weights;
-}
-
-/**
- * The ModelSpec of a public Hugging Face repo, with every URL pinned to the commit the
- * revision points at, so a cached download is never served after the repo changes.
- *
- * With `cache`, the Hub's answer is kept beside the downloads, and used when the Hub cannot be
- * reached or fails (a 5xx or 429), so a model whose files are cached still loads offline. A
- * branch then means the commit it pointed at when it was last looked up.
- *
- * @param {string} source `hf://owner/name` or `hf://owner/name@revision`
- * @param {{ cache?: boolean }} [options]
- * @returns {Promise<import('./index.js').ModelSpec>}
- */
-export async function resolveHubModel(source, { cache = true } = {}) {
-  const repo = await lookUp(source, cache);
-  const { files, url } = repo;
-  const weights = weightsOf(repo);
+  const weights = weightsOf('model');
+  const encoder = weightsOf('gemimi');
   const missing = ['config.json', 'tokenizer.json'].filter((name) => !files.has(name));
   if (!weights.q8) missing.push(`weights (${WEIGHTS.q8.join(' or ')})`);
   if (missing.length > 0) {
-    throw new Error(`${source} at ${repo.sha} has no ${missing.join(', ')}`);
+    throw new Error(`${source} at ${info.sha} has no ${missing.join(', ')}`);
   }
 
   const voiceFiles = new Map();
@@ -132,44 +117,17 @@ export async function resolveHubModel(source, { cache = true } = {}) {
   if (!voiceFiles.has('default') && files.has(DEFAULT_VOICE_FILE)) {
     voiceFiles.set('default', DEFAULT_VOICE_FILE);
   }
-  await repo.save();
+  await store?.put(api, new Response(JSON.stringify(info))).catch(() => {});
 
   const names = [...voiceFiles.keys()].sort();
   // As the native `default_voice`: `default` if there is one, else the first by name.
   const defaultVoice = voiceFiles.has('default') ? 'default' : names[0];
   return {
     weights,
+    ...(encoder.q8 ? { encoder } : {}),
     tokenizer: url('tokenizer.json'),
     config: url('config.json'),
     voices: Object.fromEntries(names.map((name) => [name, url(voiceFiles.get(name))])),
     ...(defaultVoice ? { defaultVoice } : {}),
-  };
-}
-
-/**
- * The SpeechModelSpec of a public Hugging Face repo holding a Graphon or Graphlet export, with
- * every URL pinned to the commit the revision points at, as `resolveHubModel` does for Phonon.
- * The encoder's weights (`gemimi`) are only there for a Graphon export.
- *
- * @param {string} source `hf://owner/name` or `hf://owner/name@revision`
- * @param {{ cache?: boolean }} [options]
- * @returns {Promise<import('./index.js').SpeechModelSpec>}
- */
-export async function resolveHubSpeechModel(source, { cache = true } = {}) {
-  const repo = await lookUp(source, cache);
-  const { files, url } = repo;
-  const weights = weightsOf(repo);
-  const encoder = weightsOf(repo, 'gemimi');
-  const missing = ['config.json', 'tokenizer.json'].filter((name) => !files.has(name));
-  if (!weights.q8) missing.push(`weights (${WEIGHTS.q8.join(' or ')})`);
-  if (missing.length > 0) {
-    throw new Error(`${source} at ${repo.sha} has no ${missing.join(', ')}`);
-  }
-  await repo.save();
-  return {
-    weights,
-    ...(encoder.q8 ? { encoder } : {}),
-    tokenizer: url('tokenizer.json'),
-    config: url('config.json'),
   };
 }

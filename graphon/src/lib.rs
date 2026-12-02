@@ -49,7 +49,7 @@ impl Arch {
     }
 
     /// Tell the two apart by the contents of a `config.json`.
-    pub fn from_config(json: &[u8]) -> Result<Self> {
+    pub(crate) fn from_config(json: &[u8]) -> Result<Self> {
         Self::of(&config::parse_json(json, "config.json")?)
     }
 

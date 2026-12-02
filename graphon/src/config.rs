@@ -37,7 +37,7 @@ impl Config {
     }
 
     /// The config of a `config.json` already read.
-    pub fn from_bytes(json: &[u8]) -> xn::Result<Self> {
+    pub(crate) fn from_bytes(json: &[u8]) -> xn::Result<Self> {
         parse_json(json, "config.json")
     }
 

@@ -157,9 +157,9 @@ for (const word of await session.push(pcm)) show(word.text);
 if (session.turnEnded()) for (const word of await session.flush()) show(word.text);
 ```
 
-Words come `stt.delay` seconds behind the audio, and the last ones of a turn at a `flush`, after which the session carries on. `turnEnded()` reads the export's end-of-turn heads: `session.inactivity` holds, after each push, the probability that the speaker stays silent for each of `stt.inactivityWindows`, and a turn has likely ended when the longest window's passes one half. An export without those heads reports none, so flush when your app decides the turn is over. Any number of sessions can run on one model; `close()` frees one.
+Words come `stt.delay` seconds behind the audio, and the last ones of a turn at a `flush`, after which the session carries on. `turnEnded()` reads the export's end-of-turn heads; without them it is always false, so flush when your app decides the turn is over. `close()` frees a session.
 
-`quant: 'q8'`, the default, quantizes float weights at load, or reads them from `model.q8.gguf`. A Hub repo's files are picked as the native frontends pick them: `config.json`, `tokenizer.json`, `model.q8.gguf` or `model.safetensors`, and for a Graphon export `gemimi.q8.gguf` or `gemimi.safetensors`. The weights are loaded into the module's memory, so a page needs about twice the model's size while it loads.
+`quant: 'q8'`, the default, reads `model.q8.gguf` or quantizes float weights at load. The weights load into the worker's wasm memory, which never shrinks: the peak of loading, about twice the model's size, stays reserved until `dispose()`.
 
 ## How it runs
 

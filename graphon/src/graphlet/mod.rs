@@ -51,7 +51,7 @@ impl Config {
     }
 
     /// The config of a `config.json` already read.
-    pub fn from_bytes(json: &[u8]) -> Result<Self> {
+    pub(crate) fn from_bytes(json: &[u8]) -> Result<Self> {
         crate::config::parse_json(json, "config.json")
     }
 

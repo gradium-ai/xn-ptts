@@ -27,6 +27,7 @@
     "fetch.js",
     "hub.js",
     "stt.js",
+    "client.js",
     "wav.js",
     "threads.js",
     "device.js",

@@ -465,7 +465,7 @@ async function handleSttInit(id, options) {
   const { model: spec, quant } = options;
   const progress = (file) => (p) => post({ type: 'progress', id, file, ...p });
   // The module first, so a browser that cannot compile it finds out before the download.
-  const { wasm, threads, reason } = await loadWasm(options);
+  const { wasm, threads } = await loadWasm(options);
   const config = await download(spec.config, progress('config'));
   // A Graphon export needs its encoder's file too: said before the big downloads.
   if ('trunk' in parseConfig(config.bytes) && !spec.encoder?.[quant]) {
@@ -481,11 +481,8 @@ async function handleSttInit(id, options) {
   return {
     sampleRate: stt.sample_rate(),
     delay: stt.delay(),
-    languages: stt.languages(),
     inactivityWindows: [...stt.inactivity_windows()],
-    features: wasm.cpu_features(),
     threads,
-    threadsReason: reason,
   };
 }
 
@@ -497,24 +494,6 @@ function session(id) {
 
 /** What a push or a flush gives the page: the words, and the end-of-turn values after them. */
 const heard = (s, words) => ({ words, inactivity: [...s.inactivity()] });
-
-/** A whole recording through a session of its own, a second at a time between yields. */
-async function handleSttTranscribe(id, { pcm, sampleRate }) {
-  const s = stt.session(sampleRate);
-  const words = [];
-  try {
-    for (let at = 0; at < pcm.length; at += sampleRate) {
-      if (cancelled.has(id)) return { words, cancelled: true };
-      words.push(...s.push(pcm.subarray(at, at + sampleRate)));
-      await yieldToEventLoop();
-    }
-    words.push(...s.flush());
-    return { words, cancelled: false };
-  } finally {
-    s.free();
-    cancelled.delete(id);
-  }
-}
 
 async function handleStt(id, data) {
   if (data.type === 'stt_init') return handleSttInit(id, data.options);
@@ -537,8 +516,6 @@ async function handleStt(id, data) {
       sessions.get(data.session)?.free();
       sessions.delete(data.session);
       return undefined;
-    case 'stt_transcribe':
-      return handleSttTranscribe(id, data);
     default:
       throw new Error(`unknown message type '${data.type}'`);
   }
