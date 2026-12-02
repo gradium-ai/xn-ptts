@@ -44,6 +44,20 @@ pub struct ModelInfo {
     pub conditions: HashMap<String, String>,
 }
 
+impl ModelInfo {
+    /// The languages the export was made for, from its `lang` condition, which can list several;
+    /// empty when it does not say.
+    pub fn languages(&self) -> Vec<String> {
+        let lang = self.conditions.get("lang");
+        lang.map(|l| l.split(',').map(|l| l.trim().to_string()).collect()).unwrap_or_default()
+    }
+
+    /// Seconds the text runs behind the audio.
+    pub fn delay_s(&self) -> f64 {
+        (self.delay_steps * self.frame_size as u64) as f64 / self.sample_rate as f64
+    }
+}
+
 /// What one model step gives.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepOut {
@@ -540,6 +554,24 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_info_gives_languages_and_delay() {
+        let mut info = ModelInfo {
+            sample_rate: 24000,
+            frame_size: 1920,
+            delay_steps: 10,
+            flush_steps: 12,
+            vad_windows: vec![],
+            padding_id: 3,
+            end_of_padding_id: 0,
+            conditions: HashMap::from([("lang".to_string(), "en, fr".to_string())]),
+        };
+        assert_eq!(info.languages(), ["en", "fr"]);
+        assert_eq!(info.delay_s(), 0.8);
+        info.conditions.clear();
+        assert!(info.languages().is_empty());
+    }
 
     #[cfg(not(feature = "audio"))]
     #[test]
