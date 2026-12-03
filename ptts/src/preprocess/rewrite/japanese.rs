@@ -3,8 +3,9 @@
 //! range "3-5" or "8〜10" "3から5", a version "2.0.3" "2 点 0 点 3", and a phone or order number
 //! "090-7946-0018" its digits in kana, each group joined by の.
 //!
-//! The digits stay where the model reads them well, before a counter; the separators go, since
-//! the model reads a slash, a colon, a dash or a wave dash between digits as noise.
+//! The digits stay before a counter, to be written in kanji at the end of the normalization;
+//! the separators go, since the model reads a slash, a colon, a dash or a wave dash between
+//! digits as noise.
 
 use super::{all_digits, numbers, split_suffix};
 use crate::preprocess::Lang;
@@ -352,18 +353,21 @@ mod tests {
         use crate::preprocess::{Rules, normalize_text};
         let ja = |text| normalize_text(text, Lang::Ja, Rules::DEFAULT);
         let cases = [
-            ("ご予約は2026/03/14の10:00です。", "ご 予 約 は 2026 年 3 月 14 日 の 10 時 で す 。"),
-            ("会議は09/23に変更", "会 議 は 9 月 23 日 に 変 更 。"),
-            ("席は1/4しか", "席 は 4 分 の 1 し か 。"),
-            ("1/2(火)に会議", "1 月 2 日 , 火 曜 日 , に 会 議 。"),
-            ("会議は1/7(火)です", "会 議 は 1 月 7 日 , 火 曜 日 , で す 。"),
-            ("8〜10時間", "8 か ら 10 時 間 。"),
-            ("8~10時間と~5", "8 か ら 10 時 間 と 約 5 。"),
+            (
+                "ご予約は2026/03/14の10:00です。",
+                "ご 予 約 は 二 千 二 十 六 年 三 月 十 四 日 の 十 時 で す 。",
+            ),
+            ("会議は09/23に変更", "会 議 は 九 月 二 十 三 日 に 変 更 。"),
+            ("席は1/4しか", "席 は 四 分 の 一 し か 。"),
+            ("1/2(火)に会議", "一 月 二 日 , 火 曜 日 , に 会 議 。"),
+            ("会議は1/7(火)です", "会 議 は 一 月 七 日 , 火 曜 日 , で す 。"),
+            ("8〜10時間", "八 か ら 十 時 間 。"),
+            ("8~10時間と~5", "八 か ら 十 時 間 と 約 五 。"),
             (
                 "講座は1月5日(月)に始まります。",
-                "講 座 は 1 月 5 日 , 月 曜 日 , に 始 ま り ま す 。",
+                "講 座 は 一 月 五 日 , 月 曜 日 , に 始 ま り ま す 。",
             ),
-            ("まずv2.4.1に", "ま ず v 2 点 4 点 1 に 。"),
+            ("まずv2.4.1に", "ま ず v 二 点 四 点 一 に 。"),
             (
                 "機種名はHP-V2-114です。",
                 "機 種 名 は エ イ チ ピ ー ブ イ に い ち い ち よ ん で す 。",
@@ -377,6 +381,18 @@ mod tests {
                 "海外からは+81 50-7946-0018に",
                 "海 外 か ら は プ ラ ス は ち い ち 、 ご ゼ ロ の な な き ゅ う よ ん ろ く の ゼ ロ ゼ ロ い ち は ち に 。",
             ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(ja(text), expected, "{text}");
+        }
+        // Numbers in kanji, units after a number as they are said.
+        let cases = [
+            ("1884年、18ホール", "千 八 百 八 十 四 年 、 十 八 ホ ー ル 。"),
+            ("時速160 km、90kg", "時 速 百 六 十 キ ロ 、 九 十 キ ロ 。"),
+            ("35 mmネガ、5 cm", "三 十 五 ミ リ ネ ガ 、 五 セ ン チ 。"),
+            ("約21.9キロメートル", "約 二 十 一 点 九 キ ロ メ ー ト ル 。"),
+            ("直径0.01ミリ", "直 径 零 点 零 一 ミ リ 。"),
+            ("A1GPとkmとABC123", "エ ー 一 ジ ー ピ ー と km と ABC123 。"),
         ];
         for (text, expected) in cases {
             assert_eq!(ja(text), expected, "{text}");

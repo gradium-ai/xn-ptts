@@ -4,7 +4,8 @@
 //! digits below a thousand (ten thousand in Japanese and Korean) on their own, with the
 //! agreement and the sound changes of the language, and lose their place above that. Hindi is
 //! the exception: its model reads round numbers in English ("500" as "five hundred"), so every
-//! number is spelled out in words there, years included.
+//! number is spelled out in words there, years included. Japanese writes the digits that are
+//! left in kanji at the end of the normalization, after these rules.
 
 use super::{all_digits, split_suffix, suffix};
 use crate::preprocess::Lang;

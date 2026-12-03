@@ -1088,6 +1088,8 @@ fn is_single_quote(c: char) -> bool {
 /// Then each word goes to the `rules`, and `@` and `+` are spelled out only in the words no rule
 /// claimed, since the email and phone rules read them.
 pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
+    let units = (lang == Lang::Ja && rules.has("numbers")).then(|| japanese_units(input)).flatten();
+    let input = units.as_deref().unwrap_or(input);
     let mut res = StringAppender::new();
     let mut chars = input.chars().peekable();
     let mut prev = None;
@@ -1308,7 +1310,115 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
     let text = res.into_string();
     let text = rewrite::rewrite_text(&text, lang, rules, |w| spell_symbols(w, lang, rules));
     let text = strip_closing_quote(&text);
-    if lang == Lang::Ja { space_chars(text) } else { text.to_string() }
+    match lang {
+        Lang::Ja if rules.has("numbers") => space_chars(&kanji_numbers(text)),
+        Lang::Ja => space_chars(text),
+        _ => text.to_string(),
+    }
+}
+
+/// Japanese units after a number read as they are said: "160 km" and "90kg" as キロ, "35 mm" as
+/// ミリ, "5 cm" as センチ. The unit written out in katakana, キロメートル, stays as written, and so
+/// does a unit with a power, "mm2".
+fn japanese_units(text: &str) -> Option<String> {
+    const UNITS: &[(&str, &str)] =
+        &[("km", "キロ"), ("kg", "キロ"), ("mm", "ミリ"), ("cm", "センチ")];
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after_digit = out.trim_end_matches(' ').ends_with(|c: char| c.is_ascii_digit());
+        let unit = UNITS.iter().find(|(u, _)| {
+            rest.strip_prefix(u)
+                .is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        });
+        match unit {
+            Some((u, read)) if after_digit && !out.ends_with(|c: char| c.is_ascii_alphabetic()) => {
+                out.truncate(out.trim_end_matches(' ').len());
+                out.push_str(read);
+                rest = &rest[u.len()..];
+                changed = true;
+            }
+            _ => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Japanese numbers in kanji, "1884年" as "千八百八十四年", "123万4567" as "百二十三万四千五百六十七":
+/// the model reads some digits wrong, an 8 most of all, and kanji numerals right. A run of
+/// digits next to a Latin letter, after a number sign, inside a decimal or grouped number the
+/// rules left as written, or with a leading zero stays as it is.
+fn kanji_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let end = i + chars[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let run: String = chars[i..end].iter().collect();
+        let joined = |at: Option<usize>, next: Option<usize>| {
+            at.and_then(|k| chars.get(k)).is_some_and(|&c| {
+                c.is_ascii_alphabetic()
+                    || (matches!(c, '.' | ',')
+                        && next.and_then(|k| chars.get(k)).is_some_and(char::is_ascii_digit))
+            })
+        };
+        let kept = joined(i.checked_sub(1), i.checked_sub(2))
+            || chars[..i].iter().rev().find(|c| **c != ' ') == Some(&'#')
+            || joined(Some(end), Some(end + 1))
+            || (run.len() > 1 && run.starts_with('0'));
+        match run.parse::<u64>().ok().filter(|n| !kept && *n < 10_000_000_000_000_000) {
+            Some(n) => out.push_str(&kanji(n)),
+            None => out.push_str(&run),
+        }
+        i = end;
+    }
+    out
+}
+
+/// `n` in kanji numerals, below ten thousand trillion: "千八百八十四", "百二十三万四千五百六十七".
+fn kanji(n: u64) -> String {
+    const DIGITS: [&str; 10] = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    let below_10000 = |mut n: u64| {
+        let mut s = String::new();
+        for (value, unit) in [(1000, "千"), (100, "百"), (10, "十")] {
+            let q = n / value;
+            n %= value;
+            if q > 1 {
+                s.push_str(DIGITS[q as usize]);
+            }
+            if q > 0 {
+                s.push_str(unit);
+            }
+        }
+        if n > 0 {
+            s.push_str(DIGITS[n as usize]);
+        }
+        s
+    };
+    if n == 0 {
+        return DIGITS[0].to_string();
+    }
+    let mut s = String::new();
+    let mut n = n;
+    for (value, unit) in [(1_000_000_000_000, "兆"), (100_000_000, "億"), (10_000, "万")] {
+        let q = n / value;
+        n %= value;
+        if q > 0 {
+            s.push_str(&below_10000(q));
+            s.push_str(unit);
+        }
+    }
+    s.push_str(&below_10000(n));
+    s
 }
 
 /// The topic particle Korean reads `=` as, 은 after a syllable ending on a consonant and 는 after
@@ -1521,11 +1631,11 @@ mod tests {
         }
         assert_eq!(
             normalize_text("1+1=2", Lang::Ja, Rules::DEFAULT),
-            "1 プ ラ ス 1 イ コ ー ル 2 。"
+            "一 プ ラ ス 一 イ コ ー ル 二 。"
         );
         assert_eq!(
             normalize_text("★★★★☆ α", Lang::Ja, Rules::DEFAULT),
-            "5 つ 星 の う ち 4 つ ア ル フ ァ 。"
+            "五 つ 星 の う ち 四 つ ア ル フ ァ 。"
         );
         for &lang in Lang::ALL {
             for c in "×÷≤≥≠≈√∞∑‰".chars() {
@@ -1646,8 +1756,12 @@ mod tests {
             (Lang::Ar, "السعر 50 ر.س فقط.", "السعر 50 ريال فقط."),
             (Lang::Ar, "تأسست عام 2024م.", "تأسست عام 2024."),
             (Lang::Ar, "عدد السكان 1,234,567 نسمة.", "عدد السكان مليون 234 ألف 567 نسمة."),
-            (Lang::Ja, "予算は1,234,567円です。", "予 算 は 123 万 4567 円 で す 。"),
-            (Lang::Ja, "人口は12345人です。", "人 口 は 1 万 2345 人 で す 。"),
+            (
+                Lang::Ja,
+                "予算は1,234,567円です。",
+                "予 算 は 百 二 十 三 万 四 千 五 百 六 十 七 円 で す 。",
+            ),
+            (Lang::Ja, "人口は12345人です。", "人 口 は 一 万 二 千 三 百 四 十 五 人 で す 。"),
             (Lang::Ko, "예산은 1234567원입니다.", "예산은 123만 4567 원입니다."),
             (Lang::Ko, "기온은 -12°C입니다.", "기온은 영하 12 도 입니다."),
             (Lang::Ko, "인구는 70449명입니다.", "인구는 7만 449명입니다."),
@@ -1668,9 +1782,9 @@ mod tests {
     #[test]
     fn japanese_is_spaced_by_character() {
         let ja = |text| normalize_text(text, Lang::Ja, Rules::DEFAULT);
-        assert_eq!(ja("公文中学校2年のABC123です"), "公 文 中 学 校 2 年 の ABC123 で す 。");
+        assert_eq!(ja("公文中学校2年のABC123です"), "公 文 中 学 校 二 年 の ABC123 で す 。");
         assert_eq!(ja("「はい」と言った。次は?"), "「 は い 」 と 言 っ た 。 次 は ?");
-        assert_eq!(ja("公 文 中 学 校 2 年 。"), "公 文 中 学 校 2 年 。");
+        assert_eq!(ja("公 文 中 学 校 2 年 。"), "公 文 中 学 校 二 年 。");
         assert_eq!(ja("Hello world"), "Hello world 。");
         assert_eq!(ja(""), "");
     }
