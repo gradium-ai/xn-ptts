@@ -81,6 +81,9 @@ pub(super) fn is_identifier(body: &str, lang: Lang) -> bool {
 
 fn range(body: &str, lang: Lang) -> Option<String> {
     let (from, to) = body.split_once('-')?;
+    if let Some(range) = decimal_range(from, to, lang) {
+        return Some(range);
+    }
     // German ranges start from a single digit too: "8-10 Stunden", "0-2 Jahren".
     let shortest = if lang == Lang::De { 1 } else { 2 };
     let small = |s: &str| {
@@ -103,7 +106,37 @@ fn range(body: &str, lang: Lang) -> Option<String> {
     if !ok {
         return None;
     }
-    let word = match lang {
+    Some(format!("{from} {} {to}", range_word(lang)?))
+}
+
+/// A range with a decimal at either end, "4,2-3,9 milioni" or "1-2.5 kg", each end read as the
+/// number it is. Such a range can run downwards, "4.2-3.9 million years ago".
+fn decimal_range(from: &str, to: &str, lang: Lang) -> Option<String> {
+    let point = match lang {
+        Lang::En | Lang::Ar | Lang::Hi | Lang::Ja | Lang::Ko => '.',
+        _ => ',',
+    };
+    let number = |s: &str| {
+        let (int, decimals) = s.split_once(point).unwrap_or((s, "0"));
+        (1..=3).contains(&int.len())
+            && all_digits(int)
+            && (int.len() == 1 || !int.starts_with('0'))
+            && decimals.len() <= 3
+            && all_digits(decimals)
+    };
+    if !(from.contains(point) || to.contains(point)) || !number(from) || !number(to) {
+        return None;
+    }
+    // Finnish, which has no word to put between, reads the dash as a pause; a hyphen would be
+    // "miinus".
+    let word = if lang == Lang::Fi { "–" } else { range_word(lang)? };
+    let read = |s: &str| number_words(s, lang).map_or_else(|| s.to_string(), |(words, _)| words);
+    Some(format!("{} {word} {}", read(from), read(to)))
+}
+
+/// The word read between the ends of a range, "20 to 25".
+fn range_word(lang: Lang) -> Option<&'static str> {
+    Some(match lang {
         Lang::En => "to",
         Lang::Fr => "à",
         Lang::De => "bis",
@@ -117,8 +150,7 @@ fn range(body: &str, lang: Lang) -> Option<String> {
         Lang::Pl => "do",
         // Finnish reads a range in two cases or with a pause: nothing to put between.
         _ => return None,
-    };
-    Some(format!("{from} {word} {to}"))
+    })
 }
 
 pub(super) fn spell(s: &str, lang: Lang) -> String {
@@ -723,6 +755,13 @@ mod tests {
             (Lang::Pl, "5000000,5", Some("5 milionów przecinek 5")),
             (Lang::Pl, "2,5", Some("2 przecinek 5")),
             (Lang::Pl, "20-25", Some("20 do 25")),
+            // Decimal ranges, which may run downwards; Finnish reads a pause between.
+            (Lang::It, "4,2-3,9", Some("4 virgola 2 a 3 virgola 9")),
+            (Lang::Sv, "1-2,5", Some("1 till 2 komma 5")),
+            (Lang::Pl, "1,5-2", Some("1 przecinek 5 do 2")),
+            (Lang::Fi, "4,2-3,9", Some("4 pilkku 2 – 3 pilkku 9")),
+            (Lang::Ar, "4.2-3.9", Some("4 فاصلة 2 إلى 3 فاصلة 9")),
+            (Lang::It, "4.2-3.9", None),
             // Identifiers: a plain run of seven or more digits, digit by digit.
             (
                 Lang::Fi,
@@ -792,6 +831,9 @@ mod tests {
             ("12:30", None),
             ("10-15", Some("10 to 15")),
             ("1445-1450", Some("1445 to 1450")),
+            ("4.2-3.9", Some("4 point 2 to 3 point 9")),
+            ("1-2.5", Some("1 to 2 point 5")),
+            ("1.2.3-4", None),
             ("2024-25", Some("2024 to 25")),
             ("1999-1998", None),
             ("3.5%", None),

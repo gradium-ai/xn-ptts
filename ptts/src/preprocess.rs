@@ -476,6 +476,57 @@ impl Lang {
         }
     }
 
+    /// Whether `word`, in lower case, names a month, in the languages that write the first of
+    /// the month as an ordinal.
+    fn month(self, word: &str) -> bool {
+        let months: [&str; 12] = match self {
+            Lang::It => [
+                "gennaio",
+                "febbraio",
+                "marzo",
+                "aprile",
+                "maggio",
+                "giugno",
+                "luglio",
+                "agosto",
+                "settembre",
+                "ottobre",
+                "novembre",
+                "dicembre",
+            ],
+            Lang::Es => [
+                "enero",
+                "febrero",
+                "marzo",
+                "abril",
+                "mayo",
+                "junio",
+                "julio",
+                "agosto",
+                "septiembre",
+                "octubre",
+                "noviembre",
+                "diciembre",
+            ],
+            Lang::Pt => [
+                "janeiro",
+                "fevereiro",
+                "março",
+                "abril",
+                "maio",
+                "junho",
+                "julho",
+                "agosto",
+                "setembro",
+                "outubro",
+                "novembro",
+                "dezembro",
+            ],
+            _ => return false,
+        };
+        months.contains(&word) || (self == Lang::Es && word == "setiembre")
+    }
+
     /// The spoken form of `c`, one of `×`, `÷`, `≤`, `≥`, `≠`, `≈`, `√`, `∞`, `∑` and `‰`: each
     /// language's row below reads them in that order.
     fn symbol(self, c: char) -> Option<&'static str> {
@@ -1000,6 +1051,21 @@ impl StringAppender {
         any
     }
 
+    /// Whether the text ends with a decimal of a few digits, "4,2" or, in the languages that
+    /// mark decimals with a dot, "4.2", which may start a range.
+    fn ends_with_short_decimal(&self, lang: Lang) -> bool {
+        let point = match lang {
+            Lang::En | Lang::Ar | Lang::Hi | Lang::Ja | Lang::Ko => '.',
+            _ => ',',
+        };
+        let word: Vec<char> =
+            self.buffer.iter().rev().take_while(|c| !c.is_whitespace()).copied().collect();
+        let Some(point) = word.iter().position(|c| *c == point) else { return false };
+        (1..=3).contains(&point)
+            && (1..=3).contains(&(word.len() - point - 1))
+            && word.iter().enumerate().all(|(i, c)| i == point || c.is_ascii_digit())
+    }
+
     /// Turn the minus of the number the text ends with into Korean "영하", below zero.
     fn minus_to_below_zero(&mut self) {
         let b = &self.buffer;
@@ -1261,14 +1327,10 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
                     res.push_spoken(word);
                 }
             }
-            // Italian writes ordinals with the degree sign as often as with º: "il 1° reggimento",
-            // "la 3° volta". After an article and before a word, it is the ordinal.
-            '°' | 'º'
-                if lang == Lang::It
-                    && chars.clone().find(|c| *c != ' ').is_some_and(char::is_lowercase)
-                    && italian_ordinal(&res.buffer).is_some() =>
-            {
-                if let Some((digits, word)) = italian_ordinal(&res.buffer) {
+            // Ordinals in Italian, Spanish and Portuguese, written with º and ª or, as often,
+            // with the degree sign: "il 1° reggimento", "la 1ª vez", "o 2º lugar".
+            '°' | 'º' | 'ª' if ordinal(lang, &res.buffer, c, chars.clone()).is_some() => {
+                if let Some((digits, word)) = ordinal(lang, &res.buffer, c, chars.clone()) {
                     res.buffer.truncate(res.buffer.len() - digits);
                     res.push_str(&word);
                 }
@@ -1376,7 +1438,7 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
                 res.push_spoken(lang.star())
             }
             // An en dash between two numbers is a range, which the numbers rule reads.
-            '–' if res.ends_with_plain_number()
+            '–' if (res.ends_with_plain_number() || res.ends_with_short_decimal(lang))
                 && chars.peek().is_some_and(char::is_ascii_digit) =>
             {
                 res.push('-')
@@ -1705,26 +1767,103 @@ fn space_chars(text: &str) -> String {
     out
 }
 
-/// The Italian ordinal of the number `text` ends with, one to ten after an article, agreeing
-/// with it, and how many digits it replaces: "il 1" gives "primo", "la 3" "terza", "le 2"
-/// "seconde".
-fn italian_ordinal(text: &[char]) -> Option<(usize, String)> {
-    let digits = text.iter().rev().take_while(|c| c.is_ascii_digit()).count();
-    let n: usize = text[text.len() - digits..].iter().collect::<String>().parse().ok()?;
-    let before: String = text[..text.len() - digits].iter().collect();
-    let article = before.strip_suffix(' ').unwrap_or(&before).rsplit(' ').next()?.to_lowercase();
-    let ending = match article.as_str() {
-        "il" | "lo" | "l'" | "al" | "del" | "nel" | "dal" | "sul" | "allo" | "dello" | "nello"
-        | "dallo" | "sullo" | "un" | "uno" => "o",
-        "la" | "alla" | "della" | "nella" | "dalla" | "sulla" | "una" => "a",
-        "i" | "gli" | "ai" | "dei" | "nei" | "dai" | "sui" | "agli" | "degli" | "negli" => "i",
-        "le" | "alle" | "delle" | "nelle" | "dalle" | "sulle" => "e",
+/// The ordinal of the number `text` ends with, one to ten, which the sign `sign` after it marks
+/// in Italian, Spanish and Portuguese, and how many characters it replaces. `ª` is always the
+/// feminine ordinal. `º` and `°`, which is often written for it, are the ordinal only after an
+/// article and before a word ("il 1° reggimento", "las 3º plazas"), the article giving its
+/// gender and number, or on the first of a month ("1° maggio", "1º de mayo"); elsewhere they
+/// are degrees. Spanish shortens "primero" and "tercero" before a noun: "el 1º puesto" is "el
+/// primer puesto", "el 1º de mayo" "el primero de mayo".
+fn ordinal(
+    lang: Lang,
+    text: &[char],
+    sign: char,
+    after: impl Iterator<Item = char>,
+) -> Option<(usize, String)> {
+    const STEMS: [[&str; 10]; 3] = [
+        ["prim", "second", "terz", "quart", "quint", "sest", "settim", "ottav", "non", "decim"],
+        [
+            "primer", "segund", "tercer", "cuart", "quint", "sext", "séptim", "octav", "noven",
+            "décim",
+        ],
+        [
+            "primeir", "segund", "terceir", "quart", "quint", "sext", "sétim", "oitav", "non",
+            "décim",
+        ],
+    ];
+    let stems = match lang {
+        Lang::It => &STEMS[0],
+        Lang::Es => &STEMS[1],
+        Lang::Pt => &STEMS[2],
         _ => return None,
     };
-    const STEMS: [&str; 10] =
-        ["prim", "second", "terz", "quart", "quint", "sest", "settim", "ottav", "non", "decim"];
-    let stem = STEMS.get(n.checked_sub(1)?)?;
-    Some((digits, format!("{stem}{ending}")))
+    // "1.º", as Spanish and Portuguese spell it.
+    let dot = usize::from(sign != '°' && lang != Lang::It && text.last() == Some(&'.'));
+    let text = &text[..text.len() - dot];
+    let digits = text.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    let n: usize = text[text.len() - digits..].iter().collect::<String>().parse().ok()?;
+    let stem = stems.get(n.checked_sub(1)?)?;
+    let before: String = text[..text.len() - digits].iter().collect();
+    if before.ends_with(|c: char| !c.is_whitespace()) && !before.ends_with('\'') {
+        return None;
+    }
+    let article = before.strip_suffix(' ').unwrap_or(&before).rsplit(' ').next()?.to_lowercase();
+    let after: String = after.take(32).collect();
+    // "1ºs", a plural mark glued to the sign: left as written.
+    if after.starts_with(char::is_alphabetic) && sign != '°' {
+        return None;
+    }
+    let mut words = after.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
+    let next = after.trim_start().starts_with(char::is_alphabetic).then(|| words.next()).flatten();
+    let month = |w: Option<&str>| w.is_some_and(|w| lang.month(&w.to_lowercase()));
+    let first_of_month = n == 1
+        && sign != 'ª'
+        && match lang {
+            Lang::It => month(next),
+            _ => next == Some("de") && month(words.next()),
+        };
+    // Masculine or feminine, singular or plural.
+    let (feminine, plural) = match (lang, article.as_str()) {
+        (
+            Lang::It,
+            "il" | "lo" | "l'" | "al" | "del" | "nel" | "dal" | "sul" | "allo" | "dello",
+        )
+        | (Lang::It, "nello" | "dallo" | "sullo" | "un" | "uno")
+        | (Lang::Es, "el" | "del" | "al" | "un")
+        | (Lang::Pt, "o" | "do" | "no" | "ao" | "pelo" | "um" | "dum" | "num") => (false, false),
+        (Lang::It, "la" | "alla" | "della" | "nella" | "dalla" | "sulla" | "una")
+        | (Lang::Es, "la" | "una")
+        | (Lang::Pt, "a" | "da" | "na" | "à" | "pela" | "uma" | "duma" | "numa") => (true, false),
+        (Lang::It, "i" | "gli" | "ai" | "dei" | "nei" | "dai" | "sui" | "agli" | "degli")
+        | (Lang::It, "negli")
+        | (Lang::Es, "los" | "unos")
+        | (Lang::Pt, "os" | "dos" | "nos" | "aos" | "pelos") => (false, true),
+        (Lang::It, "le" | "alle" | "delle" | "nelle" | "dalle" | "sulle")
+        | (Lang::Es, "las" | "unas")
+        | (Lang::Pt, "as" | "das" | "nas" | "às" | "pelas") => (true, true),
+        _ if sign == 'ª' => (true, false),
+        _ if first_of_month => (false, false),
+        _ => return None,
+    };
+    if sign != 'ª' && !first_of_month && !next.is_some_and(|w| w.starts_with(char::is_lowercase)) {
+        return None;
+    }
+    let ending = match (lang, feminine, plural) {
+        (_, false, false) => "o",
+        (_, true, false) => "a",
+        (Lang::It, false, true) => "i",
+        (Lang::It, true, true) => "e",
+        (_, false, true) => "os",
+        (_, true, true) => "as",
+    };
+    // Spanish "primer" and "tercer" before a noun, not before "de" or "y".
+    let short = lang == Lang::Es
+        && !feminine
+        && !plural
+        && matches!(n, 1 | 3)
+        && next.is_some_and(|w| !matches!(w, "de" | "del" | "y" | "e" | "o" | "u"));
+    let word = if short { stem.to_string() } else { format!("{stem}{ending}") };
+    Some((digits + dot, word))
 }
 
 /// How many characters a Latin gloss in brackets takes, its closing bracket included: letters,
@@ -2012,6 +2151,31 @@ mod tests {
                 Lang::It,
                 "il 1° e la 3° volta, a 45° rispetto",
                 "il primo e la terza volta, a 45 gradi rispetto",
+            ),
+            (
+                Lang::It,
+                "La 1ª volta, il 1° maggio, i 2° posti, 1º gennaio, a 4,2–3,9 metri.",
+                "La prima volta, il primo maggio, i secondi posti, primo gennaio, a 4 virgola 2 a 3 virgola 9 metri.",
+            ),
+            (
+                Lang::Es,
+                "El 1º puesto, el 1.º de mayo, la 3ª vez, los 2° lugares, 1° de enero, hace 1° y 30° de latitud.",
+                "El primer puesto, el primero de mayo, la tercera vez, los segundos lugares, primero de enero, hace 1 grado y 30 grados de latitud.",
+            ),
+            (
+                Lang::Pt,
+                "O 1º lugar, a 2ª vez, as 3° colocadas, 1º de maio, os 1ºs.",
+                "O primeiro lugar, a segunda vez, as terceiras colocadas, primeiro de maio, os 1ºs.",
+            ),
+            (
+                Lang::Sv,
+                "Från 4,2–3,9 miljoner år sedan.",
+                "Från 4 komma 2 till 3 komma 9 miljoner år sedan.",
+            ),
+            (
+                Lang::En,
+                "It took 4.2–3.9 million years.",
+                "It took 4 point 2 to 3 point 9 million years.",
             ),
             (Lang::Ar, "يسكن 1100 شخص فى المدينة.", "يسكن ألف و 100 شخص في المدينة."),
             (
