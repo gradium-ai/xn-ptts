@@ -52,6 +52,11 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
             _ => {}
         }
     }
+    if lang == Lang::No
+        && let Some(read) = standard(body)
+    {
+        return Some(format!("{read}{end}"));
+    }
     if let Some((words, suffix)) = number_words(word, lang) {
         return Some(format!("{words}{suffix}"));
     }
@@ -63,6 +68,29 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
         (words, "") => Some(format!("{words}{tail}")),
         _ => None,
     }
+}
+
+/// A Norwegian standard's number, "802.11n" or "802.11ac-standarden": the first part digit by
+/// digit, then "punkt" and the rest as written, "åtte null to punkt 11 n". Norwegian writes its
+/// decimals with a comma, so a point between digits with letters after them is a name, which the
+/// model otherwise loses its way in.
+fn standard(body: &str) -> Option<String> {
+    let (name, tail) = match body.split_once('-') {
+        Some((name, tail)) if tail.starts_with(|c: char| c.is_alphabetic()) => {
+            (name, &body[name.len()..])
+        }
+        Some(_) => return None,
+        None => (body, ""),
+    };
+    let (first, rest) = name.split_once('.')?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (second, letters) = rest.split_at(digits);
+    let fits = first.len() >= 3
+        && all_digits(first)
+        && (1..=2).contains(&second.len())
+        && (1..=2).contains(&letters.len())
+        && letters.bytes().all(|b| b.is_ascii_lowercase());
+    fits.then(|| format!("{} punkt {second} {letters}{tail}", spell(first, Lang::No)))
 }
 
 /// The languages whose readings follow the serving stack's, quirks included.
@@ -701,6 +729,13 @@ mod tests {
             (Lang::No, "2024-27", Some("2024 til 27")),
             (Lang::Ja, "3.10", Some("3 点 1 0")),
             (Lang::Ko, "2.75", None),
+            (Lang::No, "802.11n-standarden", Some("åtte null to punkt 11 n-standarden")),
+            (Lang::No, "802.11ac", Some("åtte null to punkt 11 ac")),
+            (Lang::No, "802.11n.", Some("åtte null to punkt 11 n.")),
+            // A decimal with a unit, a thousand and a plain dotted number are not standards.
+            (Lang::No, "2.4Ghz", None),
+            (Lang::No, "3.5mm", None),
+            (Lang::No, "802.11", None),
             (Lang::Ko, "12345.75", Some("1만 2345 점 7 5")),
             // Not claimed: a time, a word, a value past a trillion.
             (Lang::Fi, "10.30", None),
