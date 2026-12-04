@@ -58,7 +58,126 @@ const EN: &[(&str, &str)] = &[
     ("W/o", "Without"),
 ];
 
+/// Swedish abbreviations as Svenska Akademiens ordlista gives them, each with whether it can end
+/// a list and so a sentence, which keeps its point: "osv." is as often the end of a sentence as
+/// not, "t.ex." never is.
+const SV: &[(&str, &str, bool)] = &[
+    ("t.ex.", "till exempel", false),
+    ("bl.a.", "bland annat", false),
+    ("f.Kr.", "före Kristus", false),
+    ("e.Kr.", "efter Kristus", false),
+    ("f.v.t.", "före vår tideräkning", false),
+    ("e.v.t.", "efter vår tideräkning", false),
+    ("d.v.s.", "det vill säga", false),
+    ("dvs.", "det vill säga", false),
+    ("fr.o.m.", "från och med", false),
+    ("t.o.m.", "till och med", false),
+    ("p.g.a.", "på grund av", false),
+    ("pga.", "på grund av", false),
+    ("f.d.", "före detta", false),
+    ("ca.", "cirka", false),
+    ("ca", "cirka", false),
+    ("kl.", "klockan", false),
+    ("jfr", "jämför", false),
+    ("jfr.", "jämför", false),
+    ("resp.", "respektive", false),
+    ("m.m.", "med mera", true),
+    ("m.fl.", "med flera", true),
+    ("o.s.v.", "och så vidare", true),
+    ("osv.", "och så vidare", true),
+    ("etc.", "etcetera", true),
+];
+
+/// Norwegian Bokmål abbreviations as Bokmålsordboka gives them, as [`SV`].
+const NO: &[(&str, &str, bool)] = &[
+    ("f.eks.", "for eksempel", false),
+    ("bl.a.", "blant annet", false),
+    ("d.v.s.", "det vil si", false),
+    ("dvs.", "det vil si", false),
+    ("ca.", "cirka", false),
+    ("ca", "cirka", false),
+    ("f.Kr.", "før Kristus", false),
+    ("e.Kr.", "etter Kristus", false),
+    ("kl.", "klokka", false),
+    ("p.g.a.", "på grunn av", false),
+    ("pga.", "på grunn av", false),
+    ("evt.", "eventuelt", false),
+    ("inkl.", "inkludert", false),
+    ("ifm.", "i forbindelse med", false),
+    ("mht.", "med hensyn til", false),
+    ("iflg.", "ifølge", false),
+    ("jf.", "jamfør", false),
+    ("mill.", "millioner", false),
+    ("mrd.", "milliarder", false),
+    ("jr.", "junior", false),
+    ("f.o.m.", "fra og med", false),
+    ("t.o.m.", "til og med", false),
+    ("o.s.v.", "og så videre", true),
+    ("osv.", "og så videre", true),
+    ("o.l.", "og lignende", true),
+    ("m.m.", "med mer", true),
+    ("mv.", "med videre", true),
+    ("etc.", "etcetera", true),
+];
+
+/// The Swedish or Norwegian reading of `word`, a dotted abbreviation with any punctuation after
+/// it, capitalized as the abbreviation is: "T.ex.," becomes "Till exempel,".
+pub(super) fn nordic(word: &str, lang: Lang) -> Option<String> {
+    let table = match lang {
+        Lang::Sv => SV,
+        Lang::No => NO,
+        _ => return None,
+    };
+    let lower: String = {
+        let mut c = word.chars();
+        c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
+    };
+    // The character pass leaves one mark of ".," and the like, so the closing point may be gone.
+    let tail = |rest: &str, closed: bool| {
+        rest.chars().all(|c| ",;:!?)".contains(c)) && (closed || !rest.is_empty())
+    };
+    let (short, long, ends, rest) = table.iter().find_map(|&(short, long, ends)| {
+        let rest = match lower.strip_prefix(short) {
+            Some(rest) if tail(rest, true) => rest,
+            _ => lower.strip_prefix(short.strip_suffix('.')?).filter(|rest| tail(rest, false))?,
+        };
+        Some((short, long, ends, rest))
+    })?;
+    let capital = word.starts_with(char::is_uppercase) && !short.starts_with(char::is_uppercase);
+    let long = if capital {
+        let mut c = long.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    } else {
+        long.to_string()
+    };
+    let point = if ends && short.ends_with('.') && rest.is_empty() { "." } else { "" };
+    Some(format!("{long}{point}{rest}"))
+}
+
+/// Swedish "s.k.", "so-called", which agrees with the word it describes, as the article before
+/// it shows: "ett s.k. utmarksområde" is "så kallat", "en s.k. expert" "så kallad", and "de s.k.
+/// experterna" "så kallade".
+pub(super) fn so_called(prev: Option<&str>, word: &str, lang: Lang) -> Option<String> {
+    if lang != Lang::Sv {
+        return None;
+    }
+    let rest = word.strip_prefix("s.k.").or_else(|| word.strip_prefix("S.k."))?;
+    if !rest.chars().all(|c| ",;:!?)".contains(c)) {
+        return None;
+    }
+    let form = match prev.map(str::to_lowercase).as_deref() {
+        Some("ett") => "kallat",
+        Some("en") => "kallad",
+        _ => "kallade",
+    };
+    let so = if word.starts_with('S') { "Så" } else { "så" };
+    Some(format!("{so} {form}{rest}"))
+}
+
 pub(super) fn abbreviations(word: &str, lang: Lang) -> Option<String> {
+    if matches!(lang, Lang::Sv | Lang::No) {
+        return nordic(word, lang);
+    }
     if lang != Lang::En {
         return None;
     }
@@ -76,6 +195,9 @@ pub(super) fn ranks(words: &[&str], lang: Lang) -> Option<(String, usize)> {
     let (rank, suffix) = split_suffix(second);
     match (lang, *first, rank) {
         (Lang::En, "Lt", "Col") => Some((format!("Lieutenant Colonel{suffix}"), 2)),
+        // Italian has no "St." of its own: before a name it is the English or French "Saint",
+        // "St. Louis", "St. Moritz".
+        (Lang::It, "St.", _) if rank.starts_with(char::is_uppercase) => Some(("Saint".into(), 1)),
         _ => None,
     }
 }
@@ -103,6 +225,28 @@ mod tests {
             assert_eq!(abbreviations(input, Lang::En).as_deref(), expected, "{input:?}");
         }
         assert_eq!(abbreviations("Lt.", Lang::Fr), None);
+        let nordic_cases = [
+            (Lang::Sv, "t.ex.", Some("till exempel")),
+            (Lang::Sv, "T.ex.,", Some("Till exempel,")),
+            (Lang::Sv, "f.Kr.", Some("före Kristus")),
+            (Lang::Sv, "s.k.", None),
+            (Lang::Sv, "osv.", Some("och så vidare.")),
+            (Lang::Sv, "osv.,", Some("och så vidare,")),
+            (Lang::No, "f.eks.", Some("for eksempel")),
+            (Lang::No, "bl.a.", Some("blant annet")),
+            (Lang::No, "o.l.", Some("og lignende.")),
+            (Lang::No, "t.ex.", None),
+            (Lang::No, "f.Kr,", Some("før Kristus,")),
+            (Lang::Sv, "tex", None),
+            (Lang::Fi, "t.ex.", None),
+        ];
+        for (lang, input, expected) in nordic_cases {
+            assert_eq!(abbreviations(input, lang).as_deref(), expected, "{input:?}");
+        }
+        assert_eq!(so_called(Some("ett"), "s.k.", Lang::Sv).as_deref(), Some("så kallat"));
+        assert_eq!(so_called(Some("en"), "s.k.", Lang::Sv).as_deref(), Some("så kallad"));
+        assert_eq!(so_called(Some("de"), "s.k.,", Lang::Sv).as_deref(), Some("så kallade,"));
+        assert_eq!(so_called(Some("ett"), "s.k.", Lang::No), None);
         assert_eq!(ranks(&["Lt", "Col", "Vann"], Lang::En), Some(("Lieutenant Colonel".into(), 2)));
         assert_eq!(ranks(&["Lt", "Vann"], Lang::En), None);
     }
