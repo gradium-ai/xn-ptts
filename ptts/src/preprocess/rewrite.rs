@@ -112,8 +112,11 @@ impl std::str::FromStr for Rules {
 /// Rewrite `word` under `rules`, or `None` when no rule claims it.
 pub fn rewrite_word(word: &str, lang: Lang, rules: Rules) -> Option<String> {
     // Japanese and Korean join a number to the word around it, "12345人", "5,000원입니다": the
-    // rules read each run of digits inside such a word on its own.
-    if matches!(lang, Lang::Ja | Lang::Ko) && !word.is_ascii() {
+    // rules read each run of digits inside such a word on its own. A Korean percentage is such a
+    // word too, "2.5%", so that its decimal is read as one joined to a word is.
+    if matches!(lang, Lang::Ja | Lang::Ko)
+        && (!word.is_ascii() || (lang == Lang::Ko && word.contains('%')))
+    {
         let marked = (lang == Lang::Ja && rules.has("numbers")).then(|| japanese::marks(word));
         let marked = marked.flatten();
         let word = marked.as_deref().unwrap_or(word);
@@ -454,6 +457,10 @@ mod tests {
         assert_eq!(ko("12345명입니다.").as_deref(), Some("1만 2345명입니다."));
         assert_eq!(ko("5,000원입니다.").as_deref(), Some("5000 원입니다."));
         assert_eq!(ko("61%에서"), None);
+        assert_eq!(ko("65.4%로").as_deref(), Some("육십오 점 사%로"));
+        assert_eq!(ko("2.5%").as_deref(), Some("이 점 오%"));
+        assert_eq!(ko("50%"), None);
+        assert_eq!(ko("7.75kg나").as_deref(), Some("칠 점 칠오kg나"));
         assert_eq!(ko("₩5,000입니다.").as_deref(), Some("5000 원입니다."));
         assert_eq!(ko("12345").as_deref(), Some("1만 2345"));
         assert_eq!(ko("48213907입니다.").as_deref(), Some("사 팔 이 일 삼 구 공 칠 입니다."));
