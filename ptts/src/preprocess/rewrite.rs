@@ -333,12 +333,6 @@ pub(super) fn rewrite_text(
     let mut i = 0;
     while i < words.len() {
         let prev = out.last().map(String::as_str);
-        // A Korean event named by its date, "3.1운동", "5.18 민주화운동", is no decimal.
-        if lang == Lang::Ko && rules.has("numbers") && korean_event(words[i], words.get(i + 1)) {
-            out.push(unclaimed(words[i]));
-            i += 1;
-            continue;
-        }
         // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
         if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
             out.push(unclaimed(words[i]));
@@ -391,6 +385,12 @@ pub(super) fn rewrite_text(
         if let Some((rewritten, used)) = span {
             out.push(rewritten);
             i += used;
+            continue;
+        }
+        // A Korean event named by its date, "3.1운동", "5.18 민주화운동", is no decimal.
+        if lang == Lang::Ko && rules.has("numbers") && korean_event(words[i], words.get(i + 1)) {
+            out.push(unclaimed(words[i]));
+            i += 1;
             continue;
         }
         // A Japanese or Korean word a rule rewrote inside may still carry symbols to spell.
