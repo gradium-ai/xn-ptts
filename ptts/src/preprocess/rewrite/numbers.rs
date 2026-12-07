@@ -12,7 +12,8 @@ use crate::preprocess::Lang;
 
 /// Large numbers with their scale words: "1,234.56" becomes "1 thousand 234 point 56", and in
 /// French "1234,56" becomes "mille 234 virgule 56". Values under a thousand and years stay as
-/// digits, and a leading zero marks a code, not a quantity.
+/// digits, and a leading zero marks a code, not a quantity. Korean spells a decimal out in
+/// words, "65.4" as "육십오 점 사".
 pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
     let (body, end) = split_suffix(word);
     if body.len() >= 2 && body.starts_with('0') && all_digits(body) {
@@ -352,9 +353,15 @@ pub(super) fn number_words(word: &str, lang: Lang) -> Option<(String, &str)> {
     }
     // Japanese and Korean count in myriads, so their first scale word is at ten thousand.
     let small = if matches!(lang, Lang::Ja | Lang::Ko) { 10_000 } else { 1000 };
-    // The Korean model reads a small decimal as written ("4.2%"), better than spelled.
-    if lang == Lang::Ko && value < small && decimal.is_some() && !negative {
-        return None;
+    // Korean decimals are spelled out in Sino-Korean, "65.4" as "육십오 점 사": the models misread
+    // the digits after the point, most of all in a cloned voice.
+    if lang == Lang::Ko
+        && let Some(decimal) = decimal
+    {
+        let fraction: String =
+            decimal.bytes().map(|d| SINO_DIGITS[usize::from(d - b'0')]).collect();
+        let words = format!("{} 점 {fraction}", sino_korean(value));
+        return Some((if negative { format!("{} {words}", minus(lang)) } else { words }, suffix));
     }
     let mut words = if lang == Lang::Hi {
         hindi_words(value)
@@ -613,6 +620,42 @@ pub(super) fn hindi_words(value: i64) -> String {
     parts.join(" ")
 }
 
+/// The Sino-Korean digits, zero as a quantity's.
+const SINO_DIGITS: [&str; 10] = ["영", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구"];
+
+/// `value`, under a trillion, in Sino-Korean words: "육십오", "천이백삼십사", "만 이천삼백사십오",
+/// "일억 이천만". A one is left out before 십, 백, 천 and a first 만, as it is said.
+fn sino_korean(value: i64) -> String {
+    let group = |n: i64| -> String {
+        let mut out = String::new();
+        for (unit, word) in [(1000, "천"), (100, "백"), (10, "십"), (1, "")] {
+            let digit = (n / unit % 10) as usize;
+            if digit > 1 || (digit == 1 && unit == 1) {
+                out.push_str(SINO_DIGITS[digit]);
+            }
+            if digit > 0 {
+                out.push_str(word);
+            }
+        }
+        out
+    };
+    if value == 0 {
+        return SINO_DIGITS[0].to_string();
+    }
+    let mut parts = Vec::new();
+    for (div, word) in [(100_000_000, "억"), (10_000, "만")] {
+        match value / div % 10_000 {
+            0 => {}
+            1 if word == "만" && value < 100_000_000 => parts.push(word.to_string()),
+            n => parts.push(format!("{}{word}", group(n))),
+        }
+    }
+    if value % 10_000 != 0 {
+        parts.push(group(value % 10_000));
+    }
+    parts.join(" ")
+}
+
 /// Groups of ten thousand, as Japanese and Korean count: "123万4567", "1억 2345만 6789". Korean
 /// spaces the groups, as its spelling rules have it.
 fn myriads(value: i64, lang: Lang) -> String {
@@ -780,8 +823,15 @@ mod tests {
             (Lang::No, "2026-77", None),
             (Lang::No, "2024-27", Some("2024 til 27")),
             (Lang::Ja, "3.10", Some("3 点 1 0")),
-            (Lang::Ko, "2.75", None),
-            (Lang::Ko, "12345.75", Some("1만 2345 점 7 5")),
+            (Lang::Ko, "2.75", Some("이 점 칠오")),
+            (Lang::Ko, "65.4", Some("육십오 점 사")),
+            (Lang::Ko, "4.0", Some("사 점 영")),
+            (Lang::Ko, "0.5", Some("영 점 오")),
+            (Lang::Ko, "-3.5", Some("마이너스 삼 점 오")),
+            (Lang::Ko, "1,234.56", Some("천이백삼십사 점 오육")),
+            (Lang::Ko, "110.05", Some("백십 점 영오")),
+            (Lang::Ko, "12345.75", Some("만 이천삼백사십오 점 칠오")),
+            (Lang::Ko, "100010000.5", Some("일억 일만 점 오")),
             // Not claimed: a time, a word, a value past a trillion.
             (Lang::Fi, "10.30", None),
             (Lang::It, "10.30", None),
