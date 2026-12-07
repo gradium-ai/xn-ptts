@@ -731,10 +731,6 @@ mod tests {
             (Lang::It, "123456", Some("123 mila 456")),
             (Lang::En, "48213907", Some("48 million 213 thousand 907")),
             // A year and two digits is a range a few years on only.
-            (Lang::No, "2026-77", None),
-            (Lang::No, "2024-27", Some("2024 til 27")),
-            (Lang::Ja, "3.10", Some("3 点 1 0")),
-            (Lang::Ko, "2.75", None),
             (Lang::No, "802.11n-standarden", Some("åtte null to punkt 11 n-standarden")),
             (Lang::No, "802.11ac", Some("åtte null to punkt 11 ac")),
             (Lang::No, "802.11n.", Some("åtte null to punkt 11 n.")),
@@ -745,6 +741,10 @@ mod tests {
             (Lang::No, "120.5kg", None),
             (Lang::No, "737.8m", None),
             (Lang::No, "802.11", None),
+            (Lang::No, "2026-77", None),
+            (Lang::No, "2024-27", Some("2024 til 27")),
+            (Lang::Ja, "3.10", Some("3 点 1 0")),
+            (Lang::Ko, "2.75", None),
             (Lang::Ko, "12345.75", Some("1만 2345 점 7 5")),
             // Not claimed: a time, a word, a value past a trillion.
             (Lang::Fi, "10.30", None),

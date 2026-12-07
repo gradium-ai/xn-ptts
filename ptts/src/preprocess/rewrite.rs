@@ -482,6 +482,15 @@ mod tests {
         assert_eq!(ko("#773102가"), None);
     }
 
+    /// Numbers are tried before times, so a German thousand is not read as a time, while a
+    /// German time, which is not a number, still is.
+    #[test]
+    fn numbers_win_over_times() {
+        let all = Rules::ALL;
+        assert_eq!(rewrite_word("1.234", Lang::De, all).as_deref(), Some("ein Tausend 234"));
+        assert_eq!(rewrite_word("22.45", Lang::De, all).as_deref(), Some("22 Uhr 45"));
+    }
+
     #[test]
     fn norwegian_years_before_1900_stay_after_a_dating_word() {
         let no = |t| rewrite_text(t, Lang::No, Rules::DEFAULT, |w: &str| w.to_string());
@@ -494,15 +503,6 @@ mod tests {
             rewrite_text("i 1895", Lang::Sv, Rules::DEFAULT, |w| w.to_string()),
             "i tusen 895"
         );
-    }
-
-    /// Numbers are tried before times, so a German thousand is not read as a time, while a
-    /// German time, which is not a number, still is.
-    #[test]
-    fn numbers_win_over_times() {
-        let all = Rules::ALL;
-        assert_eq!(rewrite_word("1.234", Lang::De, all).as_deref(), Some("ein Tausend 234"));
-        assert_eq!(rewrite_word("22.45", Lang::De, all).as_deref(), Some("22 Uhr 45"));
     }
 
     #[test]
