@@ -179,9 +179,9 @@ fn ordinal(body: &str) -> Option<String> {
     Some(own[form].to_string())
 }
 
-/// Numbers joined by a dash: a range, "3-5" "तीन से पाँच", a score, "3-2" "तीन-दो", or a code
-/// read digit by digit in its groups, "3391-8820" "तीन तीन नौ एक, आठ आठ दो शून्य". A range may
-/// run down to a smaller number before बजे: "9-5 बजे".
+/// Numbers joined by a dash: a range, "201-210" "दो सौ एक से दो सौ दस", a score, "3-2" "तीन-दो",
+/// or a code read digit by digit in its groups, "3391-8820" "तीन तीन नौ एक, आठ आठ दो शून्य". A
+/// range may run down to a smaller number before बजे: "9-5 बजे".
 fn dashed(body: &str, next: Option<&str>) -> Option<String> {
     let hours = next.is_some_and(|w| is_baje(split_suffix(w).0));
     if let Some(range) = range(body, hours) {
@@ -198,7 +198,9 @@ fn dashed(body: &str, next: Option<&str>) -> Option<String> {
     Some(parts.iter().map(|p| spell(p, Lang::Hi)).collect::<Vec<_>>().join(", "))
 }
 
-/// "3-5", "0-2", "201-210", "2019-2023", "2024-25"; `any_order` takes "9-5" too.
+/// "3-5", "0-2", "201-210", "2019-2023", "2024-25"; `any_order` takes "9-5" too. A rough range
+/// of small or round numbers is said with a dash, as Hindi speakers do: "5-7" is "पाँच-सात" and
+/// "100-200" "सौ-दो सौ", where "201-210" is "दो सौ एक से दो सौ दस".
 fn range(body: &str, any_order: bool) -> Option<String> {
     let (from, to) = body.split_once('-')?;
     let small = |s: &str| {
@@ -220,7 +222,26 @@ fn range(body: &str, any_order: bool) -> Option<String> {
         }
         _ => false,
     };
-    ok.then(|| Some(format!("{} से {}", quantity(from)?, quantity(to)?))).flatten()
+    if !ok {
+        return None;
+    }
+    if !any_order && rough(from, to) {
+        return Some(format!("{}-{}", round(from)?, round(to)?));
+    }
+    Some(format!("{} से {}", quantity(from)?, quantity(to)?))
+}
+
+/// Whether a range is a rough one: both ends from 1 to 99, or both round hundreds.
+fn rough(from: &str, to: &str) -> bool {
+    let (Ok(from), Ok(to)) = (from.parse::<u32>(), to.parse::<u32>()) else { return false };
+    (1..100).contains(&from) && to < 100
+        || from % 100 == 0 && to % 100 == 0 && from > 0 && to < 1000
+}
+
+/// A number in a rough range, a round hundred without its "एक": "सौ-दो सौ".
+fn round(body: &str) -> Option<String> {
+    let words = quantity(body)?;
+    Some(if body == "100" { words.trim_start_matches("एक ").to_string() } else { words })
 }
 
 /// How Hindi says a clock time.
@@ -603,7 +624,12 @@ mod tests {
             ("2026-10-11", "ग्यारह अक्टूबर दो हजार छब्बीस"),
             ("12/10", "बारह अक्टूबर"),
             ("08/27", "अगस्त दो हजार सत्ताईस"),
-            ("3-5", "तीन से पाँच"),
+            ("3-5", "तीन-पाँच"),
+            ("25-30", "पच्चीस-तीस"),
+            ("100-200", "सौ-दो सौ"),
+            ("300-500", "तीन सौ-पाँच सौ"),
+            ("90-110", "नब्बे से एक सौ दस"),
+            ("1000-2000", "एक हजार से दो हजार"),
             ("0-2", "शून्य से दो"),
             ("201-210", "दो सौ एक से दो सौ दस"),
             ("2019-2023", "दो हजार उन्नीस से दो हजार तेईस"),
@@ -637,7 +663,7 @@ mod tests {
             ("3.5%", "तीन दशमलव पाँच प्रतिशत"),
             ("0.5%", "शून्य दशमलव पाँच प्रतिशत"),
             ("100%", "एक सौ प्रतिशत"),
-            ("10-20%", "दस से बीस प्रतिशत"),
+            ("10-20%", "दस-बीस प्रतिशत"),
             ("1/4", "एक-चौथाई"),
             ("3/4", "तीन-चौथाई"),
             ("1/2", "आधा"),
@@ -714,7 +740,7 @@ mod tests {
     #[test]
     fn sentences() {
         let cases = [
-            ("हाँ, 3-5 दिन।", "हाँ, तीन से पाँच दिन।"),
+            ("हाँ, 3-5 दिन।", "हाँ, तीन-पाँच दिन।"),
             ("आपकी कॉल 14:30 बजे के लिए बुक है।", "आपकी कॉल चौदह बजकर तीस मिनट के लिए बुक है।"),
             ("अगला स्लॉट 11:20 बजे है।", "अगला स्लॉट ग्यारह बजकर बीस मिनट पर है।"),
             ("दरवाज़े शाम 7:30 बजे खुलेंगे।", "दरवाज़े शाम साढ़े सात बजे खुलेंगे।"),
