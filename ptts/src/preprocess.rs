@@ -1060,10 +1060,13 @@ impl StringAppender {
         };
         let word: Vec<char> =
             self.buffer.iter().rev().take_while(|c| !c.is_whitespace()).copied().collect();
-        let Some(point) = word.iter().position(|c| *c == point) else { return false };
-        (1..=3).contains(&point)
-            && (1..=3).contains(&(word.len() - point - 1))
-            && word.iter().enumerate().all(|(i, c)| i == point || c.is_ascii_digit())
+        // Read backwards, so the point's position is the number of decimals. Three after a comma
+        // are a thousand.
+        let most = if point == ',' { 2 } else { 3 };
+        let Some(decimals) = word.iter().position(|c| *c == point) else { return false };
+        (1..=most).contains(&decimals)
+            && (1..=3).contains(&(word.len() - decimals - 1))
+            && word.iter().enumerate().all(|(i, c)| i == decimals || c.is_ascii_digit())
     }
 
     /// Turn the minus of the number the text ends with into Korean "영하", below zero.

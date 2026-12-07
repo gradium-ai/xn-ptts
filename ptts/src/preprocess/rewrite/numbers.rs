@@ -110,7 +110,8 @@ fn range(body: &str, lang: Lang) -> Option<String> {
 }
 
 /// A range with a decimal at either end, "4,2-3,9 milioni" or "1-2.5 kg", each end read as the
-/// number it is. Such a range can run downwards, "4.2-3.9 million years ago".
+/// number it is. Such a range can run downwards, "4.2-3.9 million years ago". Three digits after a
+/// comma are a thousand, as Spanish writes it in the Americas: "1,000-2,000 pesos" is no decimal.
 fn decimal_range(from: &str, to: &str, lang: Lang) -> Option<String> {
     let point = match lang {
         Lang::En | Lang::Ar | Lang::Hi | Lang::Ja | Lang::Ko => '.',
@@ -121,7 +122,7 @@ fn decimal_range(from: &str, to: &str, lang: Lang) -> Option<String> {
         (1..=3).contains(&int.len())
             && all_digits(int)
             && (int.len() == 1 || !int.starts_with('0'))
-            && decimals.len() <= 3
+            && decimals.len() <= if point == ',' { 2 } else { 3 }
             && all_digits(decimals)
     };
     if !(from.contains(point) || to.contains(point)) || !number(from) || !number(to) {
@@ -762,6 +763,8 @@ mod tests {
             (Lang::Fi, "4,2-3,9", Some("4 pilkku 2 – 3 pilkku 9")),
             (Lang::Ar, "4.2-3.9", Some("4 فاصلة 2 إلى 3 فاصلة 9")),
             (Lang::It, "4.2-3.9", None),
+            (Lang::Es, "1,000-2,000", None),
+            (Lang::Es, "1,5-2", Some("1 coma 5 a 2")),
             // Identifiers: a plain run of seven or more digits, digit by digit.
             (
                 Lang::Fi,
