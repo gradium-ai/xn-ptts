@@ -140,18 +140,6 @@ pub fn rewrite_word(word: &str, lang: Lang, rules: Rules) -> Option<String> {
     claim(word, lang, rules)
 }
 
-/// Whether `prev`, the word before, is a number sign: "nr.", "No.", "nummer". Hindi spells
-/// every number out, so it keeps its rule there too, and the languages the serving stack reads
-/// keep its readings.
-fn numbered(prev: Option<&str>, lang: Lang) -> bool {
-    let Some(prev) = prev else { return false };
-    let prev = prev.to_lowercase();
-    !matches!(lang, Lang::Hi | Lang::En | Lang::Fr | Lang::De | Lang::Es | Lang::Pt)
-        && (matches!(prev.as_str(), "nr" | "nr." | "nro" | "nro." | "no." | "n." | "nº" | "#")
-            || prev.ends_with(".nr.")
-            || prev == lang.number_sign())
-}
-
 /// Whether `word` is a month and a day with a point that names a Korean event, "3.1운동", "4.19
 /// 혁명", "5.18 민주화운동", "6.25 전쟁", read as the event's name and not as a decimal.
 fn korean_event(word: &str, next: Option<&&str>) -> bool {
@@ -180,6 +168,18 @@ fn korean_event(word: &str, next: Option<&&str>) -> bool {
     };
     let rest = if tail.is_empty() { next.copied().unwrap_or("") } else { tail };
     number(month, 12) && number(day, 31) && EVENTS.iter().any(|e| rest.starts_with(e))
+}
+
+/// Whether `prev`, the word before, is a number sign: "nr.", "No.", "nummer". Hindi spells
+/// every number out, so it keeps its rule there too, and the languages the serving stack reads
+/// keep its readings.
+fn numbered(prev: Option<&str>, lang: Lang) -> bool {
+    let Some(prev) = prev else { return false };
+    let prev = prev.to_lowercase();
+    !matches!(lang, Lang::Hi | Lang::En | Lang::Fr | Lang::De | Lang::Es | Lang::Pt)
+        && (matches!(prev.as_str(), "nr" | "nr." | "nro" | "nro." | "no." | "n." | "nº" | "#")
+            || prev.ends_with(".nr.")
+            || prev == lang.number_sign())
 }
 
 /// The counters a Japanese or Korean count is written before.
