@@ -73,8 +73,13 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
 /// A Norwegian standard's number, "802.11n" or "802.11ac-standarden": the first part digit by
 /// digit, then "punkt" and the rest as written, "åtte null to punkt 11 n". Norwegian writes its
 /// decimals with a comma, so a point between digits with letters after them is a name, which the
-/// model otherwise loses its way in.
+/// model otherwise loses its way in. Not a unit after them: "100.5km" is a decimal written the
+/// English way.
 fn standard(body: &str) -> Option<String> {
+    const UNITS: &[&str] = &[
+        "m", "km", "cm", "mm", "g", "kg", "mg", "l", "ml", "dl", "cl", "s", "ms", "h", "t", "w",
+        "kw", "kb", "mb", "gb", "tb", "hz",
+    ];
     let (name, tail) = match body.split_once('-') {
         Some((name, tail)) if tail.starts_with(|c: char| c.is_alphabetic()) => {
             (name, &body[name.len()..])
@@ -89,7 +94,8 @@ fn standard(body: &str) -> Option<String> {
         && all_digits(first)
         && (1..=2).contains(&second.len())
         && (1..=2).contains(&letters.len())
-        && letters.bytes().all(|b| b.is_ascii_lowercase());
+        && letters.bytes().all(|b| b.is_ascii_lowercase())
+        && !UNITS.contains(&letters);
     fits.then(|| format!("{} punkt {second} {letters}{tail}", spell(first, Lang::No)))
 }
 
@@ -735,6 +741,9 @@ mod tests {
             // A decimal with a unit, a thousand and a plain dotted number are not standards.
             (Lang::No, "2.4Ghz", None),
             (Lang::No, "3.5mm", None),
+            (Lang::No, "100.5km", None),
+            (Lang::No, "120.5kg", None),
+            (Lang::No, "737.8m", None),
             (Lang::No, "802.11", None),
             (Lang::Ko, "12345.75", Some("1만 2345 점 7 5")),
             // Not claimed: a time, a word, a value past a trillion.
