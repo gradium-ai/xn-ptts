@@ -152,6 +152,36 @@ fn numbered(prev: Option<&str>, lang: Lang) -> bool {
             || prev == lang.number_sign())
 }
 
+/// Whether `word` is a month and a day with a point that names a Korean event, "3.1운동", "4.19
+/// 혁명", "5.18 민주화운동", "6.25 전쟁", read as the event's name and not as a decimal.
+fn korean_event(word: &str, next: Option<&&str>) -> bool {
+    const EVENTS: &[&str] = &[
+        "운동",
+        "혁명",
+        "전쟁",
+        "사태",
+        "항쟁",
+        "민주",
+        "선언",
+        "정변",
+        "사변",
+        "쿠데타",
+        "의거",
+        "참사",
+        "광복",
+    ];
+    let digits = word.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+    let (date, tail) = word.split_at(digits);
+    let Some((month, day)) = date.split_once('.') else { return false };
+    let number = |s: &str, top: u32| {
+        (1..=2).contains(&s.len())
+            && all_digits(s)
+            && s.parse::<u32>().is_ok_and(|n| (1..=top).contains(&n))
+    };
+    let rest = if tail.is_empty() { next.copied().unwrap_or("") } else { tail };
+    number(month, 12) && number(day, 31) && EVENTS.iter().any(|e| rest.starts_with(e))
+}
+
 /// The counters a Japanese or Korean count is written before.
 fn counters(lang: Lang) -> &'static str {
     match lang {
@@ -303,6 +333,12 @@ pub(super) fn rewrite_text(
     let mut i = 0;
     while i < words.len() {
         let prev = out.last().map(String::as_str);
+        // A Korean event named by its date, "3.1운동", "5.18 민주화운동", is no decimal.
+        if lang == Lang::Ko && rules.has("numbers") && korean_event(words[i], words.get(i + 1)) {
+            out.push(unclaimed(words[i]));
+            i += 1;
+            continue;
+        }
         // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
         if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
             out.push(unclaimed(words[i]));
@@ -467,6 +503,18 @@ mod tests {
         assert_eq!(ko("48213907").as_deref(), Some("사 팔 이 일 삼 구 공 칠"));
         assert_eq!(ko("1234567명").as_deref(), Some("123만 4567명"));
         assert_eq!(ko("#773102가"), None);
+    }
+
+    #[test]
+    fn korean_events_named_by_a_date_are_not_decimals() {
+        let ko = |t| rewrite_text(t, Lang::Ko, Rules::DEFAULT, |w: &str| w.to_string());
+        assert_eq!(ko("그는 3.1운동을 기념했다."), "그는 3.1운동을 기념했다.");
+        assert_eq!(ko("5.18 민주화운동"), "5.18 민주화운동");
+        assert_eq!(ko("6.25 전쟁"), "6.25 전쟁");
+        assert_eq!(ko("4.19 혁명"), "4.19 혁명");
+        // A decimal before another word still is one.
+        assert_eq!(ko("3.1배"), "삼 점 일배");
+        assert_eq!(ko("5.18 정도"), "오 점 일팔 정도");
     }
 
     /// Numbers are tried before times, so a German thousand is not read as a time, while a
