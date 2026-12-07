@@ -196,6 +196,18 @@ fn numbered(prev: Option<&str>, lang: Lang) -> bool {
             || prev == lang.number_sign())
 }
 
+/// Whether `word` is a year from 1000 to 1899 that `prev`, a Norwegian word like "i" or "år",
+/// dates.
+fn old_year(prev: Option<&str>, word: &str) -> bool {
+    const DATING: &[&str] =
+        &["i", "år", "året", "siden", "innen", "anno", "våren", "sommeren", "høsten", "vinteren"];
+    let body = split_suffix(word).0;
+    prev.is_some_and(|p| DATING.contains(&p.to_lowercase().as_str()))
+        && body.len() == 4
+        && all_digits(body)
+        && (1000..1900).contains(&body.parse::<u32>().unwrap_or(0))
+}
+
 /// The counters a Japanese or Korean count is written before.
 fn counters(lang: Lang) -> &'static str {
     match lang {
@@ -381,6 +393,14 @@ pub(super) fn rewrite_text(
         }
         // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
         if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
+            out.push(unclaimed(words[i]));
+            i += 1;
+            continue;
+        }
+        // A Norwegian year before 1900 stays as written after a word that dates it, "i 1895", as
+        // the later years do everywhere: the numbers rule would read it as a quantity, "tusen
+        // 895", which the model loses its way in.
+        if lang == Lang::No && rules.has("numbers") && old_year(prev, words[i]) {
             out.push(unclaimed(words[i]));
             i += 1;
             continue;
@@ -573,6 +593,20 @@ mod tests {
         let all = Rules::ALL;
         assert_eq!(rewrite_word("1.234", Lang::De, all).as_deref(), Some("ein Tausend 234"));
         assert_eq!(rewrite_word("22.45", Lang::De, all).as_deref(), Some("22 Uhr 45"));
+    }
+
+    #[test]
+    fn norwegian_years_before_1900_stay_after_a_dating_word() {
+        let no = |t| rewrite_text(t, Lang::No, Rules::DEFAULT, |w: &str| w.to_string());
+        assert_eq!(no("i 1895, signerte"), "i 1895, signerte");
+        assert_eq!(no("Året 1066 og høsten 1814."), "Året 1066 og høsten 1814.");
+        // A count stays a count, a later year was already left, a Swedish year is not touched.
+        assert_eq!(no("1895 menn"), "tusen 895 menn");
+        assert_eq!(no("i 2009"), "i 2009");
+        assert_eq!(
+            rewrite_text("i 1895", Lang::Sv, Rules::DEFAULT, |w| w.to_string()),
+            "i tusen 895"
+        );
     }
 
     #[test]
