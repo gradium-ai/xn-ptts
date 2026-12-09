@@ -1280,7 +1280,8 @@ fn is_single_quote(c: char) -> bool {
 /// Typographic quotes, dashes, bullets, arrows and emoji are dropped or folded to their ASCII
 /// equivalents; `@`, `+` and `=` are spelled out in `lang`; `;`, parentheses and a `:` with
 /// whitespace on either side become commas, which is how the model is asked to pause. A `:`
-/// between two non-space characters, as in `10:30`, is kept.
+/// between two non-space characters, as in `10:30`, is kept. One that ends the text is dropped
+/// instead, so the text ends on its last word.
 ///
 /// Then each word goes to the `rules`, and `@` and `+` are spelled out only in the words no rule
 /// claimed, since the email and phone rules read them.
@@ -1544,7 +1545,14 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
         }
         prev = Some(c);
     }
-    let text = res.into_string();
+    // A bracket, semicolon or colon that ends the text became a comma above. Drop it, so the
+    // text ends on its last word and the prompt closes it with a full stop: a text left ending on
+    // a comma can keep the model talking after it.
+    let mut text = res.into_string();
+    if text.ends_with(',') {
+        text.pop();
+        text.truncate(text.trim_end().len());
+    }
     let text = rewrite::rewrite_text(&text, lang, rules, |w| spell_symbols(w, lang, rules));
     let text = strip_closing_quote(&text);
     match lang {
@@ -2001,10 +2009,13 @@ mod tests {
             ("a;b:c", "a, b:c"),
             ("time: 10:30", "time, 10:30"),
             ("a :b", "a, b"),
-            ("note:", "note,"),
+            ("note:", "note"),
             (":start", ", start"),
             ("; leading", ", leading"),
-            ("hello (world)", "hello, world,"),
+            // One that ends the text is dropped, so the prompt closes the text with a full stop.
+            ("hello (world)", "hello, world"),
+            ("audio and video editing, etc.)", "audio and video editing, etc"),
+            ("the novice Nicklas Backstrom;", "the novice Nicklas Backstrom"),
             // Surrounding whitespace is absorbed into the comma replacement.
             ("foo ; bar  :  baz", "foo, bar, baz"),
             // Runs of ASCII and non-ASCII whitespace collapse to a single space,
@@ -2287,7 +2298,7 @@ mod tests {
     fn symbols_are_spelled_after_the_rules() {
         let cases = [
             ("Write to jane.smith@gmail.com!", "Write to jane dot smith at gmail dot com!"),
-            ("Mail (jane+tag@gmail.com)", "Mail, jane plus tag at gmail dot com,"),
+            ("Mail (jane+tag@gmail.com)", "Mail, jane plus tag at gmail dot com"),
             ("user@host @home", "user at host at home"),
             ("a@.", "a at."),
             ("x @, y", "x at, y"),
@@ -2516,7 +2527,7 @@ mod tests {
     fn apply_follows_the_policy() {
         use std::borrow::Cow;
         assert_eq!(Normalize::OFF.apply("a@b (c)"), "a@b (c)");
-        assert_eq!(Normalize::for_lang(Lang::En).apply("a@b (c)"), "a at b, c,");
+        assert_eq!(Normalize::for_lang(Lang::En).apply("a@b (c)"), "a at b, c");
         assert_eq!(Normalize::for_lang(Lang::Fr).apply("a@b"), "a arobaze b");
         assert!(matches!(Normalize::OFF.apply("text"), Cow::Borrowed(_)));
         // The rules travel with the policy, so `apply` is all a caller needs.
