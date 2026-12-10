@@ -6,10 +6,16 @@
 //! while the flow LM runs frame N+1.
 
 use super::{flow_lm as fl, mimi};
-use crate::run::{Buf, Compute, Model, Session};
+use crate::run::{Array, BoundSession, Buf, Compute, Model};
 use crate::weights::Weights;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+/// fp16 bit pattern for `-1e4` (attention mask for masked-out positions).
+const MASK_NEG_F16: u16 = 0xF0E2; // half::f16::from_f32(-1e4).to_bits()
+const MASK_ZERO_F16: u16 = 0x0000;
 
 pub struct Config {
     /// The flow LM's sizes, from the checkpoint's config.
@@ -55,28 +61,104 @@ pub(super) struct Ring {
     pub(super) v: Buf,
     pub(super) written: usize,
     pub(super) valid: Vec<bool>,
+    /// Incremented whenever `valid` is modified outside a single-slot decode step, so a `Flow`
+    /// graph knows whether it can update one mask slot incrementally or must resync the full mask.
+    epoch: u64,
+    outer: usize,
+    hd: usize,
 }
 
 impl Ring {
     pub(super) fn new(dm: &fl::Dims, ctx: usize) -> Result<Self, String> {
         let shape = [dm.layers, dm.heads, ctx, dm.hd()];
-        Ok(Ring { k: Buf::new(&shape)?, v: Buf::new(&shape)?, written: 0, valid: vec![false; ctx] })
+        Ok(Ring {
+            k: Buf::new(&shape)?,
+            v: Buf::new(&shape)?,
+            written: 0,
+            valid: vec![false; ctx],
+            epoch: 1,
+            outer: dm.layers * dm.heads,
+            hd: dm.hd(),
+        })
+    }
+
+    pub(super) fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     pub(super) fn restore(&mut self, from: &Ring) {
-        self.k.copy_from(&from.k);
-        self.v.copy_from(&from.v);
+        let ctx = self.valid.len();
+        if from.written > 0 && from.written < ctx && from.valid[from.written..].iter().all(|&v| !v)
+        {
+            self.k.copy_prefix_rows(&from.k, self.outer, ctx, from.written, self.hd);
+            self.v.copy_prefix_rows(&from.v, self.outer, ctx, from.written, self.hd);
+        } else {
+            self.k.copy_from(&from.k);
+            self.v.copy_from(&from.v);
+        }
         self.written = from.written;
         self.valid.clone_from(&from.valid);
+        self.bump_epoch();
     }
 }
 
-/// A flow LM graph for one row count, with its session bound to the live ring.
+/// Precomputed fp16 RoPE cos/sin table for positions `0..max_pos`.
+struct RopeTable {
+    half: usize,
+    cos_f16: Vec<u16>,
+    sin_f16: Vec<u16>,
+}
+
+impl RopeTable {
+    fn new(max_pos: usize, hd: usize) -> Self {
+        let half = hd / 2;
+        let freqs: Vec<f32> = (0..half).map(|i| 10000f32.powf(i as f32 / half as f32)).collect();
+        let mut cos_f16 = vec![0u16; max_pos * half];
+        let mut sin_f16 = vec![0u16; max_pos * half];
+        for p in 0..max_pos {
+            let pos = p as f32;
+            let row = p * half;
+            for i in 0..half {
+                let a = pos / freqs[i];
+                cos_f16[row + i] = half::f16::from_f32(a.cos()).to_bits();
+                sin_f16[row + i] = half::f16::from_f32(a.sin()).to_bits();
+            }
+        }
+        Self { half, cos_f16, sin_f16 }
+    }
+
+    fn write(&self, start: usize, t: usize, cos_arr: &Array, sin_arr: &Array) {
+        let half = self.half;
+        let end = start + t;
+        if end * half <= self.cos_f16.len() && cos_arr.is_fp16() && sin_arr.is_fp16() {
+            cos_arr.write_f16(&self.cos_f16[start * half..end * half]);
+            sin_arr.write_f16(&self.sin_f16[start * half..end * half]);
+        } else {
+            let (c, s) = rope(start, t, half * 2);
+            cos_arr.write_f32(&c);
+            sin_arr.write_f32(&s);
+        }
+    }
+}
+
+/// A flow LM graph for one row count, with its inputs and outputs pre-bound to the live ring.
 pub(super) struct Flow {
     model: Model,
     dm: fl::Dims,
     t: usize,
-    session: Session,
+    ctx: usize,
+    session: BoundSession,
+    emb: Array,
+    cos: Array,
+    sin: Array,
+    mask: Array,
+    noise: Array,
+    next_latent: Array,
+    eos: Array,
+    k_new: Array,
+    v_new: Array,
+    rope_table: RopeTable,
+    synced_epoch: AtomicU64,
 }
 
 impl Flow {
@@ -87,15 +169,72 @@ impl Flow {
         ctx: usize,
         ring: &Ring,
     ) -> Result<Self, String> {
-        let small: [(&str, &[usize]); 5] = [
-            ("emb", &[1, t, dm.d]),
-            ("cos", &[1, 1, t, dm.hd() / 2]),
-            ("sin", &[1, 1, t, dm.hd() / 2]),
-            ("mask", &[1, 1, t, ctx + t]),
-            ("noise", &[1, dm.ldim]),
-        ];
-        let session = model.session(&small, &[("k_all_in", &ring.k), ("v_all_in", &ring.v)])?;
-        Ok(Flow { model, dm, t, session })
+        debug_assert_eq!(MASK_NEG_F16, half::f16::from_f32(-1e4f32).to_bits());
+        let emb = model.alloc_input("emb", &[1, t, dm.d])?;
+        let cos = model.alloc_input("cos", &[1, 1, t, dm.hd() / 2])?;
+        let sin = model.alloc_input("sin", &[1, 1, t, dm.hd() / 2])?;
+        let mask = model.alloc_input("mask", &[1, 1, t, ctx + t])?;
+        let noise = model.alloc_input("noise", &[1, dm.ldim])?;
+        let next_latent = model.alloc_output("next_latent", &[1, dm.ldim])?;
+        let eos = model.alloc_output("eos", &[1, 1])?;
+        let k_new = model.alloc_output("k_new", &[dm.layers, dm.heads, t, dm.hd()])?;
+        let v_new = model.alloc_output("v_new", &[dm.layers, dm.heads, t, dm.hd()])?;
+
+        let session = model.bind(
+            &[("emb", &emb), ("cos", &cos), ("sin", &sin), ("mask", &mask), ("noise", &noise)],
+            &[("k_all_in", &ring.k), ("v_all_in", &ring.v)],
+            &[("next_latent", &next_latent), ("eos", &eos), ("k_new", &k_new), ("v_new", &v_new)],
+        )?;
+        let rope_table = RopeTable::new(ctx + t + 16, dm.hd());
+        Ok(Flow {
+            model,
+            dm,
+            t,
+            ctx,
+            session,
+            emb,
+            cos,
+            sin,
+            mask,
+            noise,
+            next_latent,
+            eos,
+            k_new,
+            v_new,
+            rope_table,
+            synced_epoch: AtomicU64::new(0),
+        })
+    }
+
+    fn write_mask(&self, valid: &[bool], epoch: u64) {
+        let (t, ctx) = (self.t, self.ctx);
+        let w = ctx + t;
+        if t == 1 && self.synced_epoch.load(Ordering::Relaxed) == epoch {
+            // Incremental path: mask was already updated in place by the previous decode step.
+            return;
+        }
+        let wrote = self.mask.with_f16_slice_mut(|m| {
+            // Fill row 0 from `valid` + causal position 0, then copy row 0 to all remaining rows
+            // and open up the causal lower triangle.
+            for (j, &ok) in valid.iter().enumerate() {
+                m[j] = if ok { MASK_ZERO_F16 } else { MASK_NEG_F16 };
+            }
+            m[ctx] = MASK_ZERO_F16;
+            for k in 1..t {
+                m[ctx + k] = MASK_NEG_F16;
+            }
+            for q in 1..t {
+                m.copy_within(0..w, q * w);
+                for k in 1..=q {
+                    m[q * w + ctx + k] = MASK_ZERO_F16;
+                }
+            }
+        });
+        if !wrote {
+            let m = ring_mask(valid, t, ctx);
+            self.mask.write_f32(&m);
+        }
+        self.synced_epoch.store(epoch, Ordering::Relaxed);
     }
 
     /// One call of `t` rows at rope position `pos`, whose real rows are marked in `rows_valid`.
@@ -112,9 +251,29 @@ impl Flow {
         if ring.written + t > ctx {
             return Err(format!("sequence of {} does not fit ctx {ctx}", ring.written + t));
         }
-        let out = self.step_at(ring, pos, ring.written, emb, noise, rows_valid)?;
+        let mut out = Vec::with_capacity(self.dm.ldim);
+        let eos = self.step_at_into(ring, pos, ring.written, emb, noise, rows_valid, &mut out)?;
         ring.written += t;
-        Ok(out)
+        Ok((out, eos))
+    }
+
+    /// Like [`Self::step`], reusing `next_out` to avoid per-step allocation.
+    pub(super) fn step_into(
+        &self,
+        ring: &mut Ring,
+        pos: usize,
+        emb: &[f32],
+        noise: &[f32],
+        rows_valid: &[bool],
+        next_out: &mut Vec<f32>,
+    ) -> Result<f32, String> {
+        let (t, ctx) = (self.t, ring.valid.len());
+        if ring.written + t > ctx {
+            return Err(format!("sequence of {} does not fit ctx {ctx}", ring.written + t));
+        }
+        let eos = self.step_at_into(ring, pos, ring.written, emb, noise, rows_valid, next_out)?;
+        ring.written += t;
+        Ok(eos)
     }
 
     /// [`Self::step`] writing its rows from ring slot `slot` on, wrapping at the end, and
@@ -128,33 +287,141 @@ impl Flow {
         noise: &[f32],
         rows_valid: &[bool],
     ) -> Result<(Vec<f32>, f32), String> {
+        let mut out = Vec::with_capacity(self.dm.ldim);
+        let eos = self.step_at_into(ring, pos, slot, emb, noise, rows_valid, &mut out)?;
+        Ok((out, eos))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_at_into(
+        &self,
+        ring: &mut Ring,
+        pos: usize,
+        slot: usize,
+        emb: &[f32],
+        noise: &[f32],
+        rows_valid: &[bool],
+        next_out: &mut Vec<f32>,
+    ) -> Result<f32, String> {
         let (t, ctx) = (self.t, ring.valid.len());
         if slot >= ctx || rows_valid.len() != t {
             return Err(format!("slot {slot} of {ctx} with {} rows for {t}", rows_valid.len()));
         }
-        let (c, s) = rope(pos, t, self.dm.hd());
-        let mask = ring_mask(&ring.valid, t, ctx);
-        let mut out = self.model.predict(
-            &self.session,
-            &[("emb", emb), ("cos", &c), ("sin", &s), ("mask", &mask), ("noise", noise)],
-        )?;
-        let k = out.remove("k_new").ok_or("flow LM produced no k_new")?;
-        let v = out.remove("v_new").ok_or("flow LM produced no v_new")?;
-        ring_write(&self.dm, &ring.k, &k, slot, t, ctx);
-        ring_write(&self.dm, &ring.v, &v, slot, t, ctx);
-        for (r, ok) in rows_valid.iter().enumerate() {
-            ring.valid[(slot + r) % ctx] = *ok;
+        self.emb.write_f32(emb);
+        self.rope_table.write(pos, t, &self.cos, &self.sin);
+        self.write_mask(&ring.valid, ring.epoch);
+        self.noise.write_f32(noise);
+
+        self.model.run(&self.session)?;
+
+        let outer = self.dm.layers * self.dm.heads;
+        let hd = self.dm.hd();
+        if self.k_new.is_fp16() && self.v_new.is_fp16() {
+            self.k_new.copy_f16_rows_to_ring(&ring.k, outer, t, hd, slot, ctx, rows_valid);
+            self.v_new.copy_f16_rows_to_ring(&ring.v, outer, t, hd, slot, ctx, rows_valid);
+        } else {
+            let mut k = Vec::new();
+            let mut v = Vec::new();
+            self.k_new.read_f32_into(&mut k);
+            self.v_new.read_f32_into(&mut v);
+            ring_write(&self.dm, &ring.k, &k, slot, t, ctx);
+            ring_write(&self.dm, &ring.v, &v, slot, t, ctx);
         }
-        let next = out.remove("next_latent").ok_or("flow LM produced no latent")?;
-        let eos = out.get("eos").and_then(|v| v.first().copied()).unwrap_or(0.0);
-        Ok((next, eos))
+
+        for (r, &ok) in rows_valid.iter().enumerate() {
+            ring.valid[(slot + r) % ctx] = ok;
+        }
+        if t == 1 && self.mask.is_fp16() {
+            // Update just the single written slot in our bound mask buffer, avoiding a full
+            // `ctx`-wide rewrite on the next decode step.
+            self.mask.set_f16(slot, if rows_valid[0] { MASK_ZERO_F16 } else { MASK_NEG_F16 });
+        } else {
+            ring.bump_epoch();
+        }
+
+        self.next_latent.read_f32_into(next_out);
+        let eos = self.eos.read_first_f32();
+        Ok(eos)
+    }
+}
+
+enum MimiCmd {
+    Reset(QoS),
+    Decode(usize, Vec<f32>),
+    Shutdown,
+}
+
+/// Persistent worker thread owning a preallocated `MimiStream`, so utterances never pay for
+/// Objective-C session allocation or OS thread creation on the TTFA path.
+struct MimiWorker {
+    cmd_tx: Option<mpsc::Sender<MimiCmd>>,
+    pcm_rx: mpsc::Receiver<Result<Vec<f32>, String>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MimiWorker {
+    fn new(model: Model, dims: mimi::Dims, window: usize) -> Result<Self, String> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MimiCmd>();
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Result<Vec<f32>, String>>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let handle = std::thread::Builder::new()
+            .name("mimi".into())
+            .spawn(move || {
+                let mut stream = match MimiStream::new_owned(model, &dims, window) {
+                    Ok(s) => {
+                        let _ = ready_tx.send(Ok(()));
+                        s
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        MimiCmd::Reset(qos) => {
+                            qos.apply();
+                            stream.reset();
+                        }
+                        MimiCmd::Decode(i, lat) => {
+                            let r = stream.decode(i, &lat);
+                            if pcm_tx.send(r).is_err() {
+                                break;
+                            }
+                        }
+                        MimiCmd::Shutdown => break,
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        ready_rx.recv().map_err(|_| "mimi worker failed to start".to_string())??;
+        Ok(Self { cmd_tx: Some(cmd_tx), pcm_rx, handle: Some(handle) })
+    }
+
+    fn send(&self, cmd: MimiCmd) -> Result<(), String> {
+        self.cmd_tx
+            .as_ref()
+            .ok_or("mimi worker shut down")?
+            .send(cmd)
+            .map_err(|_| "mimi worker died".to_string())
+    }
+}
+
+impl Drop for MimiWorker {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(MimiCmd::Shutdown);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
 pub struct Phonon {
     decode: Flow,
     prefill: Flow,
-    mimi: Model,
+    mimi_worker: MimiWorker,
     ring: Ring,
     /// The ring just after voice conditioning, restored at the start of every utterance.
     voice_ring: Option<Ring>,
@@ -167,6 +434,10 @@ pub struct Phonon {
     text_emb: Vec<f32>,
     voice: Voice,
     cfg: Config,
+    /// Reusable scratch buffers to avoid per-utterance / per-frame heap allocations.
+    temb_buf: Vec<f32>,
+    emb_buf: Vec<f32>,
+    noise_buf: Vec<f32>,
 }
 
 /// A speaker, as the exporter writes it into the bundle.
@@ -196,23 +467,23 @@ pub(super) fn rope(start: usize, n: usize, hd: usize) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// Mimi rotates adjacent channel pairs rather than halves, so it needs one entry per channel
-/// with each angle repeated across its pair.
-fn rope_mimi(dm: &mimi::Dims, step: usize) -> (Vec<f32>, Vec<f32>) {
-    let (hd, n, start) = (dm.hd(), dm.steps, step * dm.steps);
-    let half = hd / 2;
-    let (mut c, mut s) = (vec![0f32; n * hd], vec![0f32; n * hd]);
-    for t in 0..n {
+/// with each angle repeated across its pair. Writes directly into `cos`/`sin`.
+fn write_rope_mimi(freqs: &[f32], steps: usize, step: usize, cos: &mut [f32], sin: &mut [f32]) {
+    let half = freqs.len();
+    let hd = half * 2;
+    let start = step * steps;
+    for t in 0..steps {
         let pos = (start + t) as f32;
-        for i in 0..half {
-            let a = pos / 10000f32.powf(i as f32 / half as f32);
+        let row = t * hd;
+        for (i, &freq) in freqs.iter().enumerate() {
+            let a = pos / freq;
             let (co, si) = (a.cos(), a.sin());
-            c[t * hd + 2 * i] = co;
-            c[t * hd + 2 * i + 1] = co;
-            s[t * hd + 2 * i] = si;
-            s[t * hd + 2 * i + 1] = si;
+            cos[row + 2 * i] = co;
+            cos[row + 2 * i + 1] = co;
+            sin[row + 2 * i] = si;
+            sin[row + 2 * i + 1] = si;
         }
     }
-    (c, s)
 }
 
 /// Mask for `t` new rows against the ring, `[t, ctx + t]`: the ring's slots, valid or not, then
@@ -237,17 +508,23 @@ fn ring_mask(valid: &[bool], t: usize, ctx: usize) -> Vec<f32> {
 /// positions `p - window + 1 ..= p` and nothing older. The cache holds `window` past positions
 /// and this call's `steps` rows, so slot `j` holds position `start - window + j`, and is empty
 /// while that is negative.
-fn mimi_mask(dm: &mimi::Dims, step: usize, window: usize) -> Vec<f32> {
-    let (t, n) = (dm.steps, dm.cache_len(window));
-    let start = step * t;
-    let mut m = vec![-1e4f32; t * n];
-    for q in 0..t {
+fn write_mimi_mask(steps: usize, n: usize, step: usize, window: usize, m: &mut [f32]) {
+    let start = step * steps;
+    m.fill(-1e4f32);
+    for q in 0..steps {
         for j in q + 1..=window + q {
             if start + j >= window {
                 m[q * n + j] = 0.0;
             }
         }
     }
+}
+
+#[cfg(test)]
+fn mimi_mask(dm: &mimi::Dims, step: usize, window: usize) -> Vec<f32> {
+    let (t, n) = (dm.steps, dm.cache_len(window));
+    let mut m = vec![0f32; t * n];
+    write_mimi_mask(t, n, step, window, &mut m);
     m
 }
 
@@ -287,7 +564,9 @@ pub(super) fn load(
 fn load_flow_lm(dir: &Path, cfg: &Config) -> Result<(Model, Model), String> {
     let (ctx, unit) = (cfg.ctx, cfg.flow_unit);
     let name = fl::package_name(ctx);
-    if dir.join(format!("{name}.mlpackage")).exists() {
+    if dir.join(format!("{name}.mlpackage")).exists()
+        || dir.join(format!("{name}.mlmodelc")).exists()
+    {
         let step = load(dir, &name, unit, Some(fl::STEP))?;
         return Ok((step, load(dir, &name, unit, Some(fl::PREFILL))?));
     }
@@ -295,44 +574,155 @@ fn load_flow_lm(dir: &Path, cfg: &Config) -> Result<(Model, Model), String> {
     Ok((step, load(dir, &fl::legacy_package_name(ctx, cfg.prefill_len), unit, None)?))
 }
 
-/// Mimi for one utterance: its session, and the streaming state it carries between frames.
+/// Mimi for one utterance: zero-copy ping-pong sessions over preallocated state arrays.
+enum MimiModel<'a> {
+    Borrowed(&'a Model),
+    Owned(Model),
+}
+
+impl MimiModel<'_> {
+    fn get(&self) -> &Model {
+        match self {
+            MimiModel::Borrowed(m) => m,
+            MimiModel::Owned(m) => m,
+        }
+    }
+}
+
 pub(super) struct MimiStream<'a> {
-    model: &'a Model,
-    session: Session,
-    spec: Vec<(String, Vec<usize>)>,
-    state: Vec<Vec<f32>>,
+    model: MimiModel<'a>,
+    sess_ab: BoundSession,
+    sess_ba: BoundSession,
+    latent: Array,
+    cos: Array,
+    sin: Array,
+    mask: Array,
+    pcm: Array,
+    state_a: Vec<Array>,
+    #[allow(dead_code)]
+    state_b: Vec<Array>,
+    parity: usize,
+    mask_steady: bool,
+    inv_freq: Vec<f32>,
     dims: mimi::Dims,
     window: usize,
+    cache_len: usize,
 }
 
 impl<'a> MimiStream<'a> {
     pub(super) fn new(model: &'a Model, dims: &mimi::Dims, window: usize) -> Result<Self, String> {
-        let n = dims.cache_len(window);
-        let spec = dims.state_spec(n);
-        let latent_shape = [1, 1, dims.ldim];
-        let rope_shape = [1, 1, dims.steps, dims.hd()];
-        let mut small: Vec<(&str, &[usize])> =
-            vec![("latent", &latent_shape), ("cos", &rope_shape), ("sin", &rope_shape)];
-        let mask_shape = [1, 1, dims.steps, n];
-        small.push(("mask", &mask_shape));
-        small.extend(spec.iter().map(|(name, sh)| (name.as_str(), sh.as_slice())));
-        let session = model.session(&small, &[])?;
-        let state = spec.iter().map(|(_, sh)| vec![0f32; sh.iter().product()]).collect();
-        Ok(MimiStream { model, session, spec, state, dims: dims.clone(), window })
+        Self::build(MimiModel::Borrowed(model), dims, window)
     }
 
-    /// Frame `i`: latent in, one frame of PCM out, streaming state advanced.
-    pub(super) fn decode(&mut self, i: usize, latent: &[f32]) -> Result<Vec<f32>, String> {
-        let (rc, rs) = rope_mimi(&self.dims, i);
-        let mask = mimi_mask(&self.dims, i, self.window);
-        let mut ins: Vec<(&str, &[f32])> =
-            vec![("latent", latent), ("cos", &rc), ("sin", &rs), ("mask", &mask)];
-        ins.extend(self.spec.iter().zip(&self.state).map(|((n, _), s)| (n.as_str(), s.as_slice())));
-        let mut out = self.model.predict(&self.session, &ins)?;
-        for ((n, _), s) in self.spec.iter().zip(self.state.iter_mut()) {
-            *s = out.remove(&format!("{n}_out")).ok_or_else(|| format!("mimi lost {n}"))?;
+    pub(super) fn new_owned(
+        model: Model,
+        dims: &mimi::Dims,
+        window: usize,
+    ) -> Result<Self, String> {
+        Self::build(MimiModel::Owned(model), dims, window)
+    }
+
+    fn build(model: MimiModel<'a>, dims: &mimi::Dims, window: usize) -> Result<Self, String> {
+        let m = model.get();
+        let n = dims.cache_len(window);
+        let spec = dims.state_spec(n);
+        let latent = m.alloc_input("latent", &[1, 1, dims.ldim])?;
+        let cos = m.alloc_input("cos", &[1, 1, dims.steps, dims.hd()])?;
+        let sin = m.alloc_input("sin", &[1, 1, dims.steps, dims.hd()])?;
+        let mask = m.alloc_input("mask", &[1, 1, dims.steps, n])?;
+        let pcm = m.alloc_output("pcm", &[1, 1, dims.frame()])?;
+
+        let mut state_a = Vec::with_capacity(spec.len());
+        let mut state_b = Vec::with_capacity(spec.len());
+        for (name, sh) in &spec {
+            let a = m.alloc_input(name, sh)?;
+            a.zero();
+            let b = m.alloc_output(&format!("{name}_out"), sh)?;
+            b.zero();
+            state_a.push(a);
+            state_b.push(b);
         }
-        out.remove("pcm").ok_or_else(|| "mimi produced no pcm".into())
+
+        let out_names: Vec<String> = spec.iter().map(|(name, _)| format!("{name}_out")).collect();
+        let bind_dir = |in_st: &[Array], out_st: &[Array]| -> Result<BoundSession, String> {
+            let mut ins: Vec<(&str, &Array)> =
+                vec![("latent", &latent), ("cos", &cos), ("sin", &sin), ("mask", &mask)];
+            ins.extend(spec.iter().zip(in_st).map(|((name, _), a)| (name.as_str(), a)));
+            let mut outs: Vec<(&str, &Array)> = vec![("pcm", &pcm)];
+            outs.extend(out_names.iter().zip(out_st).map(|(name, a)| (name.as_str(), a)));
+            m.bind(&ins, &[], &outs)
+        };
+        let sess_ab = bind_dir(&state_a, &state_b)?;
+        let sess_ba = bind_dir(&state_b, &state_a)?;
+
+        let half = dims.hd() / 2;
+        let inv_freq = (0..half).map(|i| 10000f32.powf(i as f32 / half as f32)).collect();
+        Ok(MimiStream {
+            model,
+            sess_ab,
+            sess_ba,
+            latent,
+            cos,
+            sin,
+            mask,
+            pcm,
+            state_a,
+            state_b,
+            parity: 0,
+            mask_steady: false,
+            inv_freq,
+            dims: dims.clone(),
+            window,
+            cache_len: n,
+        })
+    }
+
+    pub(super) fn reset(&mut self) {
+        for a in &self.state_a {
+            a.zero();
+        }
+        self.parity = 0;
+        self.mask_steady = false;
+    }
+
+    /// Frame `i`: latent in, one frame of PCM out, streaming state advanced in-place via
+    /// ping-pong output backings (zero host state copies).
+    pub(super) fn decode(&mut self, i: usize, latent: &[f32]) -> Result<Vec<f32>, String> {
+        self.latent.write_f32(latent);
+        let mut wrote_rope = false;
+        self.cos.with_f32_slice_mut(|c| {
+            wrote_rope = self.sin.with_f32_slice_mut(|s| {
+                write_rope_mimi(&self.inv_freq, self.dims.steps, i, c, s);
+            });
+        });
+        if !wrote_rope {
+            let mut c = vec![0f32; self.dims.steps * self.dims.hd()];
+            let mut s = vec![0f32; self.dims.steps * self.dims.hd()];
+            write_rope_mimi(&self.inv_freq, self.dims.steps, i, &mut c, &mut s);
+            self.cos.write_f32(&c);
+            self.sin.write_f32(&s);
+        }
+
+        if !self.mask_steady {
+            if !self.mask.with_f32_slice_mut(|m| {
+                write_mimi_mask(self.dims.steps, self.cache_len, i, self.window, m);
+            }) {
+                let mut m = vec![0f32; self.dims.steps * self.cache_len];
+                write_mimi_mask(self.dims.steps, self.cache_len, i, self.window, &mut m);
+                self.mask.write_f32(&m);
+            }
+            if i * self.dims.steps >= self.window {
+                self.mask_steady = true;
+            }
+        }
+
+        let sess = if self.parity == 0 { &self.sess_ab } else { &self.sess_ba };
+        self.model.get().run(sess)?;
+        self.parity ^= 1;
+
+        let mut pcm = Vec::with_capacity(self.dims.frame());
+        self.pcm.read_f32_into(&mut pcm);
+        Ok(pcm)
     }
 }
 
@@ -347,6 +737,7 @@ impl Phonon {
         let decode = Flow::new(decode, dm, 1, cfg.ctx, &ring)?;
         let prefill = Flow::new(prefill, dm, cfg.prefill_len, cfg.ctx, &ring)?;
         let mimi = load(dir, &cfg.mimi.package_name(cfg.mimi_window), Compute::CpuOnly, None)?;
+        let mimi_worker = MimiWorker::new(mimi, cfg.mimi.clone(), cfg.mimi_window)?;
 
         // Bundles exported before the conditioners came from the config call it `num_speakers`,
         // the one conditioner they knew.
@@ -360,10 +751,11 @@ impl Phonon {
             return Err(format!("the bundle's conditions are {n} wide, the model is {}", dm.d));
         }
 
+        let prefill_len = cfg.prefill_len;
         let mut me = Self {
             decode,
             prefill,
-            mimi,
+            mimi_worker,
             ring,
             voice_ring: None,
             il: wt.data("flow_lm.input_linear.weight")?.to_vec(),
@@ -372,6 +764,9 @@ impl Phonon {
             text_emb: wt.data("flow_lm.conditioner.embed.weight")?.to_vec(),
             voice: Voice { emb: Vec::new(), len: 0, conditions: None },
             cfg,
+            temb_buf: vec![0f32; prefill_len * dm.d],
+            emb_buf: vec![0f32; dm.d],
+            noise_buf: vec![0f32; dm.ldim],
         };
         me.set_voice(voice)?;
         // CoreML's first prediction on a model is slow (on the CPU, ~160 ms for these two), so
@@ -381,7 +776,9 @@ impl Phonon {
         let zero = vec![0f32; dm.ldim];
         let (plen, vlen) = (me.cfg.prefill_len, me.voice.len);
         me.prefill.step(&mut me.ring, vlen, &vec![0f32; plen * dm.d], &zero, &vec![false; plen])?;
-        MimiStream::new(&me.mimi, &me.cfg.mimi, me.cfg.mimi_window)?.decode(0, &zero)?;
+        me.mimi_worker.send(MimiCmd::Reset(QoS::current()))?;
+        me.mimi_worker.send(MimiCmd::Decode(0, zero))?;
+        me.mimi_worker.pcm_rx.recv().map_err(|_| "mimi worker died".to_string())??;
         Ok(me)
     }
 
@@ -427,13 +824,15 @@ impl Phonon {
         ring.v.with_bytes_mut(|p, n| unsafe { std::ptr::write_bytes(p, 0, n) });
         ring.written = 0;
         ring.valid.fill(false);
+        ring.bump_epoch();
         let (d, zero) = (self.cfg.dims.d, vec![0f32; self.cfg.dims.ldim]);
+        let mut scratch = Vec::with_capacity(self.cfg.dims.ldim);
         // One position at a time. The prefill graph would take this from ~0.6 s to a few tens
         // of ms on the phone, but batching changes the attention's summation order and with it
         // every later frame, so conditioning stays exact and runs when the voice is set instead.
         for i in 0..self.voice.len {
             let emb = &self.voice.emb[i * d..(i + 1) * d];
-            self.decode.step(ring, i, emb, &zero, &[true])?;
+            self.decode.step_into(ring, i, emb, &zero, &[true], &mut scratch)?;
         }
         let mut snap = Ring::new(&self.cfg.dims, self.cfg.ctx)?;
         snap.restore(ring);
@@ -456,20 +855,31 @@ impl Phonon {
         if tokens.len() > plen {
             return Err(format!("{} tokens exceed the prefill graph's {plen} rows", tokens.len()));
         }
+        // Reset Mimi's state on the worker thread concurrently with ring restore + text prefill.
+        self.mimi_worker.send(MimiCmd::Reset(QoS::current()))?;
         self.ring.restore(self.voice_ring.as_ref().ok_or("no voice: set_voice failed")?);
 
         let t_start = Instant::now();
         // The text in one call, padded to the graph's rows; the padding is masked from now on.
         let d = self.cfg.dims.d;
-        let mut temb = vec![0f32; plen * d];
+        self.temb_buf.resize(plen * d, 0.0);
         for (r, &tok) in tokens.iter().enumerate() {
             let o = tok as usize * d;
             let row = self.text_emb.get(o..o + d).ok_or("token outside the vocabulary")?;
-            temb[r * d..(r + 1) * d].copy_from_slice(row);
+            self.temb_buf[r * d..(r + 1) * d].copy_from_slice(row);
         }
+        self.temb_buf[tokens.len() * d..].fill(0.0);
         let rows_valid: Vec<bool> = (0..plen).map(|r| r < tokens.len()).collect();
-        let zero = vec![0f32; self.cfg.dims.ldim];
-        self.prefill.step(&mut self.ring, self.voice.len, &temb, &zero, &rows_valid)?;
+        self.noise_buf.fill(0.0);
+        let mut next = Vec::with_capacity(self.cfg.dims.ldim);
+        self.prefill.step_into(
+            &mut self.ring,
+            self.voice.len,
+            &self.temb_buf,
+            &self.noise_buf,
+            &rows_valid,
+            &mut next,
+        )?;
 
         // Same generator and distribution as the reference implementation.
         use rand::{Rng, SeedableRng};
@@ -477,85 +887,89 @@ impl Phonon {
         let distr = rand_distr::Normal::new(0f32, self.cfg.temperature.max(0.0).sqrt())
             .map_err(|e| format!("noise distribution: {e}"))?;
 
-        let mut stream = MimiStream::new(&self.mimi, &self.cfg.mimi, self.cfg.mimi_window)?;
-        let (decode, ring) = (&self.decode, &mut self.ring);
         let conditions = self.voice.conditions.as_ref().unwrap_or(&self.conditions);
-        let (il, cfg) = (&self.il, &self.cfg);
         let pos0 = self.voice.len + tokens.len();
         let mut lat = self.bos.clone();
         let (mut frames, mut samples, mut ttfa) = (0usize, 0usize, None);
-        let stopped = std::cell::Cell::new(false);
+        let mut stopped = false;
+        let mut in_flight = 0usize;
 
-        std::thread::scope(|scope| -> Result<(), String> {
-            let (lat_tx, lat_rx) = std::sync::mpsc::channel::<(usize, Vec<f32>)>();
-            let (pcm_tx, pcm_rx) = std::sync::mpsc::channel::<Result<Vec<f32>, String>>();
-            // Mimi owns its streaming state for the whole utterance, so frames stay in order.
-            let qos = QoS::current();
-            std::thread::Builder::new()
-                .name("mimi".into())
-                .spawn_scoped(scope, move || {
-                    // This thread blocks on Mimi every frame, so Mimi runs at its QoS.
-                    qos.apply();
-                    while let Ok((i, lat)) = lat_rx.recv() {
-                        let r = stream.decode(i, &lat);
-                        let failed = r.is_err();
-                        if pcm_tx.send(r).is_err() || failed {
-                            break;
-                        }
+        let mut deliver = |pcm: Vec<f32>| {
+            if !stopped {
+                ttfa.get_or_insert_with(|| t_start.elapsed());
+                samples += pcm.len();
+                stopped = !on_frame(&pcm);
+            }
+            !stopped
+        };
+
+        let mut countdown: Option<usize> = None;
+        let ldim = self.cfg.dims.ldim;
+        let limit = max_frames.min(self.cfg.max_frames);
+        for i in 0..limit {
+            for n in &mut self.noise_buf {
+                *n = rng.sample(distr);
+            }
+            // input_linear + conditions on the host: 32x512, microseconds, and it is what
+            // lets one graph serve both prefill and decode.
+            self.emb_buf.copy_from_slice(conditions);
+            for (o, e) in self.emb_buf.iter_mut().enumerate() {
+                let row = &self.il[o * ldim..(o + 1) * ldim];
+                *e += row.iter().zip(lat.iter()).map(|(a, b)| a * b).sum::<f32>();
+            }
+            let eos = match self.decode.step_into(
+                &mut self.ring,
+                pos0 + i,
+                &self.emb_buf,
+                &self.noise_buf,
+                &[true],
+                &mut next,
+            ) {
+                Ok(e) => e,
+                Err(err) => {
+                    while in_flight > 0 {
+                        let _ = self.mimi_worker.pcm_rx.recv();
+                        in_flight -= 1;
                     }
-                })
-                .map_err(|e| e.to_string())?;
-
-            let mut deliver = |pcm: Vec<f32>| {
-                if !stopped.get() {
-                    ttfa.get_or_insert_with(|| t_start.elapsed());
-                    samples += pcm.len();
-                    stopped.set(!on_frame(&pcm));
+                    return Err(err);
                 }
-                !stopped.get()
             };
-            let mut countdown: Option<usize> = None;
-            for i in 0..max_frames.min(cfg.max_frames) {
-                let noise: Vec<f32> = (0..cfg.dims.ldim).map(|_| rng.sample(distr)).collect();
-                // input_linear + conditions on the host: 32x768, microseconds, and it is what
-                // lets one graph serve both prefill and decode.
-                let mut emb = conditions.clone();
-                for (o, e) in emb.iter_mut().enumerate() {
-                    let row = &il[o * cfg.dims.ldim..(o + 1) * cfg.dims.ldim];
-                    *e += row.iter().zip(lat.iter()).map(|(a, b)| a * b).sum::<f32>();
-                }
-                let (next, eos) = decode.step(ring, pos0 + i, &emb, &noise, &[true])?;
-                lat_tx.send((i, next.clone())).map_err(|_| "mimi worker died")?;
-                // Stay one frame ahead: collect frame i-1 so the queue cannot run away.
-                if i > 0 && !deliver(pcm_rx.recv().map_err(|_| "mimi worker died")??) {
+            self.mimi_worker.send(MimiCmd::Decode(i, next.clone()))?;
+            in_flight += 1;
+            // Stay one frame ahead: collect frame i-1 so the queue cannot run away.
+            if i > 0 {
+                let pcm = self.mimi_worker.pcm_rx.recv().map_err(|_| "mimi worker died")??;
+                in_flight -= 1;
+                if !deliver(pcm) {
                     break;
                 }
-                frames += 1;
-                if eos > cfg.eos_threshold && countdown.is_none() {
-                    countdown = Some(frames_after_eos);
-                }
-                if let Some(c) = countdown.as_mut() {
-                    if *c == 0 {
-                        break;
-                    }
-                    *c -= 1;
-                }
-                lat = next;
             }
-            drop(lat_tx);
-            // The frame still in flight, dropped if the caller stopped.
-            while let Ok(r) = pcm_rx.recv() {
-                deliver(r?);
+            frames += 1;
+            if eos > self.cfg.eos_threshold && countdown.is_none() {
+                countdown = Some(frames_after_eos);
             }
-            Ok(())
-        })?;
+            if let Some(c) = countdown.as_mut() {
+                if *c == 0 {
+                    break;
+                }
+                *c -= 1;
+            }
+            std::mem::swap(&mut lat, &mut next);
+        }
+
+        // Drain any frames still in flight so the worker is clean for the next utterance.
+        while in_flight > 0 {
+            let pcm = self.mimi_worker.pcm_rx.recv().map_err(|_| "mimi worker died")??;
+            in_flight -= 1;
+            deliver(pcm);
+        }
 
         Ok(Timings {
             frames,
             ttfa: ttfa.unwrap_or_default(),
             total: t_start.elapsed(),
             samples,
-            stopped: stopped.get(),
+            stopped,
         })
     }
 }
