@@ -133,15 +133,21 @@ Phonon::Phonon(const Options& o) : rng_(o.seed) {
   }
   model_ = std::make_unique<QnnModel>(qnn_lib(o, backend_lib), qnn_lib(o, "QnnSystem"), files);
   alloc_buffers();
+  pcm_.resize(buf_.audio_count);
+
+  // Pre-load the default voice into the freshly zeroed KV cache so the first
+  // utterance skips copying it during TTFA.
+  if (!voices_.empty()) {
+    const Voice* def = &voices_.front();
+    for (const auto& v : voices_)
+      if (v.name == "default") { def = &v; break; }
+    prepare_voice_kv(*def);
+  }
 }
 
 void Phonon::alloc_buffers() {
   const Graph& prefill = model_->graph("prefill");
   const Graph& step = model_->graph("step");
-  auto f = [&](const TensorInfo& t) { return static_cast<f16*>(model_->alloc(t)); };
-  auto i = [&](const TensorInfo& t) { return static_cast<int32_t*>(model_->alloc(t)); };
-  buf_.kv = f(prefill.input("kv_cache"));  // step's kv_cache has the same shape
-  buf_.kv_count = prefill.input("kv_cache").count;
   bool takes_emb = false;
   for (const auto& t : prefill.inputs) takes_emb |= t.name == "emb";
   if (takes_emb) {
@@ -150,34 +156,119 @@ void Phonon::alloc_buffers() {
       throw std::runtime_error("prefill takes embeddings, but the bundle has no text_embedding");
     if (emb.count != size_t(prefill_tokens_) * text_dim_)
       throw std::runtime_error("text_embedding does not match prefill's emb input");
-    buf_.text_emb = f(emb);
-  } else {
-    buf_.tokens = i(prefill.input("tokens"));
   }
-  buf_.pos = i(prefill.input("pos"));
-  buf_.frame = i(step.input("frame"));
-  buf_.prefill_kv = f(prefill.output("output_0"));
+
+  std::vector<const TensorInfo*> reqs;
+  auto add = [&](const TensorInfo& t) -> size_t {
+    reqs.push_back(&t);
+    return reqs.size() - 1;
+  };
+  const size_t i_kv = add(prefill.input("kv_cache"));  // step's kv_cache has the same shape
+  buf_.kv_count = prefill.input("kv_cache").count;
+  const size_t i_text = takes_emb ? add(prefill.input("emb")) : add(prefill.input("tokens"));
+  const size_t i_pos = add(prefill.input("pos"));
+  const size_t i_frame = add(step.input("frame"));
+  const size_t i_prefill_kv = add(prefill.output("output_0"));
   // Step's outputs, in order: audio, EOS logit, next emb, new keys/values, latent, Mimi states.
-  buf_.emb[0] = f(step.input("emb"));
-  buf_.emb[1] = f(step.output("output_2"));
+  const size_t i_emb0 = add(step.input("emb"));
+  const size_t i_emb1 = add(step.output("output_2"));
   buf_.emb_count = step.input("emb").count;
-  buf_.noise = f(step.input("noise"));
+  const size_t i_noise = add(step.input("noise"));
   buf_.noise_count = step.input("noise").count;
-  buf_.audio = f(step.output("output_0"));
+  const size_t i_audio = add(step.output("output_0"));
   buf_.audio_count = step.output("output_0").count;
-  buf_.eos = f(step.output("output_1"));
-  buf_.step_kv = f(step.output("output_3"));
-  buf_.latent = f(step.output("output_4"));
+  const size_t i_eos = add(step.output("output_1"));
+  const size_t i_step_kv = add(step.output("output_3"));
+  const size_t i_latent = add(step.output("output_4"));
+  std::vector<std::pair<size_t, size_t>> i_states;
   for (int k = 0;; k++) {
     std::string name = "mimi_states_" + std::to_string(k);
     bool found = false;
     for (const auto& t : step.inputs) found |= t.name == name;
     if (!found) break;
-    buf_.states[0].push_back(f(step.input(name)));
-    buf_.states[1].push_back(f(step.output("output_" + std::to_string(5 + k))));
+    size_t s0 = add(step.input(name));
+    size_t s1 = add(step.output("output_" + std::to_string(5 + k)));
+    i_states.push_back({s0, s1});
     buf_.state_counts.push_back(step.input(name).count);
   }
+
+  std::vector<void*> ptrs = model_->alloc_batch(reqs);
+  auto as_f16 = [&](size_t idx) { return static_cast<f16*>(ptrs[idx]); };
+  auto as_i32 = [&](size_t idx) { return static_cast<int32_t*>(ptrs[idx]); };
+
+  buf_.kv = as_f16(i_kv);
+  if (takes_emb) buf_.text_emb = as_f16(i_text);
+  else buf_.tokens = as_i32(i_text);
+  buf_.pos = as_i32(i_pos);
+  buf_.frame = as_i32(i_frame);
+  buf_.prefill_kv = as_f16(i_prefill_kv);
+  buf_.emb[0] = as_f16(i_emb0);
+  buf_.emb[1] = as_f16(i_emb1);
+  buf_.noise = as_f16(i_noise);
+  buf_.audio = as_f16(i_audio);
+  buf_.eos = as_f16(i_eos);
+  buf_.step_kv = as_f16(i_step_kv);
+  buf_.latent = as_f16(i_latent);
+  for (auto [s0, s1] : i_states) {
+    buf_.states[0].push_back(as_f16(s0));
+    buf_.states[1].push_back(as_f16(s1));
+  }
   if (bos_.size() != buf_.emb_count) throw std::runtime_error("bos.bin does not match step's emb input");
+
+  // Pre-bind QNN tensor arrays once for prefill and both ping-pong step configurations.
+  if (buf_.text_emb) {
+    prefill_call_ = model_->prepare(prefill, {{"emb", buf_.text_emb}, {"kv_cache", buf_.kv}, {"pos", buf_.pos}},
+                                    {{"output_0", buf_.prefill_kv}});
+  } else {
+    prefill_call_ = model_->prepare(prefill, {{"tokens", buf_.tokens}, {"kv_cache", buf_.kv}, {"pos", buf_.pos}},
+                                    {{"output_0", buf_.prefill_kv}});
+  }
+  for (int cur = 0; cur < 2; cur++) {
+    std::map<std::string, const void*> in = {{"emb", buf_.emb[cur]}, {"noise", buf_.noise}, {"kv_cache", buf_.kv},
+                                             {"pos", buf_.pos},       {"frame", buf_.frame}};
+    std::map<std::string, void*> outs = {{"output_0", buf_.audio},       {"output_1", buf_.eos},
+                                         {"output_2", buf_.emb[1 - cur]}, {"output_3", buf_.step_kv},
+                                         {"output_4", buf_.latent}};
+    for (size_t k = 0; k < buf_.states[0].size(); k++) {
+      in["mimi_states_" + std::to_string(k)] = buf_.states[cur][k];
+      outs["output_" + std::to_string(5 + k)] = buf_.states[1 - cur][k];
+    }
+    step_call_[cur] = model_->prepare(step, in, outs);
+  }
+  kv_voice_ = nullptr;
+  kv_dirty_end_ = 0;
+  states0_dirty_ = false;
+}
+
+void Phonon::prepare_voice_kv(const Voice& voice) {
+  const size_t row = size_t(head_dim_);
+  const size_t plane = size_t(cache_slots_) * row;  // one (layer, k/v, head)
+  const int planes = layers2_ * heads_;
+  f16* kv = buf_.kv;
+  if (kv_voice_ != &voice) {
+    kv_voice_ = nullptr;
+    const size_t copy_bytes = size_t(voice.length) * row * sizeof(f16);
+    const int zero_end = kv_dirty_end_;
+    kv_dirty_end_ = std::max(kv_dirty_end_, voice.length);
+    if (zero_end > voice.length) {
+      const size_t zero_bytes = size_t(zero_end - voice.length) * row * sizeof(f16);
+      for (int lh = 0; lh < planes; lh++) {
+        f16* dst = &kv[lh * plane];
+        std::memcpy(dst, &voice.kv[size_t(lh) * voice.length * row], copy_bytes);
+        std::memset(dst + size_t(voice.length) * row, 0, zero_bytes);
+      }
+    } else {
+      for (int lh = 0; lh < planes; lh++)
+        std::memcpy(&kv[lh * plane], &voice.kv[size_t(lh) * voice.length * row], copy_bytes);
+    }
+    kv_voice_ = &voice;
+  } else if (kv_dirty_end_ > voice.length) {
+    const size_t zero_bytes = size_t(kv_dirty_end_ - voice.length) * row * sizeof(f16);
+    const size_t offset = size_t(voice.length) * row;
+    for (int lh = 0; lh < planes; lh++)
+      std::memset(&kv[lh * plane + offset], 0, zero_bytes);
+  }
+  kv_dirty_end_ = voice.length;
 }
 
 std::vector<std::string> Phonon::voices() const {
@@ -209,7 +300,14 @@ std::vector<float> Phonon::synthesize(const std::string& text, const std::string
     QnnModel* model;
     ~ResetPerformance() { model->set_performance_mode(false); }
   } reset{model_.get()};
-  for (const auto& chunk : text_->split(text, max_tokens_, frame_rate_)) {
+
+  auto chunks = text_->split(text, max_tokens_, frame_rate_);
+  if (collect_audio && !chunks.empty()) {
+    size_t est_frames = 0;
+    for (const auto& c : chunks) est_frames += size_t(std::max(c.frame_budget, 0));
+    out.reserve(est_frames * buf_.audio_count);
+  }
+  for (const auto& chunk : chunks) {
     if (should_stop && should_stop()) { stats.cancelled = true; break; }
     generate_chunk(chunk, *voice, on_audio, out, stats, t0, should_stop, collect_audio);
     stats.chunks++;
@@ -228,7 +326,8 @@ std::vector<float> Phonon::synthesize(const std::string& text, const std::string
 
 void Phonon::generate_chunk(const Chunk& chunk, const Voice& voice,
                                const std::function<bool(const float*, size_t)>& on_audio, std::vector<float>& out,
-                               Stats& stats, Clock::time_point start, const std::function<bool()>& should_stop, bool collect_audio) {
+                               Stats& stats, Clock::time_point start, const std::function<bool()>& should_stop,
+                               bool collect_audio) {
   const std::vector<int>& ids = chunk.ids;
   const int n = ids.size();
   if (n == 0) return;
@@ -243,20 +342,28 @@ void Phonon::generate_chunk(const Chunk& chunk, const Voice& voice,
   // from the voice again, as ptts does.
   const size_t row = size_t(head_dim_);
   const size_t plane = size_t(cache_slots_) * row;  // one (layer, k/v, head)
+  const int planes = layers2_ * heads_;
   f16* kv = buf_.kv;
-  std::fill(kv, kv + buf_.kv_count, f16(0));
-  for (int lh = 0; lh < layers2_ * heads_; lh++)
-    std::memcpy(&kv[lh * plane], &voice.kv[size_t(lh) * voice.length * row], voice.length * row * sizeof(f16));
+  prepare_voice_kv(voice);
   int pos = voice.length;
+  struct TrackDirty {
+    int* dirty_end;
+    int* pos;
+    ~TrackDirty() { *dirty_end = std::max(*dirty_end, *pos); }
+  } track_dirty{&kv_dirty_end_, &pos};
 
   // Writes a [2L, H, s, D] block's first `count` positions into the cache at `at`.
   auto write_kv = [&](const f16* block, int s, int count, int at) {
-    for (int lh = 0; lh < layers2_ * heads_; lh++)
-      std::memcpy(&kv[lh * plane + size_t(at) * row], &block[size_t(lh) * s * row], count * row * sizeof(f16));
+    const size_t copy_bytes = size_t(count) * row * sizeof(f16);
+    const size_t src_stride = size_t(s) * row;
+    f16* dst = &kv[size_t(at) * row];
+    const f16* src = block;
+    for (int lh = 0; lh < planes; lh++) {
+      std::memcpy(dst, src, copy_bytes);
+      dst += plane;
+      src += src_stride;
+    }
   };
-
-  const Graph& prefill = model_->graph("prefill");
-  const Graph& step = model_->graph("step");
 
   {
     auto t = Clock::now();
@@ -267,14 +374,11 @@ void Phonon::generate_chunk(const Chunk& chunk, const Voice& voice,
       if (buf_.text_emb) {
         embed_tokens(text_embedding_.data(), text_vocab_, text_dim_, ids.data() + first, count, buf_.text_emb,
                      prefill_tokens_);
-        model_->execute(prefill, {{"emb", buf_.text_emb}, {"kv_cache", kv}, {"pos", buf_.pos}},
-                        {{"output_0", buf_.prefill_kv}});
       } else {
-        std::fill(buf_.tokens, buf_.tokens + prefill_tokens_, 0);
-        std::copy(ids.begin() + first, ids.begin() + first + count, buf_.tokens);
-        model_->execute(prefill, {{"tokens", buf_.tokens}, {"kv_cache", kv}, {"pos", buf_.pos}},
-                        {{"output_0", buf_.prefill_kv}});
+        std::memset(buf_.tokens + count, 0, size_t(prefill_tokens_ - count) * sizeof(int32_t));
+        std::memcpy(buf_.tokens, ids.data() + first, size_t(count) * sizeof(int32_t));
       }
+      model_->execute(prefill_call_);
       write_kv(buf_.prefill_kv, prefill_tokens_, count, pos);
       pos += count;
     }
@@ -284,14 +388,17 @@ void Phonon::generate_chunk(const Chunk& chunk, const Voice& voice,
   // Step reads emb and the Mimi states from set `cur` and writes the next ones
   // into the other set; the two swap after every frame.
   int cur = 0;
-  std::copy(bos_.begin(), bos_.end(), buf_.emb[0]);
-  for (size_t k = 0; k < buf_.states[0].size(); k++)
-    std::fill(buf_.states[0][k], buf_.states[0][k] + buf_.state_counts[k], f16(0));
+  std::memcpy(buf_.emb[0], bos_.data(), buf_.emb_count * sizeof(f16));
+  if (states0_dirty_) {
+    for (size_t k = 0; k < buf_.states[0].size(); k++)
+      std::memset(buf_.states[0][k], 0, buf_.state_counts[k] * sizeof(f16));
+    states0_dirty_ = false;
+  }
   std::normal_distribution<float> normal(0.0f, noise_std_);
 
   int eos_frame = -1;
-  std::vector<float> pcm(buf_.audio_count);
   const size_t fade_len = fade_in_len(sample_rate_);
+  const size_t audio_count = buf_.audio_count;
   size_t delivered = 0;  // samples of this chunk so far, for the fade-in
   for (int frame = 0; frame < max_frames; frame++) {
     if (should_stop && should_stop()) { stats.cancelled = true; return; }
@@ -299,16 +406,8 @@ void Phonon::generate_chunk(const Chunk& chunk, const Voice& voice,
     for (size_t k = 0; k < buf_.noise_count; k++) buf_.noise[k] = f16(normal(rng_));
     *buf_.pos = pos;
     *buf_.frame = frame;
-    std::map<std::string, const void*> in = {{"emb", buf_.emb[cur]}, {"noise", buf_.noise}, {"kv_cache", kv},
-                                             {"pos", buf_.pos},       {"frame", buf_.frame}};
-    std::map<std::string, void*> outs = {{"output_0", buf_.audio},       {"output_1", buf_.eos},
-                                         {"output_2", buf_.emb[1 - cur]}, {"output_3", buf_.step_kv},
-                                         {"output_4", buf_.latent}};
-    for (size_t k = 0; k < buf_.states[0].size(); k++) {
-      in["mimi_states_" + std::to_string(k)] = buf_.states[cur][k];
-      outs["output_" + std::to_string(5 + k)] = buf_.states[1 - cur][k];
-    }
-    model_->execute(step, in, outs);
+    if (cur == 1) states0_dirty_ = true;
+    model_->execute(step_call_[cur]);
     stats.step_ms += ms_since(t);
     write_kv(buf_.step_kv, 1, 1, pos);
     pos++;
@@ -317,14 +416,22 @@ void Phonon::generate_chunk(const Chunk& chunk, const Voice& voice,
     if (eos_frame < 0 && frame >= min_frames_before_eos_ && float(*buf_.eos) > eos_threshold_) eos_frame = frame;
     if (eos_frame >= 0 && frame >= eos_frame + frames_after_eos) break;
 
-    for (size_t k = 0; k < buf_.audio_count; k++) pcm[k] = float(buf_.audio[k]);
-    fade_in(pcm.data(), pcm.size(), delivered, fade_len);
-    delivered += pcm.size();
-    if (collect_audio) out.insert(out.end(), pcm.begin(), pcm.end());
-    stats.samples += pcm.size();
+    float* dst_pcm = nullptr;
+    if (collect_audio && !on_audio) {
+      const size_t old_size = out.size();
+      out.resize(old_size + audio_count);
+      dst_pcm = out.data() + old_size;
+    } else {
+      dst_pcm = pcm_.data();
+    }
+    f16_to_f32(buf_.audio, dst_pcm, audio_count);
+    fade_in(dst_pcm, audio_count, delivered, fade_len);
+    delivered += audio_count;
+    if (collect_audio && on_audio) out.insert(out.end(), dst_pcm, dst_pcm + audio_count);
+    stats.samples += audio_count;
     stats.frames++;
     if (stats.first_audio_ms < 0) stats.first_audio_ms = ms_since(start);
-    if (on_audio && !on_audio(pcm.data(), pcm.size())) { stats.cancelled = true; return; }
+    if (on_audio && !on_audio(dst_pcm, audio_count)) { stats.cancelled = true; return; }
   }
 }
 

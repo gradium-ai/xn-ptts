@@ -88,7 +88,17 @@ class Phonon {
     std::vector<size_t> state_counts;
   };
   void alloc_buffers();
+  void prepare_voice_kv(const Voice& voice);
   Buffers buf_;
+  QnnModel::PreparedCall prefill_call_;
+  QnnModel::PreparedCall step_call_[2];
+
+  // Cached KV/Mimi state so repeated chunks with the same voice avoid re-copying
+  // the voice prefix and zeroing untouched slots (100% bit-exact).
+  const Voice* kv_voice_ = nullptr;
+  int kv_dirty_end_ = 0;
+  bool states0_dirty_ = false;
+  std::vector<float> pcm_;
 
   std::unique_ptr<QnnModel> model_;
   std::unique_ptr<PttsText> text_;

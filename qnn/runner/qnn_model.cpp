@@ -7,12 +7,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
 #include "HTP/QnnHtpCommon.h"
 #include "f16.hpp"
 #include "HTP/QnnHtpDevice.h"
+#include "HTP/QnnHtpMem.h"
 #include "HTP/QnnHtpPerfInfrastructure.h"
 #include "HTP/QnnHtpProfile.h"
 #include "QnnMem.h"
@@ -84,6 +86,28 @@ std::vector<char> read_file(const std::string& path) {
   return buf;
 }
 
+QnnHtpDevice_PerfInfrastructure_t* htp_perf(const QNN_INTERFACE_VER_TYPE& qnn) {
+  if (!qnn.deviceGetInfrastructure) return nullptr;
+  QnnDevice_Infrastructure_t infra = nullptr;
+  if (qnn.deviceGetInfrastructure(&infra) != QNN_SUCCESS || !infra) return nullptr;
+  auto* htp = static_cast<QnnHtpDevice_Infrastructure_t*>(infra);
+  return htp->infraType == QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF ? &htp->perfInfra : nullptr;
+}
+
+QnnHtpPerfInfrastructure_PowerConfig_t rpc_latency_cfg() {
+  QnnHtpPerfInfrastructure_PowerConfig_t cfg{};
+  cfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+  cfg.rpcControlLatencyConfig = 100;  // microseconds
+  return cfg;
+}
+
+QnnHtpPerfInfrastructure_PowerConfig_t rpc_polling_cfg() {
+  QnnHtpPerfInfrastructure_PowerConfig_t cfg{};
+  cfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+  cfg.rpcPollingTimeConfig = 9999;  // microseconds, the maximum
+  return cfg;
+}
+
 }  // namespace
 
 const TensorInfo& Graph::input(const std::string& n) const {
@@ -150,11 +174,30 @@ QnnModel::QnnModel(const std::string& backend_lib, const std::string& system_lib
       load_context_binary(model_files[0].second);
       // Shared memory for zero-copy buffers; without it alloc() falls back to ordinary memory.
       cdsprpc_ = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+#if !defined(_WIN32) && !defined(__ANDROID__)
+      if (!cdsprpc_) cdsprpc_ = dlopen("libcdsprpc.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
       if (cdsprpc_) {
         rpcmem_alloc_ = reinterpret_cast<decltype(rpcmem_alloc_)>(dlsym(cdsprpc_, "rpcmem_alloc"));
         rpcmem_free_ = reinterpret_cast<decltype(rpcmem_free_)>(dlsym(cdsprpc_, "rpcmem_free"));
         rpcmem_to_fd_ = reinterpret_cast<decltype(rpcmem_to_fd_)>(dlsym(cdsprpc_, "rpcmem_to_fd"));
         if (!rpcmem_alloc_ || !rpcmem_free_ || !rpcmem_to_fd_) rpcmem_alloc_ = nullptr;
+      }
+      // Apply process-wide FastRPC latency and polling settings once at load time
+      // so per-utterance set_performance_mode(true) only votes DCVS clocks (~0.85 ms
+      // instead of ~2.3 ms), while DCVS clocks are still released when idle.
+      if (auto* perf = htp_perf(qnn_)) {
+        uint32_t rpc_id = 0;
+        if (perf->createPowerConfigId(0, 0, &rpc_id) == QNN_SUCCESS) {
+          auto latency = rpc_latency_cfg(), polling = rpc_polling_cfg();
+          const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&latency, &polling, nullptr};
+          if (perf->setPowerConfig(rpc_id, cfgs) == QNN_SUCCESS) {
+            rpc_power_config_id_ = rpc_id;
+            has_rpc_power_config_ = true;
+          } else {
+            perf->destroyPowerConfigId(rpc_id);
+          }
+        }
       }
     } else {
       load_dlcs(model_files);
@@ -169,10 +212,15 @@ QnnModel::~QnnModel() { cleanup(); }
 
 void QnnModel::cleanup() noexcept {
   set_performance_mode(false);
+  if (has_rpc_power_config_ && is_htp_) {
+    if (auto* perf = htp_perf(qnn_)) perf->destroyPowerConfigId(rpc_power_config_id_);
+    has_rpc_power_config_ = false;
+  }
   for (auto& [ptr, shared] : shared_) {
     qnn_.memDeRegister(&shared.handle, 1);
-    rpcmem_free_(ptr);
+    if (shared.owns_ptr) rpcmem_free_(ptr);
   }
+  for (void* slab : shared_slabs_) rpcmem_free_(slab);
   for (void* ptr : plain_) std::free(ptr);
   if (profile_) qnn_.profileFree(profile_);
   if (context_) qnn_.contextFree(context_, nullptr);
@@ -224,8 +272,17 @@ void QnnModel::load_context_binary(const std::string& path) {
   Qnn_ContextBinarySize_t info_size = 0;
   check(sys_.systemContextGetBinaryInfo(sys_ctx, blob.data(), blob.size(), &info, &info_size),
         "systemContextGetBinaryInfo");
-  check(qnn_.contextCreateFromBinary(backend_, device_, nullptr, blob.data(), blob.size(), &context_, nullptr),
-        "contextCreateFromBinary");
+  QnnContext_Config_t prio_cfg{};
+  prio_cfg.option = QNN_CONTEXT_CONFIG_OPTION_PRIORITY;
+  prio_cfg.priority = QNN_PRIORITY_HIGH;
+  const QnnContext_Config_t* ctx_cfgs[] = {&prio_cfg, nullptr};
+  Qnn_ErrorHandle_t s =
+      qnn_.contextCreateFromBinary(backend_, device_, ctx_cfgs, blob.data(), blob.size(), &context_, nullptr);
+  if (s != QNN_SUCCESS) {
+    // Fall back to default context config if the runtime rejects priority configuration.
+    check(qnn_.contextCreateFromBinary(backend_, device_, nullptr, blob.data(), blob.size(), &context_, nullptr),
+          "contextCreateFromBinary");
+  }
 
   uint32_t n_graphs = 0;
   const QnnSystemContext_GraphInfo_t* graphs = nullptr;
@@ -305,7 +362,7 @@ void* QnnModel::alloc(const TensorInfo& info) {
       Qnn_MemHandle_t handle = nullptr;
       if (desc.ionInfo.fd >= 0 && qnn_.memRegister(context_, &desc, 1, &handle) == QNN_SUCCESS) {
         std::memset(ptr, 0, bytes);
-        shared_[ptr] = {handle, bytes};
+        shared_[ptr] = {handle, bytes, true};
         return ptr;
       }
       rpcmem_free_(ptr);
@@ -315,6 +372,76 @@ void* QnnModel::alloc(const TensorInfo& info) {
   if (!ptr) throw std::bad_alloc();
   plain_.push_back(ptr);
   return ptr;
+}
+
+std::vector<void*> QnnModel::alloc_batch(const std::vector<const TensorInfo*>& tensors) {
+  std::vector<void*> out(tensors.size(), nullptr);
+  if (rpcmem_alloc_ && !tensors.empty()) {
+    constexpr size_t kAlign = 256;
+    auto align_up = [](size_t x) { return (x + kAlign - 1) & ~(kAlign - 1); };
+    std::vector<size_t> indices;
+    std::vector<size_t> offsets;
+    std::vector<size_t> sizes;
+    indices.reserve(tensors.size());
+    offsets.reserve(tensors.size());
+    sizes.reserve(tensors.size());
+    size_t total = 0;
+    for (size_t i = 0; i < tensors.size(); i++) {
+      const TensorInfo& info = *tensors[i];
+      const Qnn_DataType_t type = v1(info.tensor).dataType;
+      if (type == QNN_DATATYPE_FLOAT_32) continue;
+      const size_t bytes = type == QNN_DATATYPE_FLOAT_16 ? info.count * sizeof(f16) : info.bytes;
+      indices.push_back(i);
+      offsets.push_back(total);
+      sizes.push_back(bytes);
+      total += align_up(bytes);
+    }
+    if (!indices.empty() && total > 0 && total <= size_t(std::numeric_limits<int>::max())) {
+      void* base = rpcmem_alloc_(25 /* RPCMEM_HEAP_ID_SYSTEM */, 1 /* RPCMEM_DEFAULT_FLAGS */, int(total));
+      if (base) {
+        int fd = rpcmem_to_fd_(base);
+        std::vector<std::pair<void*, Qnn_MemHandle_t>> registered;
+        registered.reserve(indices.size());
+        bool ok = fd >= 0;
+        for (size_t j = 0; ok && j < indices.size(); j++) {
+          const TensorInfo& info = *tensors[indices[j]];
+          QnnMemHtp_Descriptor_t htp_desc{};
+          htp_desc.type = QNN_HTP_MEM_SHARED_BUFFER;
+          htp_desc.size = total;
+          htp_desc.sharedBufferConfig.fd = fd;
+          htp_desc.sharedBufferConfig.offset = offsets[j];
+          Qnn_MemDescriptor_t desc{};
+          desc.memShape = {v1(info.tensor).rank, v1(info.tensor).dimensions, nullptr};
+          desc.dataType = v1(info.tensor).dataType;
+          desc.memType = QNN_MEM_TYPE_CUSTOM;
+          desc.customInfo = &htp_desc;
+          Qnn_MemHandle_t handle = nullptr;
+          if (qnn_.memRegister(context_, &desc, 1, &handle) == QNN_SUCCESS) {
+            void* ptr = static_cast<char*>(base) + offsets[j];
+            registered.push_back({ptr, handle});
+          } else {
+            ok = false;
+          }
+        }
+        if (ok) {
+          std::memset(base, 0, total);
+          shared_slabs_.push_back(base);
+          for (size_t j = 0; j < indices.size(); j++) {
+            void* ptr = registered[j].first;
+            shared_[ptr] = {registered[j].second, sizes[j], false};
+            out[indices[j]] = ptr;
+          }
+        } else {
+          for (auto& [ptr, handle] : registered) qnn_.memDeRegister(&handle, 1);
+          rpcmem_free_(base);
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < tensors.size(); i++) {
+    if (!out[i]) out[i] = alloc(*tensors[i]);
+  }
+  return out;
 }
 
 void QnnModel::collect_profile(const std::string& graph) {
@@ -339,13 +466,17 @@ void QnnModel::collect_profile(const std::string& graph) {
   }
 }
 
-void QnnModel::execute(const Graph& g, const std::map<std::string, const void*>& inputs,
-                       const std::map<std::string, void*>& outputs) {
-  // fp32 tensors get a staging buffer, filled from or copied back to the caller's fp16.
-  std::vector<std::vector<float>> staging;
-  std::vector<std::pair<const std::vector<float>*, f16*>> copy_back;
-  auto bind = [&](const std::vector<TensorInfo>& infos, auto& buffers, const char* kind, bool is_output) {
-    std::vector<Qnn_Tensor_t> tensors;
+QnnModel::PreparedCall QnnModel::prepare(const Graph& g, const std::map<std::string, const void*>& inputs,
+                                         const std::map<std::string, void*>& outputs) const {
+  PreparedCall call;
+  call.graph = &g;
+  call.inputs.reserve(g.inputs.size());
+  call.outputs.reserve(g.outputs.size());
+  call.copy_in.reserve(g.inputs.size());
+  call.copy_out.reserve(g.outputs.size());
+
+  auto bind = [&](const std::vector<TensorInfo>& infos, const auto& buffers, const char* kind, bool is_output,
+                  std::vector<Qnn_Tensor_t>& dst) {
     for (const auto& info : infos) {
       auto it = buffers.find(info.name);
       if (it == buffers.end()) throw std::runtime_error(std::string("missing ") + kind + " " + info.name);
@@ -355,48 +486,54 @@ void QnnModel::execute(const Graph& g, const std::map<std::string, const void*>&
         Qnn_Tensor_t t = info.tensor;
         v1(t).memType = QNN_TENSORMEMTYPE_MEMHANDLE;
         v1(t).memHandle = shared->second.handle;
-        tensors.push_back(t);
+        dst.push_back(t);
         continue;
       }
       if (v1(info.tensor).dataType == QNN_DATATYPE_FLOAT_32) {
-        auto& buf = staging.emplace_back(info.count);
-        auto* host = static_cast<f16*>(data);
-        if (is_output) copy_back.push_back({&buf, host});
-        else for (size_t i = 0; i < buf.size(); i++) buf[i] = float(host[i]);
-        data = buf.data();
+        auto& list = is_output ? call.copy_out : call.copy_in;
+        auto& st = list.emplace_back();
+        st.buf.resize(info.count);
+        st.host = static_cast<f16*>(data);
+        data = st.buf.data();
       }
       Qnn_Tensor_t t = info.tensor;
       v1(t).memType = QNN_TENSORMEMTYPE_RAW;
       v1(t).clientBuf.data = data;
       v1(t).clientBuf.dataSize = static_cast<uint32_t>(info.bytes);
-      tensors.push_back(t);
+      dst.push_back(t);
     }
-    return tensors;
   };
-  staging.reserve(g.inputs.size() + g.outputs.size());  // the bound pointers must not move
-  std::vector<Qnn_Tensor_t> in = bind(g.inputs, inputs, "input", false);
-  std::vector<Qnn_Tensor_t> out = bind(g.outputs, outputs, "output", true);
-  check(qnn_.graphExecute(g.handle, in.data(), in.size(), out.data(), out.size(), profile_, nullptr),
-        ("graphExecute " + g.name).c_str());
-  if (profile_) collect_profile(g.name);
-  for (auto& [buf, host] : copy_back)
-    for (size_t i = 0; i < buf->size(); i++) host[i] = f16((*buf)[i]);
+  bind(g.inputs, inputs, "input", false, call.inputs);
+  bind(g.outputs, outputs, "output", true, call.outputs);
+  return call;
+}
+
+void QnnModel::execute(PreparedCall& call) {
+  for (auto& st : call.copy_in) f16_to_f32(st.host, st.buf.data(), st.buf.size());
+  check(qnn_.graphExecute(call.graph->handle, call.inputs.data(), call.inputs.size(),
+                          call.outputs.data(), call.outputs.size(), profile_, nullptr),
+        ("graphExecute " + call.graph->name).c_str());
+  if (profile_) collect_profile(call.graph->name);
+  for (auto& st : call.copy_out) f32_to_f16(st.buf.data(), st.host, st.buf.size());
+}
+
+void QnnModel::execute(const Graph& g, const std::map<std::string, const void*>& inputs,
+                       const std::map<std::string, void*>& outputs) {
+  PreparedCall call = prepare(g, inputs, outputs);
+  execute(call);
 }
 
 void QnnModel::set_performance_mode(bool burst) {
-  if (!is_htp_ || !qnn_.deviceGetInfrastructure) return;
-  QnnDevice_Infrastructure_t infra = nullptr;
-  if (qnn_.deviceGetInfrastructure(&infra) != QNN_SUCCESS || !infra) return;
-  auto* htp = static_cast<QnnHtpDevice_Infrastructure_t*>(infra);
-  if (htp->infraType != QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) return;
-  auto& perf = htp->perfInfra;
+  if (!is_htp_) return;
+  auto* perf = htp_perf(qnn_);
+  if (!perf) return;
   if (!burst) {
-    if (has_power_config_) perf.destroyPowerConfigId(power_config_id_);
+    if (has_power_config_) perf->destroyPowerConfigId(power_config_id_);
     has_power_config_ = false;
     return;
   }
   if (!has_power_config_) {
-    if (perf.createPowerConfigId(0, 0, &power_config_id_) != QNN_SUCCESS) return;
+    if (perf->createPowerConfigId(0, 0, &power_config_id_) != QNN_SUCCESS) return;
     has_power_config_ = true;
   }
   QnnHtpPerfInfrastructure_PowerConfig_t cfg;
@@ -415,17 +552,14 @@ void QnnModel::set_performance_mode(bool burst) {
   d.busVoltageCornerMin = d.busVoltageCornerTarget = d.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
   d.setCoreParams = 1;
   d.coreVoltageCornerMin = d.coreVoltageCornerTarget = d.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-  // Poll for results instead of sleeping, and keep the RPC wake-up latency low:
-  // the loop makes one short call per 80 ms frame.
-  QnnHtpPerfInfrastructure_PowerConfig_t latency, polling;
-  std::memset(&latency, 0, sizeof(latency));
-  std::memset(&polling, 0, sizeof(polling));
-  latency.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
-  latency.rpcControlLatencyConfig = 100;  // microseconds
-  polling.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
-  polling.rpcPollingTimeConfig = 9999;  // microseconds, the maximum
-  const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, &latency, &polling, nullptr};
-  perf.setPowerConfig(power_config_id_, cfgs);
+  if (has_rpc_power_config_) {
+    const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, nullptr};
+    perf->setPowerConfig(power_config_id_, cfgs);
+  } else {
+    auto latency = rpc_latency_cfg(), polling = rpc_polling_cfg();
+    const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&cfg, &latency, &polling, nullptr};
+    perf->setPowerConfig(power_config_id_, cfgs);
+  }
 }
 
 }  // namespace phonon
