@@ -126,12 +126,18 @@ impl Default for Builder {
 
 impl Builder {
     pub fn new() -> Self {
+        Self::with_blob(BlobWriter::new())
+    }
+
+    /// Build a function against an existing `BlobWriter`, so multiple functions in one program
+    /// share a single deduplicated `weight.bin` even when one uses only a subset of weights.
+    pub fn with_blob(blob: BlobWriter) -> Self {
         Self {
             ops: Vec::new(),
             inputs: Vec::new(),
             described: Vec::new(),
             float: DType::Fp32,
-            blob: BlobWriter::new(),
+            blob,
             next: 0,
         }
     }
@@ -429,6 +435,19 @@ impl Builder {
         self.op("softmax", &[("x", x), ("axis", &ax)], dt, &sh)
     }
 
+    pub fn reduce_sum(
+        &mut self,
+        x: &Var,
+        axes: &[i32],
+        keep_dims: bool,
+        out_shape: &[usize],
+    ) -> Var {
+        let ax = self.const_i32(axes, &[axes.len()]);
+        let kd = self.const_bool(keep_dims);
+        let dt = x.dtype;
+        self.op("reduce_sum", &[("x", x), ("axes", &ax), ("keep_dims", &kd)], dt, out_shape)
+    }
+
     pub fn linear(&mut self, x: &Var, w: &Var, bias: Option<&Var>, out_shape: &[usize]) -> Var {
         let dt = x.dtype;
         match bias {
@@ -632,9 +651,13 @@ impl Builder {
         Var { name, dtype: out_dtype, shape: out_shape.to_vec() }
     }
 
-    /// Finish, producing the model and the weights blob it refers to.
-    pub fn finish_with_weights(self, outputs: &[&Var]) -> (spec::Model, Option<Vec<u8>>) {
-        let weights = (!self.blob.is_empty()).then(|| self.blob.finish());
+    /// Finish one function of a multi-function program, handing back its description, MIL
+    /// function, and the shared `BlobWriter` for subsequent functions.
+    pub fn finish_function(
+        self,
+        name: &str,
+        outputs: &[&Var],
+    ) -> (spec::FunctionDescription, m::Function, BlobWriter) {
         let block = m::Block {
             inputs: Vec::new(),
             outputs: outputs.iter().map(|v| v.name.clone()).collect(),
@@ -642,13 +665,13 @@ impl Builder {
             attributes: HashMap::new(),
         };
         let function = m::Function {
-            inputs: self.inputs.clone(),
+            inputs: self.inputs,
             opset: OPSET.to_string(),
             block_specializations: HashMap::from([(OPSET.to_string(), block)]),
             attributes: HashMap::new(),
         };
-        let feature = |name: &str, dt: DType, shape: &[usize]| spec::FeatureDescription {
-            name: name.to_string(),
+        let feature = |fname: &str, dt: DType, shape: &[usize]| spec::FeatureDescription {
+            name: fname.to_string(),
             short_description: String::new(),
             r#type: Some(spec::FeatureType {
                 is_optional: false,
@@ -658,15 +681,27 @@ impl Builder {
                 })),
             }),
         };
+        let desc = spec::FunctionDescription {
+            name: name.to_string(),
+            input: self
+                .described
+                .iter()
+                .map(|(fname, dt, shape)| feature(fname, *dt, shape))
+                .collect(),
+            output: outputs.iter().map(|v| feature(&v.name, v.dtype, &v.shape)).collect(),
+        };
+        (desc, function, self.blob)
+    }
+
+    /// Finish, producing the model and the weights blob it refers to.
+    pub fn finish_with_weights(self, outputs: &[&Var]) -> (spec::Model, Option<Vec<u8>>) {
+        let (desc, function, blob) = self.finish_function("main", outputs);
+        let weights = (!blob.is_empty()).then(|| blob.finish());
         let model = spec::Model {
             specification_version: SPEC_VERSION,
             description: Some(spec::ModelDescription {
-                input: self
-                    .described
-                    .iter()
-                    .map(|(name, dt, shape)| feature(name, *dt, shape))
-                    .collect(),
-                output: outputs.iter().map(|v| feature(&v.name, v.dtype, &v.shape)).collect(),
+                input: desc.input,
+                output: desc.output,
                 ..Default::default()
             }),
             is_updatable: false,
@@ -679,6 +714,39 @@ impl Builder {
         };
         (model, weights)
     }
+}
+
+/// Assemble a multi-function program whose functions were built over one shared `BlobWriter`.
+/// The first function is the program's default.
+pub fn program_with_blob(
+    functions_in: Vec<(spec::FunctionDescription, m::Function)>,
+    blob: BlobWriter,
+) -> Result<Built, String> {
+    let default_function_name =
+        functions_in.first().map(|(d, _)| d.name.clone()).ok_or("a program needs a function")?;
+    let mut described = Vec::with_capacity(functions_in.len());
+    let mut functions = HashMap::with_capacity(functions_in.len());
+    for (desc, func) in functions_in {
+        functions.insert(desc.name.clone(), func);
+        described.push(desc);
+    }
+    let weights = (!blob.is_empty()).then(|| blob.finish());
+    let model = spec::Model {
+        specification_version: SPEC_VERSION,
+        description: Some(spec::ModelDescription {
+            functions: described,
+            default_function_name,
+            ..Default::default()
+        }),
+        is_updatable: false,
+        r#type: Some(spec::model::Type::MlProgram(m::Program {
+            version: 1,
+            functions,
+            doc_string: String::new(),
+            attributes: HashMap::new(),
+        })),
+    };
+    Ok((model, weights))
 }
 
 /// One program from models built alone over identical weights: each model's `main` becomes the
@@ -754,5 +822,33 @@ mod tests {
     fn different_weights_or_no_function_are_refused() {
         assert!(program(vec![("a", graph(1.0, 1)), ("b", graph(2.0, 1))]).is_err());
         assert!(program(vec![]).is_err());
+    }
+
+    #[test]
+    fn program_with_blob_deduplicates_shared_subset_weights() {
+        let shared = [1.0f32; 64 * 64];
+        let extra = [2.0f32; 64 * 64];
+
+        let mut b1 = Builder::with_blob(BlobWriter::new());
+        let x1 = b1.input("x", DType::Fp32, &[1, 1, 64]);
+        let w1 = b1.const_blob(&shared, &[64, 64]);
+        let w2 = b1.const_blob(&extra, &[64, 64]);
+        let y1 = b1.linear(&x1, &w1, None, &[1, 1, 64]);
+        let y1 = b1.linear(&y1, &w2, None, &[1, 1, 64]);
+        let (d1, f1, blob) = b1.finish_function("step", &[&y1]);
+
+        let mut b2 = Builder::with_blob(blob);
+        let x2 = b2.input("x", DType::Fp32, &[1, 8, 64]);
+        let w1_again = b2.const_blob(&shared, &[64, 64]);
+        let y2 = b2.linear(&x2, &w1_again, None, &[1, 8, 64]);
+        let (d2, f2, blob) = b2.finish_function("prefill", &[&y2]);
+
+        let (model, weights) = program_with_blob(vec![(d1, f1), (d2, f2)], blob).unwrap();
+        let bytes = weights.unwrap();
+        // Only the two unique tensors (`shared` and `extra`) are stored in the blob.
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 2);
+        let desc = model.description.unwrap();
+        assert_eq!(desc.default_function_name, "step");
+        assert_eq!(desc.functions.len(), 2);
     }
 }

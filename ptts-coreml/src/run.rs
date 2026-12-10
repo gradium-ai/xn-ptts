@@ -38,6 +38,8 @@ pub struct Model {
     /// Declared element type per input, so callers can hand us f32 and we convert. Getting this
     /// wrong is silent: CoreML reinterprets the bytes and you get fp16 patterns read as f32.
     input_dtypes: HashMap<String, MLMultiArrayDataType>,
+    /// Declared static shape per input, for inspecting bundle schema (e.g. legacy vs optimized).
+    input_shapes: HashMap<String, Vec<usize>>,
     /// Declared element type per output, for pre-bound `outputBackings`.
     output_dtypes: HashMap<String, MLMultiArrayDataType>,
 }
@@ -191,7 +193,6 @@ impl Buf {
 /// allocations.
 pub struct Array {
     arr: Retained<MLMultiArray>,
-    shape: Vec<usize>,
     runs: Vec<usize>,
     inner: usize,
     len: usize,
@@ -217,7 +218,7 @@ impl Array {
         let inner = if runs.len() == 1 { len } else { *shape.last().unwrap_or(&1) };
         let extent = byte_extent_of(shape, &strides, dt);
         let ptr = unsafe { arr.dataPointer().as_ptr() as *mut u8 };
-        Ok(Self { arr, shape: shape.to_vec(), runs, inner, len, byte_extent: extent, dt, ptr })
+        Ok(Self { arr, runs, inner, len, byte_extent: extent, dt, ptr })
     }
 
     pub fn is_fp16(&self) -> bool {
@@ -226,14 +227,6 @@ impl Array {
 
     pub fn is_contiguous(&self) -> bool {
         self.runs.len() == 1 && self.runs[0] == 0
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     pub fn zero(&self) {
@@ -250,15 +243,6 @@ impl Array {
         }
     }
 
-    /// Read access to the backing f32 buffer when the array is contiguous Float32.
-    pub fn as_f32_slice(&self) -> Option<&[f32]> {
-        if !self.is_fp16() && self.is_contiguous() {
-            Some(unsafe { std::slice::from_raw_parts(self.ptr as *const f32, self.len) })
-        } else {
-            None
-        }
-    }
-
     /// Run `f` over the backing fp16 (`u16`) buffer when the array is contiguous Float16.
     pub fn with_f16_slice_mut(&self, f: impl FnOnce(&mut [u16])) -> bool {
         if self.is_fp16() && self.is_contiguous() {
@@ -269,31 +253,8 @@ impl Array {
         }
     }
 
-    /// Read access to the backing fp16 (`u16`) buffer when the array is contiguous Float16.
-    pub fn as_f16_slice(&self) -> Option<&[u16]> {
-        if self.is_fp16() && self.is_contiguous() {
-            Some(unsafe { std::slice::from_raw_parts(self.ptr as *const u16, self.len) })
-        } else {
-            None
-        }
-    }
-
     /// Write `data` into the array, converting f32 -> fp16 if needed and honouring strides.
     pub fn write_f32(&self, data: &[f32]) {
-        if self.is_contiguous() {
-            let n = data.len().min(self.len);
-            if self.is_fp16() {
-                let dst = self.ptr as *mut half::f16;
-                for (i, &v) in data[..n].iter().enumerate() {
-                    unsafe { *dst.add(i) = half::f16::from_f32(v) };
-                }
-            } else {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr as *mut f32, n);
-                }
-            }
-            return;
-        }
         let inner = self.inner;
         for (r, &base) in self.runs.iter().enumerate() {
             let src = &data[(r * inner).min(data.len())..((r + 1) * inner).min(data.len())];
@@ -317,13 +278,6 @@ impl Array {
     /// Write raw fp16 (`u16`) bits into an fp16 array, honouring strides.
     pub fn write_f16(&self, data: &[u16]) {
         debug_assert!(self.is_fp16());
-        if self.is_contiguous() {
-            let n = data.len().min(self.len);
-            unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr as *mut u16, n);
-            }
-            return;
-        }
         let inner = self.inner;
         for (r, &base) in self.runs.iter().enumerate() {
             let src = &data[(r * inner).min(data.len())..((r + 1) * inner).min(data.len())];
@@ -352,17 +306,6 @@ impl Array {
     pub fn read_f32_into(&self, out: &mut Vec<f32>) {
         out.clear();
         out.reserve(self.len);
-        if self.is_contiguous() {
-            if self.is_fp16() {
-                let src =
-                    unsafe { std::slice::from_raw_parts(self.ptr as *const half::f16, self.len) };
-                out.extend(src.iter().map(|v| v.to_f32()));
-            } else {
-                let src = unsafe { std::slice::from_raw_parts(self.ptr as *const f32, self.len) };
-                out.extend_from_slice(src);
-            }
-            return;
-        }
         let inner = self.inner;
         for &base in &self.runs {
             if self.is_fp16() {
@@ -409,16 +352,9 @@ impl Array {
                     let slot = (written + r) % ctx;
                     let src_logical = (lh * t + r) * hd;
                     let dst_off = dst_lh + slot * hd;
-                    if contiguous {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_ptr.add(src_logical),
-                                dst.add(dst_off),
-                                hd,
-                            );
-                        }
-                    } else if inner == hd {
-                        let src_off = runs[src_logical / inner];
+                    if contiguous || inner == hd {
+                        let src_off =
+                            if contiguous { src_logical } else { runs[src_logical / inner] };
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 src_ptr.add(src_off),
@@ -449,10 +385,6 @@ impl Array {
         } else {
             unsafe { *(self.ptr as *const f32).add(off) }
         }
-    }
-
-    pub fn shape(&self) -> &[usize] {
-        &self.shape
     }
 }
 
@@ -516,13 +448,18 @@ impl Model {
             unsafe { MLModel::modelWithContentsOfURL_configuration_error(&url(compiled), &cfg) }
                 .map_err(|e| format!("{}: {e:?}", compiled.display()))?;
         let mut input_dtypes = HashMap::new();
+        let mut input_shapes = HashMap::new();
         let mut output_dtypes = HashMap::new();
         unsafe {
             let desc = inner.modelDescription();
             let idescs = desc.inputDescriptionsByName();
             for name in idescs.allKeys().iter() {
                 if let Some(c) = idescs.objectForKey(&name).and_then(|d| d.multiArrayConstraint()) {
-                    input_dtypes.insert(name.to_string(), c.dataType());
+                    let key = name.to_string();
+                    let sh: Vec<usize> =
+                        c.shape().iter().map(|d| d.as_isize().max(0) as usize).collect();
+                    input_dtypes.insert(key.clone(), c.dataType());
+                    input_shapes.insert(key, sh);
                 }
             }
             let odescs = desc.outputDescriptionsByName();
@@ -532,7 +469,19 @@ impl Model {
                 }
             }
         }
-        Ok(Self { inner, input_dtypes, output_dtypes })
+        Ok(Self { inner, input_dtypes, input_shapes, output_dtypes })
+    }
+
+    pub fn has_input(&self, name: &str) -> bool {
+        self.input_dtypes.contains_key(name)
+    }
+
+    pub fn has_output(&self, name: &str) -> bool {
+        self.output_dtypes.contains_key(name)
+    }
+
+    pub fn input_shape(&self, name: &str) -> Option<&[usize]> {
+        self.input_shapes.get(name).map(Vec::as_slice)
     }
 
     /// Allocate an `Array` matching the declared dtype of input `name`.
