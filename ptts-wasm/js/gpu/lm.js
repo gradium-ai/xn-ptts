@@ -50,11 +50,12 @@ export class GpuLM {
   addLists(b) {
     const { w, W, st, X, QKV, FF, PART, TOUT, YA, ADA, CUR, HF, TF, KC, VC, DR, DW } = this;
     const sg = this.o.subgroups;
+    const dp4a = Boolean(this.o.dp4a);
     const L = {
       gemv: b.layout('gemv', ['ro', 'ro', 'rw', 'ro', 'ro', 'rw', 'ro']),
       attn: b.layout('attn', ['ro', 'rw', 'rw', 'rw', 'ro']),
       inproj: b.layout('inproj', ['rw', 'ro', 'rw', 'ro']),
-      finish: b.layout('finish', ['ro', 'ro', 'ro', 'rw', 'rw', 'rw']),
+      finish: b.layout('finish', ['ro', 'ro', 'ro', 'ro', 'ro', 'rw', 'rw', 'rw']),
       ln: b.layout('ln', ['ro', 'ro', 'rw', 'ro']),
       gemm: b.layout('gemm', ['ro', 'ro', 'rw', 'ro', 'ro']),
       rope: b.layout('rope', ['ro', 'rw', 'rw', 'rw', 'ro']),
@@ -63,7 +64,7 @@ export class GpuLM {
     };
     const geo = (N) => [K.gemvGroups(N)];
     const layerWords = S_MAX * D / 2;
-    const gv = (key, o) => b.pipe(`lm-${key}`, L.gemv, K.gemv({ sg, ...o }));
+    const gv = (key, o) => b.pipe(`lm-${key}`, L.gemv, K.gemv({ sg, dp4a, ...o }));
     const gQKV = gv('qkv', { K: 512, N: 1536, wmode: 'q8', pro: 'ln', affine: true });
     const gOUT = gv('out', { K: 512, N: 512, wmode: 'q8', pro: 'combine', res: 'add' });
     const gFC1 = gv('fc1', { K: 512, N: 2048, wmode: 'q8', pro: 'ln', affine: true, actv: 'gelu' });
@@ -72,8 +73,6 @@ export class GpuLM {
     const gADA = gv('ada', { K: 512, N: w.flow.ada.rows, wmode: 'f16', bias: true });
     const gB1 = gv('b1', { K: 512, N: 512, wmode: 'f16', pro: 'ln', affine: true, modulate: true, eps: '1e-6', bias: true, actv: 'silu' });
     const gB2 = gv('b2', { K: 512, N: 512, wmode: 'f16', bias: true, res: 'gate' });
-    // One LSD step from the noise: the latent is noise + flow (`res: add` onto `cur`).
-    const gFIN = gv('fin', { K: 512, N: 32, wmode: 'f16', pro: 'ln', modulate: true, eps: '1e-6', bias: true, res: 'add' });
     const aATT = b.pipe('lm-attn', L.attn, K.attention({ sg }));
     const iIN = b.pipe('lm-in', L.inproj, K.inproj());
     const fFIN = b.pipe('lm-finish', L.finish, K.finish({ sg }));
@@ -95,31 +94,38 @@ export class GpuLM {
       b.add('step', gB2, geo(512), { wo: B.fc2.wo, bo: B.fc2.bo, ga: i * 1536 + 1024 }, bind(TF, HF, { md: ADA }));
     });
     const fb = w.flow.blocks.length * 1536;
-    b.add('step', gFIN, geo(32), { wo: w.flow.final.wo, bo: w.flow.final.bo, sh: fb, sc: fb + 512 }, bind(HF, CUR, { md: ADA }));
-    b.add('step', fFIN, [1], { wo: w.top.inLinear.wo, lg: w.top.eosW, lb: w.top.eosB, sh: w.top.cond, a0: bits(this.o.eosThreshold) }, [CUR, TOUT, W, X, this.LATS, st]);
+    b.add('step', fFIN, [1], {
+      wo: w.top.inLinear.wo, so: w.flow.final.wo, bo: w.flow.final.bo,
+      lg: w.top.eosW, lb: w.top.eosB, sh: fb, sc: fb + 512, ga: w.top.cond,
+      a0: bits(this.o.eosThreshold),
+    }, [CUR, TOUT, W, HF, ADA, X, this.LATS, st]);
 
     // The prompt: every row through each layer at once (st.rows rows from position st.pos).
     const { ROWS, PH, PQKV, PQ, PATT, PFF } = this;
     const pLN = b.pipe('lm-pln', L.ln, K.layerNorm({ sg }));
-    const mm = (key, o) => b.pipe(`lm-p${key}`, L.gemm, K.gemm({ wmode: 'q8', rowsFromState: true, ...o }));
-    const pQKV = mm('qkv', { K: 512, N: 1536 });
-    const pOUT = mm('out', { K: 512, N: 512, res: 'addy' });
-    const pFC1 = mm('fc1', { K: 512, N: 2048, act: 'gelu' });
-    const pFC2 = mm('fc2', { K: 2048, N: 512, res: 'addy' });
+    // Use 32x16 tiles for N=512 (32+ WGs even for short prompts) and 32x32 for wide N>=1536 (48+ WGs).
+    const mm = (key, o) => b.pipe(`lm-p${key}`, L.gemm, K.gemm({ wmode: 'q8', dp4a, rowsFromState: true, ...o }));
+    const pQKV = mm('qkv', { K: 512, N: 1536, tile: '32x32' });
+    const pOUT = mm('out', { K: 512, N: 512, tile: '32x16', res: 'addy' });
+    const pFC1 = mm('fc1', { K: 512, N: 2048, tile: '32x32', act: 'gelu' });
+    const pFC2 = mm('fc2', { K: 2048, N: 512, tile: '32x16', res: 'addy' });
     const pROPE = b.pipe('lm-prope', L.rope, K.promptRope());
     const pATT = b.pipe('lm-pattn', L.pattn, K.promptAttention({ sg }));
     const pADV = b.pipe('lm-padv', L.padv, K.promptAdvance());
-    const tiles = (N) => (M) => [Math.ceil(N / 64), Math.ceil(M / 64)];
+    const tiles = (N, tile) => {
+      const [bm, bn] = K.gemmTileDims(tile);
+      return (M) => [Math.ceil(N / bn), Math.ceil(M / bm)];
+    };
     const rows = (M) => [M];
     w.layers.forEach((Ly, l) => {
       b.add('prompt', pLN, rows, { lg: Ly.n1w, lb: Ly.n1b }, [ROWS, W, PH, st]);
-      b.add('prompt', pQKV, tiles(1536), { arow: 512, wo: Ly.qkv.wo, so: Ly.qkv.so }, [PH, W, PQKV, DR, st]);
+      b.add('prompt', pQKV, tiles(1536, '32x32'), { arow: 512, wo: Ly.qkv.wo, so: Ly.qkv.so }, [PH, W, PQKV, DR, st]);
       b.add('prompt', pROPE, rows, { ko: l * layerWords }, [PQKV, PQ, KC, VC, st]);
       b.add('prompt', pATT, (M) => [M, 8], { ko: l * layerWords }, [PQ, KC, VC, PATT, st]);
-      b.add('prompt', pOUT, tiles(512), { arow: 512, wo: Ly.out.wo, so: Ly.out.so }, [PATT, W, ROWS, DR, st]);
+      b.add('prompt', pOUT, tiles(512, '32x16'), { arow: 512, wo: Ly.out.wo, so: Ly.out.so }, [PATT, W, ROWS, DR, st]);
       b.add('prompt', pLN, rows, { lg: Ly.n2w, lb: Ly.n2b }, [ROWS, W, PH, st]);
-      b.add('prompt', pFC1, tiles(2048), { arow: 512, wo: Ly.fc1.wo, so: Ly.fc1.so }, [PH, W, PFF, DR, st]);
-      b.add('prompt', pFC2, tiles(512), { arow: 2048, wo: Ly.fc2.wo, so: Ly.fc2.so }, [PFF, W, ROWS, DR, st]);
+      b.add('prompt', pFC1, tiles(2048, '32x32'), { arow: 512, wo: Ly.fc1.wo, so: Ly.fc1.so }, [PH, W, PFF, DR, st]);
+      b.add('prompt', pFC2, tiles(512, '32x16'), { arow: 2048, wo: Ly.fc2.wo, so: Ly.fc2.so }, [PFF, W, ROWS, DR, st]);
     });
     b.add('prompt', pADV, [1], {}, [st]);
   }

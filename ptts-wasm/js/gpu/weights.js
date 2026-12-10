@@ -14,10 +14,8 @@ import { GGML, tensorBytes } from './gguf.js';
 const f32buf = new Float32Array(1);
 const u32buf = new Uint32Array(f32buf.buffer);
 
-/** f32 -> f16 bits, round to nearest even. */
-export function toHalf(v) {
-  f32buf[0] = v;
-  const x = u32buf[0];
+/** f32 bit pattern -> f16 bits, round to nearest even. */
+function f32BitsToHalf(x) {
   const sign = (x >>> 16) & 0x8000;
   const e = (x >>> 23) & 0xff;
   let man = x & 0x7fffff;
@@ -30,6 +28,12 @@ export function toHalf(v) {
     return sign | ((man + 0xfff + ((man >>> 13) & 1)) >>> 13);
   }
   return sign | ((exp << 10) + ((man + 0xfff + ((man >>> 13) & 1)) >>> 13));
+}
+
+/** f32 -> f16 bits, round to nearest even. */
+export function toHalf(v) {
+  f32buf[0] = v;
+  return f32BitsToHalf(u32buf[0]);
 }
 
 export function fromHalf(h) {
@@ -89,8 +93,13 @@ class Blob {
   }
   f32(v) { return this.push(new Uint32Array(new Float32Array(v).buffer)); }
   f16(m) {
-    const w = new Uint32Array(Math.ceil(m.length / 2));
-    for (let i = 0; i < m.length; i += 2) w[i >> 1] = (toHalf(m[i]) | ((i + 1 < m.length ? toHalf(m[i + 1]) : 0) << 16)) >>> 0;
+    const f = m instanceof Float32Array ? m : new Float32Array(m);
+    const u = new Uint32Array(f.buffer, f.byteOffset, f.length);
+    const len = u.length;
+    const w = new Uint32Array((len + 1) >> 1);
+    const even = len & ~1;
+    for (let i = 0; i < even; i += 2) w[i >> 1] = (f32BitsToHalf(u[i]) | (f32BitsToHalf(u[i + 1]) << 16)) >>> 0;
+    if (even < len) w[even >> 1] = f32BitsToHalf(u[even]) >>> 0;
     return { wo: this.push(w) / 4 };
   }
   /** A q8_0 tensor's 34-byte blocks split into int8 words and f16 scale pairs. */
