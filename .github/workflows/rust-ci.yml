@@ -422,7 +422,8 @@ jobs:
           fi
       # `speak.c` against the C interface: on macOS its Core ML engine, which needs the
       # checkpoint exported first, and elsewhere its CPU one, which reads the checkpoint the
-      # command just downloaded. Not on Windows, whose linker takes different flags.
+      # command just downloaded, and also speaks in a voice file kept outside it, through
+      # `ptts_add_voice`. Not on Windows, whose linker takes different flags.
       - name: Speak through the C interface
         if: runner.os != 'Windows'
         shell: bash
@@ -445,6 +446,11 @@ jobs:
           cc -std=c11 -O2 ptts-ffi/examples/speak.c -I ptts-ffi/include -L target/release -lptts_ffi \
             -Wl,-rpath,"$PWD/target/release" -o "$RUNNER_TEMP/speak"
           "$RUNNER_TEMP/speak" "$model" en "$SPEECH_TEXT" "speech/${{ matrix.name }}-$name.wav"
+          if [ "$RUNNER_OS" != macOS ]; then
+            cp "$model/default-voice.safetensors" "$RUNNER_TEMP/added.safetensors"
+            "$RUNNER_TEMP/speak" "$model" en "$SPEECH_TEXT" "speech/${{ matrix.name }}-$name-added-voice.wav" \
+              "$RUNNER_TEMP/added.safetensors"
+          fi
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

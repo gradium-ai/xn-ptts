@@ -82,6 +82,14 @@ impl Engine {
         Ok(())
     }
 
+    /// Add the voice file at `path` as `name`, replacing a voice of that name. The loader
+    /// refuses a file made for another model, by the encoder its metadata records.
+    pub fn add_voice(&mut self, name: &str, path: &Path) -> Result<(), String> {
+        self.synth.add_voice_file(name, path).map_err(|e| e.to_string())?;
+        self.voices = self.synth.voices();
+        Ok(())
+    }
+
     /// Normalize text as `lang` from the next utterance on.
     pub fn set_language(&mut self, lang: &str) -> Result<(), String> {
         self.normalize = lang.parse::<Normalize>().map_err(|e| e.to_string())?;

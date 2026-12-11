@@ -39,6 +39,10 @@ bool ptts_speak(PttsHandle *h, const char *text, PttsFrameFn cb, void *user, Ptt
 /// NUL-separated voice names, ending in a second NUL. Borrowed.
 const char *ptts_voices(const PttsHandle *h);
 bool ptts_set_voice(PttsHandle *h, const char *name);
+/// Add the voice file at `path` (from the voice catalog or Gradium Studio, say) as `name`, replacing
+/// a voice of that name. The file can be anywhere. A file made for another model is refused. The
+/// block ptts_voices returned before is invalid after a success. Not supported on Core ML bundles yet.
+bool ptts_add_voice(PttsHandle *h, const char *name, const char *path);
 /// Normalize text as `lang` (a code ptts_new takes, or none) from the next ptts_speak on, with no reload.
 bool ptts_set_language(PttsHandle *h, const char *lang);
 /// The languages the model was trained for, NUL-separated like ptts_voices. Borrowed.

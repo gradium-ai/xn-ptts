@@ -84,8 +84,9 @@ hf download gradium/phonon-31m-en config.json tokenizer.json model.q8.gguf defau
 
 The [README](../README.md#model-setup) lists the other models. The Phonon 40m models are gated:
 accept the terms on the model's Hugging Face page before you download them. To add a voice, put
-its file in `voices/`. It can come from the [voice catalog](../README.md#voices) or from Gradium
-Studio.
+its file in `voices/`, or, when that folder is read-only or replaced on updates, keep it anywhere
+and load it with `ptts_add_voice`. It can come from the [voice catalog](../README.md#voices) or
+from Gradium Studio.
 
 **macOS and iOS** load a Core ML bundle. Each
 [release](https://github.com/gradium-ai/xn-ptts/releases) has one for the default model, as
@@ -96,13 +97,14 @@ writable.
 
 ## 3. The interface
 
-[`ptts.h`](include/ptts.h) has ten calls for speaking:
+[`ptts.h`](include/ptts.h) has eleven calls for speaking:
 
 | Call | What it does |
 |---|---|
 | `ptts_new(dir, unit, lang)` | Load the model folder. This is the slow call. |
 | `ptts_voices(h)` | The voice names, as one block of NUL-separated strings. |
 | `ptts_set_voice(h, name)` | Speak in one of them from now on. |
+| `ptts_add_voice(h, name, path)` | Add a voice file from anywhere, replacing a voice of that name. A file made for another model is refused. Not on Core ML bundles yet. |
 | `ptts_languages(h)` | The languages the model was trained for, in the same format. |
 | `ptts_set_language(h, lang)` | Normalize text as `lang` from now on, with no reload. |
 | `ptts_set_temperature(h, t)` | Sample at temperature `t` from now on. Higher varies more, 0 removes the randomness. |
@@ -123,9 +125,10 @@ Every binding follows the same rules:
   `it`, `nl` and `ja` normalize numbers and symbols for that language, and `none` reads the text
   as written.
 - **Errors.** `ptts_new` returns `NULL` on failure, and `ptts_speak`, `ptts_set_voice`,
-  `ptts_set_language` and `ptts_set_temperature` return `false`. Then `ptts_last_error` says why.
+  `ptts_add_voice`, `ptts_set_language` and `ptts_set_temperature` return `false`. Then `ptts_last_error` says why.
 - **Strings from the library are borrowed.** Those from `ptts_voices`, `ptts_languages` and
-  `ptts_last_error` belong to the library: copy them if you keep them.
+  `ptts_last_error` belong to the library: copy them if you keep them. `ptts_add_voice` replaces
+  the block of voice names.
 - **Set the thread count** of the CPU engine with the `RAYON_NUM_THREADS` environment variable,
   before the first `ptts_new`. The default is one thread per core, which is usually more than one
   stream of speech can use. Measure on your target machines.

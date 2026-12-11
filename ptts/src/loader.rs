@@ -365,22 +365,30 @@ pub(crate) fn project_latents<B: Backend>(
     Ok(proj.forward(&latents)?)
 }
 
-/// Fails if the voice file's safetensors `header` records a `model_ext` that is not one of
-/// `embeddings_ext`. A file that records none is accepted: older voices predate the metadata.
+/// Fails if the voice file's safetensors `header` records the encoder it was made with and that
+/// is not one of `embeddings_ext`. The record is a `model_ext` of `sig@epoch`, or, as the voice
+/// catalog and Gradium Studio write it, `sig` and `epoch` apart. A file that records neither is
+/// accepted: older voices predate the metadata.
 fn check_model_ext(header: &[u8], label: &str, embeddings_ext: &[String]) -> Result<()> {
     // Not `SafeTensors::read_metadata`: it validates that the buffer holds the
     // tensor data as well as the header, which is exactly what is not read here.
     let header: serde_json::Value = serde_json::from_slice(header).map_err(|e| {
         Error::invalid_data(format!("cannot parse safetensors header of {label}: {e}"))
     })?;
-    if let Some(voice_model_ext) = header.get("__metadata__").and_then(|m| m.get("model_ext"))
-        && let Some(voice_model_ext) = voice_model_ext.as_str()
-    {
+    let metadata = header.get("__metadata__");
+    let field = |key: &str| metadata.and_then(|m| m.get(key)).and_then(|v| v.as_str());
+    let voice_model_ext = match (field("model_ext"), field("sig"), field("epoch")) {
+        (Some(ext), _, _) => Some(ext.to_string()),
+        (None, Some(sig), Some(epoch)) => Some(format!("{sig}@{epoch}")),
+        _ => None,
+    };
+    if let Some(voice_model_ext) = voice_model_ext {
         tracing::info!(?voice_model_ext, "voice embedding model_ext from metadata");
-        if !embeddings_ext.iter().any(|ext| ext == voice_model_ext) {
+        if !embeddings_ext.contains(&voice_model_ext) {
             return Err(Error::invalid_data(format!(
-                "voice embedding model_ext '{voice_model_ext}' is not one of config \
-                 embeddings_ext {embeddings_ext:?}"
+                "{label} was made for another model: it was encoded by '{voice_model_ext}', \
+                 and this model takes voices encoded by {embeddings_ext:?} (its config's \
+                 embeddings_ext)"
             )));
         }
     }
@@ -553,6 +561,28 @@ mod tests {
         // A voice from before the metadata existed is accepted as-is.
         let bare = write("ptts-loader-voice-bare.safetensors", &format!(r#"{{{tensor}}}"#));
         check_model_ext(&read_safetensors_header(&bare).unwrap(), "voice", &ext("abc@1")).unwrap();
+    }
+
+    #[test]
+    fn model_ext_is_read_from_sig_and_epoch() {
+        // As the voice catalog and Gradium Studio write it: `sig` and `epoch`, no `model_ext`.
+        let header = |metadata: &str| {
+            format!(
+                r#"{{"__metadata__":{{{metadata}}},"speaker_wavs":{{"dtype":"F32","shape":[1,1,1],"data_offsets":[0,4]}}}}"#
+            )
+        };
+        let ext = vec!["ba7a5a45@300".to_string()];
+        let check = |metadata: &str| check_model_ext(header(metadata).as_bytes(), "voice", &ext);
+
+        check(r#""sig":"ba7a5a45","epoch":"300""#).unwrap();
+        let err = check(r#""sig":"0e03182e","epoch":"200""#).unwrap_err().to_string();
+        assert!(
+            err.contains("voice was made for another model: it was encoded by '0e03182e@200'"),
+            "{err}"
+        );
+        // `model_ext` wins when both are there; half of the pair is no record at all.
+        check(r#""model_ext":"ba7a5a45@300","sig":"x","epoch":"1""#).unwrap();
+        check(r#""sig":"0e03182e""#).unwrap();
     }
 
     #[test]
