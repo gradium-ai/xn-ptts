@@ -13,6 +13,10 @@
       "types": "./wasm/phonon_tts.d.ts",
       "default": "./wasm/phonon_tts.js"
     },
+    "./raw-threads": {
+      "types": "./wasm-threads/phonon_tts.d.ts",
+      "default": "./wasm-threads/phonon_tts.js"
+    },
     "./worker.js": "./worker.js",
     "./wasm/phonon_tts_bg.wasm": "./wasm/phonon_tts_bg.wasm",
     "./wasm-threads/phonon_tts_bg.wasm": "./wasm-threads/phonon_tts_bg.wasm",
