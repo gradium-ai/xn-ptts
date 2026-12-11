@@ -61,7 +61,7 @@ use crate::comp::{AudioModule, Chain, ModuleConfig};
 use crate::conditioners::Conditioners;
 use crate::flow_lm::{NormalRng, StepInput};
 use crate::loader;
-use crate::plan::{self, Chunk, EosPolicy};
+use crate::plan::{self, Chunk, EosPolicy, FadeIn};
 use crate::preprocess::Normalize;
 use crate::step_graph::{GRAPH_SIZES, GraphPool, StepGraph};
 use crate::tts_model::{MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState};
@@ -1015,6 +1015,7 @@ impl<Q: BackendQ> SessionOf<Q> {
             let decode_handle = std::thread::spawn(move || {
                 let mut first_tx = Some(first_tx);
                 let mut state = mimi_init.clone();
+                let mut fade = FadeIn::new(decode_model.sample_rate());
                 // The post-processing chain delays its output: its first `skip` samples are the
                 // zeros it was primed with, dropped here, and the stream's last are flushed below.
                 let mut skip = post.latency();
@@ -1022,6 +1023,7 @@ impl<Q: BackendQ> SessionOf<Q> {
                     let first = match frame {
                         Frame::ChunkEnd => {
                             state = mimi_init.clone();
+                            fade.restart();
                             continue;
                         }
                         Frame::Latent(latent) => match decode_model.mimi_latent(latent) {
@@ -1070,13 +1072,7 @@ impl<Q: BackendQ> SessionOf<Q> {
                     let pcm = decode_model
                         .decode_latent(&latent, &mut state)
                         .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())
-                        .map(|mut pcm| {
-                            post.process(&mut pcm);
-                            let n = skip.min(pcm.len());
-                            skip -= n;
-                            pcm.drain(..n);
-                            pcm
-                        })
+                        .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
                         .map_err(Error::from);
                     let failed = pcm.is_err();
                     if decode_tx.send(pcm).is_err() || failed {
@@ -1087,6 +1083,7 @@ impl<Q: BackendQ> SessionOf<Q> {
                     }
                     if reset_after {
                         state = mimi_init.clone();
+                        fade.restart();
                     }
                 }
                 let latency = post.latency();
@@ -1217,6 +1214,21 @@ impl Drop for InFlight {
 const PCM_QUEUE: usize = 4;
 const LATENT_QUEUE: usize = 16;
 const DECODE_BATCH: usize = LATENT_QUEUE;
+
+/// Fade, post-process and drop the chain's primed samples from one decoded block.
+fn finish_pcm(
+    mut pcm: Vec<f32>,
+    fade: &mut FadeIn,
+    post: &mut Chain,
+    skip: &mut usize,
+) -> Vec<f32> {
+    fade.apply(&mut pcm);
+    post.process(&mut pcm);
+    let n = (*skip).min(pcm.len());
+    *skip -= n;
+    pcm.drain(..n);
+    pcm
+}
 
 /// Messages from the flow-LM thread to the decoder thread.
 enum Frame<Q: BackendQ> {
@@ -1381,6 +1393,7 @@ fn run_inline<Q: BackendQ>(
     mut post: Chain,
 ) -> Result<()> {
     let mut mimi_state = mimi_init.clone();
+    let mut fade = FadeIn::new(model.sample_rate());
     // The post-processing chain delays its output: its first `skip` samples are the zeros it
     // was primed with, dropped here, and the stream's last are flushed below.
     let mut skip = post.latency();
@@ -1395,13 +1408,7 @@ fn run_inline<Q: BackendQ>(
             let pcm = model
                 .decode_latent(&next, &mut mimi_state)
                 .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())
-                .map(|mut pcm| {
-                    post.process(&mut pcm);
-                    let n = skip.min(pcm.len());
-                    skip -= n;
-                    pcm.drain(..n);
-                    pcm
-                })
+                .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
                 .map_err(Error::from);
             let failed = pcm.is_err();
             // A closed channel means the consumer went away; stop quietly and let the caller
@@ -1417,6 +1424,7 @@ fn run_inline<Q: BackendQ>(
             prev = Some(next);
         }
         mimi_state = mimi_init.clone();
+        fade.restart();
     }
     let latency = post.latency();
     if latency > skip {

@@ -4,12 +4,15 @@
 //! `ptts_coreml`'s.
 
 use crate::{PTTS_UNIT_ANE, PTTS_UNIT_CPU, PttsResult};
-use ptts::plan::Chunk;
+use ptts::plan::{Chunk, FadeIn};
 use ptts::preprocess::Normalize;
 use ptts_coreml::Weights;
 use ptts_coreml::phonon::driver::{Config, Phonon, Voice};
 use ptts_coreml::run::Compute;
 use std::path::{Path, PathBuf};
+
+/// The rate of the audio the C API hands out.
+const SAMPLE_RATE: usize = 24_000;
 
 pub struct Engine {
     phonon: Phonon,
@@ -108,6 +111,14 @@ impl Engine {
         self.phonon.set_voice(load_voice(&self.dir, name)?)
     }
 
+    /// Not supported yet: a bundle's voices are projected by the exporter, and the bundle
+    /// carries no speaker projection to do it for a voice file such as the catalog's.
+    pub fn add_voice(&mut self, _name: &str, _path: &Path) -> Result<(), String> {
+        Err("adding a voice is not supported for Core ML bundles yet; export the bundle with \
+             the voice in the checkpoint's voices/ folder"
+            .into())
+    }
+
     /// Normalize text as `lang` from the next utterance on.
     pub fn set_language(&mut self, lang: &str) -> Result<(), String> {
         self.normalize = lang.parse::<Normalize>().map_err(|e| e.to_string())?;
@@ -166,6 +177,8 @@ impl Engine {
         let mut pcm_buf = Vec::new();
         for chunk in chunks {
             let (tokens, budget) = (&chunk.tokens, chunk.frame_budget);
+            // Mimi starts each chunk from a blank state; the fade hides the burst that makes.
+            let mut fade = FadeIn::new(SAMPLE_RATE);
             let t = self.phonon.generate(
                 tokens,
                 chunk.frames_after_eos,
@@ -175,6 +188,7 @@ impl Engine {
                     // rather than send it to the speaker.
                     pcm_buf.clear();
                     pcm_buf.extend(pcm.iter().map(|v| if v.is_finite() { *v } else { 0.0 }));
+                    fade.apply(&mut pcm_buf);
                     sink(&pcm_buf)
                 },
             )?;

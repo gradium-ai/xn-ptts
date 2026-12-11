@@ -1,8 +1,11 @@
 mod api;
+mod asr_model;
 mod compat;
 mod encoder;
-mod model;
 mod mp3;
+mod speech;
+mod transcription;
+mod tts_model;
 mod wyoming;
 
 use anyhow::{Context, Result};
@@ -16,7 +19,9 @@ use tracing_subscriber::prelude::*;
 
 #[derive(Parser, Debug)]
 #[command(name = "ptts-openai-server")]
-#[command(about = "OpenAI-compatible speech server for Phonon")]
+#[command(
+    about = "OpenAI-compatible speech server for Phonon text-to-speech and Graphon speech-to-text"
+)]
 struct Args {
     #[arg(long, default_value = "0.0.0.0:8880", env = "PTTS_ADDR")]
     addr: String,
@@ -26,14 +31,23 @@ struct Args {
     #[arg(long, env = "PTTS_WYOMING_ADDR")]
     wyoming_addr: Option<String>,
 
-    /// Maximum simultaneous speech generations. Excess requests receive HTTP 429.
+    /// Maximum simultaneous requests in each direction, speech generations and transcriptions
+    /// counted apart. Excess HTTP requests receive 429; Wyoming ones wait.
     #[arg(long, default_value = "1", env = "PTTS_MAX_CONCURRENT_REQUESTS", value_parser = parse_request_limit)]
     max_concurrent_requests: std::num::NonZeroUsize,
 
-    /// Model to load: a local checkpoint folder or a `config.json` in one, or a Hugging Face repo as
-    /// `hf://owner/name` or `hf://owner/name@revision`. Use a commit as the revision to reproduce a
-    /// release. Defaults to the default model, downloaded from the Hub and cached on first use.
-    #[arg(long, env = "PTTS_MODEL")]
+    /// Device the models run on: auto, cpu, cuda, vulkan or metal. `auto` picks the GPU backend
+    /// this build was compiled with, if any, and the CPU otherwise or when that GPU fails to
+    /// start. Speech-to-text runs on CUDA for Graphon with f32 weights, and on the CPU
+    /// otherwise: `auto` picks between them, and Metal or Vulkan take the CPU.
+    #[arg(long, default_value = "auto", env = "PTTS_DEVICE")]
+    device: String,
+
+    /// Text-to-speech model to serve: a local checkpoint folder or a `config.json` in one, or a
+    /// Hugging Face repo as `hf://owner/name` or `hf://owner/name@revision`. Use a commit as the
+    /// revision to reproduce a release. Defaults to the default model, downloaded from the Hub
+    /// and cached on first use; `none` serves no text-to-speech.
+    #[arg(long, visible_alias = "tts-model", env = "PTTS_MODEL", help_heading = "Text to speech")]
     model: Option<String>,
 
     /// Deprecated: a local model or a bare Hugging Face repo ID. Use --model.
@@ -47,7 +61,7 @@ struct Args {
     /// Optional directory of additional voice safetensors to load. Each
     /// `*.safetensors` file is loaded as a voice keyed by its file stem; load
     /// errors are logged and skipped rather than fatal.
-    #[arg(long, env = "PTTS_VOICE_DIR")]
+    #[arg(long, env = "PTTS_VOICE_DIR", help_heading = "Text to speech")]
     voice_dir: Option<std::path::PathBuf>,
 
     /// Voice catalog whose voices in --lang are served besides the checkpoint's: a Hugging Face
@@ -55,38 +69,45 @@ struct Args {
     /// one `{"name", "filename"}` object per line with `filename` relative to the catalog.
     /// Defaults to the default voice catalog; empty for none. Voices that fail to load are logged
     /// and skipped.
-    #[arg(long, env = "PTTS_VOICE_CATALOG", default_value = ptts::voice_catalog::DEFAULT_VOICE_CATALOG)]
+    #[arg(long, env = "PTTS_VOICE_CATALOG", default_value = ptts::voice_catalog::DEFAULT_VOICE_CATALOG, help_heading = "Text to speech")]
     voice_catalog: String,
 
-    #[arg(long, default_value_t = 0.3, env = "PTTS_TEMPERATURE")]
+    /// The voice of requests that name none or ask for `default`, over the HTTP API and
+    /// Wyoming: a voice of this server, in any case, from the checkpoint, --voice-dir or the
+    /// catalog. Not set, the checkpoint's own default voice, which speaks English in the
+    /// published checkpoints, so set it when --lang is another language.
+    #[arg(long, env = "PTTS_VOICE", help_heading = "Text to speech")]
+    voice: Option<String>,
+
+    #[arg(long, default_value_t = 0.3, env = "PTTS_TEMPERATURE", help_heading = "Text to speech")]
     temperature: f32,
 
-    #[arg(long, default_value_t = 4242424242424242, env = "PTTS_SEED")]
+    #[arg(
+        long,
+        default_value_t = 4242424242424242,
+        env = "PTTS_SEED",
+        help_heading = "Text to speech"
+    )]
     seed: u64,
-
-    /// Device to run on: auto, cpu, cuda, vulkan or metal. `auto` picks the GPU backend this
-    /// build was compiled with, if any, and the CPU otherwise or when that GPU fails to start.
-    #[arg(long, default_value = "auto", env = "PTTS_DEVICE")]
-    device: String,
 
     /// Quantization for the flow_lm transformer linear weights.
     /// One of: q8|q8_0, q8_1, q8k, q6k, q5|q5_0, q5_1, q5k, q4|q4_0, q4_1, q4k.
     /// CPU only.
-    #[arg(long, env = "PTTS_QUANT")]
+    #[arg(long, env = "PTTS_QUANT", help_heading = "Text to speech")]
     quant: Option<String>,
 
     /// Language incoming text is normalized as before tokenizing: `en`, `fr`, `de`, `es`, `pt`,
-    /// `ar`, `hi`, `ko`, `pl`, `sv`, `fi`, `no`, `it`, `nl` or `ja`. Required:
-    /// the spoken forms differ per language, so there is nothing safe to guess.
+    /// `ar`, `hi`, `ko`, `pl`, `sv`, `fi`, `no`, `it`, `nl` or `ja`. Required to serve
+    /// text-to-speech: the spoken forms differ per language, so there is nothing safe to guess.
     /// `none` serves the text as written, which the model reads less well.
-    #[arg(long, env = "PTTS_LANG")]
-    lang: String,
+    #[arg(long, env = "PTTS_LANG", help_heading = "Text to speech")]
+    lang: Option<String>,
 
     /// Which word rewrites run on the normalized text: `default` (numbers, currency,
     /// dashed-digits, codes, emails, urls, abbreviations, elongations, local-dates), `all` (those and phones,
     /// times, dates), `none`, or a comma-separated list of rule names. Has no effect with
     /// `--lang none`.
-    #[arg(long, default_value = "default", env = "PTTS_REWRITES")]
+    #[arg(long, default_value = "default", env = "PTTS_REWRITES", help_heading = "Text to speech")]
     rewrites: String,
 
     /// Set one of the checkpoint's conditioners, e.g. `duration_delta=0.5`; repeatable. Those
@@ -95,7 +116,8 @@ struct Args {
         long = "condition",
         value_name = "NAME=VALUE",
         env = "PTTS_CONDITION",
-        value_delimiter = ','
+        value_delimiter = ',',
+        help_heading = "Text to speech"
     )]
     conditions: Vec<String>,
 
@@ -106,35 +128,61 @@ struct Args {
         long = "voice-alias",
         value_name = "ALIAS=VOICE",
         env = "PTTS_VOICE_ALIAS",
-        value_delimiter = ','
+        value_delimiter = ',',
+        help_heading = "Text to speech"
     )]
     voice_aliases: Vec<String>,
 
     /// Accept each of OpenAI's own voice names, such as `alloy`, as this voice, or `default` for
     /// the default voice. For clients that only offer those names. A `--voice-alias` for one of
     /// them wins. Off when not set.
-    #[arg(long, value_name = "VOICE", env = "PTTS_OPENAI_VOICES")]
+    #[arg(long, value_name = "VOICE", env = "PTTS_OPENAI_VOICES", help_heading = "Text to speech")]
     openai_voices: Option<String>,
 
     /// Accept a `speed` other than 1, up to OpenAI's range of 0.25 to 4, and ignore it: the
     /// model has no rate control, so speech is always at the normal rate. For clients that
     /// always send a speed. Without it, such a request is an error.
-    #[arg(long, env = "PTTS_IGNORE_SPEED")]
+    #[arg(long, env = "PTTS_IGNORE_SPEED", help_heading = "Text to speech")]
     ignore_speed: bool,
 
     /// Raise (or lower) the output level by this many dB, for example `3`. A limiter keeps
     /// raised peaks below -1 dBFS, so nothing clips. Applies to the HTTP API and Wyoming.
-    #[arg(long, default_value_t = 0.0, env = "PTTS_GAIN_DB", allow_negative_numbers = true)]
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        env = "PTTS_GAIN_DB",
+        allow_negative_numbers = true,
+        help_heading = "Text to speech"
+    )]
     gain_db: f32,
+
+    /// Speech-to-text model to serve, a Graphon or Graphlet export: a local folder with its
+    /// config.json, weights and tokenizer.json, or a Hugging Face repo as `hf://owner/name` or
+    /// `hf://owner/name@revision`. None by default.
+    #[arg(long, env = "PTTS_ASR_MODEL", help_heading = "Speech to text")]
+    asr_model: Option<String>,
+
+    /// Weights of the speech-to-text model's linears: f32, or q8_0, read from the export's
+    /// q8_0 GGUF files when it has them and quantized at load otherwise.
+    #[arg(long, default_value = "f32", env = "PTTS_ASR_QUANT", help_heading = "Speech to text")]
+    asr_quant: String,
 }
 
 impl Args {
-    /// The deprecated flags are checked here rather than by clap, whose errors would name the
-    /// hidden flags, not the variable left over from an older setup.
-    fn model_source(&self) -> Result<String> {
+    /// The text-to-speech model, or `None` for `none`. The deprecated flags are checked here
+    /// rather than by clap, whose errors would name the hidden flags, not the variable left over
+    /// from an older setup.
+    fn model_source(&self) -> Result<Option<String>> {
         // Compose files pass `PTTS_MODEL=` for "not set".
         let model = self.model.as_ref().filter(|m| !m.is_empty());
-        match (model, &self.config) {
+        if model.is_some_and(|m| m.eq_ignore_ascii_case("none")) {
+            anyhow::ensure!(
+                self.config.is_none(),
+                "PTTS_MODEL=none serves no text-to-speech: unset PTTS_CONFIG (or --config)"
+            );
+            return Ok(None);
+        }
+        let source = match (model, &self.config) {
             (Some(_), Some(_)) => {
                 anyhow::bail!("PTTS_MODEL replaces PTTS_CONFIG: unset PTTS_CONFIG (or --config)")
             }
@@ -148,7 +196,13 @@ impl Args {
                 Ok(ptts::checkpoint::legacy_source(config, self.revision.as_deref())?)
             }
             (None, None) => Ok(ptts::checkpoint::DEFAULT_MODEL.to_string()),
-        }
+        };
+        source.map(Some)
+    }
+
+    /// The speech-to-text model, if one is named. Compose files pass `PTTS_ASR_MODEL=` for none.
+    fn asr_source(&self) -> Option<&str> {
+        self.asr_model.as_deref().map(str::trim).filter(|m| !m.is_empty())
     }
 }
 
@@ -182,10 +236,14 @@ async fn main() -> Result<()> {
 
     // The weight loading after the download is CPU-bound and blocks the runtime thread, which is
     // fine here: nothing is served until it is done.
-    let app_state = build_app_state(&args).await?;
+    let (tts, asr) = (load_tts(&args).await?, load_asr(&args).await?);
+    let mut routes = vec![];
+    routes.extend(tts.as_ref().map(|_| "/v1/audio/speech"));
+    routes.extend(asr.as_ref().map(|_| "/v1/audio/transcriptions"));
+    anyhow::ensure!(!routes.is_empty(), "nothing to serve: --model is none and no --asr-model");
 
     if let Some(addr) = &args.wyoming_addr {
-        let server = std::sync::Arc::new(wyoming::Server::new(&app_state)?);
+        let server = std::sync::Arc::new(wyoming::Server::new(tts.as_ref(), asr.as_ref())?);
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("cannot listen for Wyoming on {addr}"))?;
@@ -193,16 +251,28 @@ async fn main() -> Result<()> {
         tokio::spawn(wyoming::serve(listener, server));
     }
 
+    // Every route is there; one of a direction without a model answers 501.
+    let upload_limit = axum::extract::DefaultBodyLimit::max(transcription::MAX_UPLOAD_BYTES);
     let app = Router::new()
-        .route("/v1/audio/speech", post(api::speech))
-        .route("/v1/audio/voices", get(api::voices))
-        .route("/v1/models", get(api::models))
-        .route("/health", get(api::health))
-        .with_state(app_state)
+        .route("/v1/audio/speech", post(speech::speech))
+        .route("/v1/audio/voices", get(speech::voices))
+        .with_state(tts.clone())
+        .merge(
+            Router::new()
+                .route("/v1/audio/transcriptions", post(transcription::transcriptions))
+                .layer(upload_limit)
+                .with_state(asr.clone()),
+        )
+        .merge(
+            Router::new()
+                .route("/v1/models", get(api::models))
+                .route("/health", get(api::health))
+                .with_state((tts, asr)),
+        )
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
-    tracing::info!(addr = %args.addr, "listening on /v1/audio/speech");
+    tracing::info!(addr = %args.addr, routes = routes.join(", "), "listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -212,7 +282,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn build_app_state(args: &Args) -> Result<model::AppState> {
+/// The text-to-speech model, unless `--model` is `none`.
+async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
+    let Some(source) = args.model_source()? else { return Ok(None) };
+    let lang = args.lang.as_deref().context(
+        "--lang (PTTS_LANG) is required to serve text-to-speech: the language text is \
+         normalized as (`none` serves it as written); --model none serves none",
+    )?;
     let device = args.device.parse::<DeviceKind>()?;
     let quant = match args.quant.as_deref() {
         None => Quant::F32,
@@ -221,7 +297,7 @@ async fn build_app_state(args: &Args) -> Result<model::AppState> {
     // Device and weight-format checks run before downloading: `SynthBuilder`
     // would catch them, but only after the checkpoint is on disk.
     quant.check_device(device)?;
-    let normalize = args.lang.parse::<Normalize>()?.with_rules(args.rewrites.parse::<Rules>()?);
+    let normalize = lang.parse::<Normalize>()?.with_rules(args.rewrites.parse::<Rules>()?);
     let mut conditions = Vec::new();
     // Empty entries are skipped: compose files often pass `PTTS_CONDITION=` for none, which
     // clap reads as one empty value, and a trailing comma leaves one too.
@@ -229,10 +305,12 @@ async fn build_app_state(args: &Args) -> Result<model::AppState> {
         let (name, value) = condition.split_once('=').context("--condition takes NAME=VALUE")?;
         conditions.push((name.to_string(), value.to_string()));
     }
-    model::load_ptts(
-        &args.model_source()?,
+    let app = tts_model::load(
+        &source,
         args.voice_dir.as_ref(),
         Some(args.voice_catalog.as_str()).filter(|c| !c.is_empty()),
+        // Compose files pass `PTTS_VOICE=` for none.
+        args.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()),
         device,
         quant,
         args.temperature,
@@ -253,7 +331,19 @@ async fn build_app_state(args: &Args) -> Result<model::AppState> {
             ignore_speed: args.ignore_speed,
         },
     )
-    .await
+    .await?;
+    Ok(Some(app))
+}
+
+/// The speech-to-text model, if `--asr-model` names one.
+async fn load_asr(args: &Args) -> Result<Option<asr_model::AsrApp>> {
+    let Some(source) = args.asr_source() else { return Ok(None) };
+    let device = args.device.parse::<DeviceKind>()?;
+    let limit = args.max_concurrent_requests;
+    let app = asr_model::load(source, &args.asr_quant, device, limit)
+        .await
+        .with_context(|| format!("--asr-model {source}"))?;
+    Ok(Some(app))
 }
 
 #[cfg(test)]
@@ -266,7 +356,8 @@ mod tests {
             [&["server", "--lang", "none"][..], &["server", "--model", "", "--lang", "none"]]
         {
             let args = Args::try_parse_from(argv).unwrap();
-            assert_eq!(args.model_source().unwrap(), ptts::checkpoint::DEFAULT_MODEL);
+            let model = args.model_source().unwrap();
+            assert_eq!(model.as_deref(), Some(ptts::checkpoint::DEFAULT_MODEL));
         }
     }
 
@@ -282,13 +373,26 @@ mod tests {
             "none",
         ])
         .unwrap();
-        assert_eq!(args.model_source().unwrap(), "hf://owner/model@abc");
+        assert_eq!(args.model_source().unwrap().as_deref(), Some("hf://owner/model@abc"));
         let both = ["server", "--model", "a", "--config", "b", "--lang", "none"];
         let err = Args::try_parse_from(both).unwrap().model_source().unwrap_err();
         assert!(err.to_string().contains("unset PTTS_CONFIG"), "{err}");
         let stale = ["server", "--model", "a", "--revision", "main", "--lang", "none"];
         let err = Args::try_parse_from(stale).unwrap().model_source().unwrap_err();
         assert!(err.to_string().contains("hf://owner/name@revision"), "{err}");
+    }
+
+    #[test]
+    fn either_direction_is_served_alone() {
+        let argv = ["server", "--model", "none", "--asr-model", "hf://o/n", "--asr-quant", "q8_0"];
+        let args = Args::try_parse_from(argv).unwrap();
+        assert_eq!(args.model_source().unwrap(), None);
+        assert!(args.lang.is_none());
+        assert_eq!((args.asr_source(), args.asr_quant.as_str()), (Some("hf://o/n"), "q8_0"));
+        let args = Args::try_parse_from(["server", "--tts-model", "m", "--lang", "en"]).unwrap();
+        assert_eq!(args.model_source().unwrap().as_deref(), Some("m"));
+        let blank = ["server", "--lang", "en", "--asr-model", " "];
+        assert_eq!(Args::try_parse_from(blank).unwrap().asr_source(), None);
     }
 
     #[test]

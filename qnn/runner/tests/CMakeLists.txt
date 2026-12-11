@@ -8,3 +8,18 @@ target_compile_features(qnn_bundle_test PRIVATE cxx_std_17)
 target_include_directories(qnn_bundle_test PRIVATE ..)
 target_link_libraries(qnn_bundle_test PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME qnn_bundle COMMAND qnn_bundle_test)
+
+add_executable(qnn_fade_test fade.cpp)
+target_compile_features(qnn_fade_test PRIVATE cxx_std_17)
+target_include_directories(qnn_fade_test PRIVATE ..)
+add_test(NAME qnn_fade COMMAND qnn_fade_test)
+
+add_executable(qnn_text_embedding_test text_embedding.cpp)
+target_compile_features(qnn_text_embedding_test PRIVATE cxx_std_17)
+target_include_directories(qnn_text_embedding_test PRIVATE ..)
+add_test(NAME qnn_text_embedding COMMAND qnn_text_embedding_test)
+
+add_executable(qnn_f16_test f16.cpp)
+target_compile_features(qnn_f16_test PRIVATE cxx_std_17)
+target_include_directories(qnn_f16_test PRIVATE ..)
+add_test(NAME qnn_f16 COMMAND qnn_f16_test)

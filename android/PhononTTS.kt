@@ -37,7 +37,7 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
         }
     }
 
-    /** The voices this checkpoint ships, sorted. */
+    /** The voices this checkpoint ships and those [addVoice] added, sorted. */
     val voices: List<String>
         get() = names(lib.ptts_voices(open()))
 
@@ -58,6 +58,13 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
 
     /** Speak in [name], one of [voices], from now on. */
     fun setVoice(name: String) = check(lib.ptts_set_voice(open(), name))
+
+    /**
+     * Add the voice file at [path] (from the voice catalog or Gradium Studio, say) as [name],
+     * replacing a voice of that name. The file can be anywhere, such as the app's own storage.
+     * A file made for another model is refused.
+     */
+    fun addVoice(name: String, path: String) = check(lib.ptts_add_voice(open(), name, path))
 
     /** Normalize text as [lang] (a code [load] takes, or none) from now on, with no reload. */
     fun setLanguage(lang: String) = check(lib.ptts_set_language(open(), lang))
@@ -120,6 +127,7 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
         fun ptts_speak(h: Pointer, text: String, cb: FrameFn, user: Pointer?, out: Result): Byte
         fun ptts_voices(h: Pointer): Pointer
         fun ptts_set_voice(h: Pointer, name: String): Byte
+        fun ptts_add_voice(h: Pointer, name: String, path: String): Byte
         fun ptts_set_language(h: Pointer, lang: String): Byte
         fun ptts_languages(h: Pointer): Pointer
         fun ptts_set_temperature(h: Pointer, temperature: Float): Byte

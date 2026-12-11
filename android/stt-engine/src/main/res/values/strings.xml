@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Graphon STT</string>
+    <string name="import_folder">Import an export folder</string>
+    <string name="system_settings">Open the system voice input settings</string>
+    <string name="try_it">Try it</string>
+    <string name="speak_now">Speak now…</string>
+    <string name="recognition_error">Recognition failed (error %1$d).</string>
+    <string name="import_help">Pick a folder holding a Graphon or Graphlet export: config.json, tokenizer.json, model.q8.gguf (or model.safetensors) and, for Graphon, gemimi.q8.gguf (or gemimi.safetensors). The files are copied into the app. Then choose Graphon STT as the voice input in the system settings.</string>
+    <string name="not_installed">No model installed.</string>
+    <string name="loading">Loading the model…</string>
+    <string name="importing">Importing…</string>
+    <string name="copying">Copying %1$s…</string>
+    <string name="ready">Ready.\nLanguages: %1$s</string>
+    <string name="load_failed">The model failed to load: %1$s</string>
+    <string name="import_failed">Import failed: %1$s</string>
+</resources>

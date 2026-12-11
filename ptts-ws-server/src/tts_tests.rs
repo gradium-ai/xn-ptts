@@ -1,8 +1,10 @@
 use super::*;
+use crate::session::{REQUEST_QUEUE, SEND_TIMEOUT, forward_replies, read_requests};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 struct StalledSocket(Arc<tokio::sync::Notify>);
 
@@ -133,6 +135,25 @@ fn pending_text_is_limited_in_characters_and_a_rejected_append_preserves_it() {
     assert_eq!(buffer, before);
     buffer.clear();
     assert!(append_text(&mut buffer, "Hello."));
+}
+
+#[test]
+fn ready_describes_the_audio_as_sent() {
+    let cases = [
+        ("pcm", (24000, 1920)),
+        ("wav", (24000, 1920)),
+        ("opus", (24000, 1920)),
+        ("pcm_24000", (24000, 1920)),
+        ("pcm_48000", (48000, 3840)),
+        ("pcm_44100", (44100, 3528)),
+        ("pcm_22050", (22050, 1764)),
+        ("pcm_16000", (16000, 1280)),
+        ("ulaw_8000", (8000, 640)),
+        ("alaw_8000", (8000, 640)),
+    ];
+    for (format, expected) in cases {
+        assert_eq!(output_rate(format.parse().unwrap(), 24000, 1920), expected, "{format}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

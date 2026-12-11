@@ -56,8 +56,9 @@ setup](#model-setup) to use another model.
 
 - **Small enough to ship:** Choose Phonon 31m or Phonon 40m. Each can ship
   inside a mobile app or load in a browser tab.
-- **Five languages:** Speak English, French, German, Spanish, and Portuguese,
-  with more languages available on request.
+- **Fifteen languages:** Speak English, French, German, Spanish, Portuguese,
+  Arabic, Dutch, Finnish, Hindi, Italian, Japanese, Korean, Norwegian, Polish,
+  and Swedish, with more languages available on request.
 - **Fast across devices:** A custom inference stack runs in browsers and on
   phones, laptops, and embedded hardware, with Core ML on Apple devices, QNN on
   supported Snapdragon NPUs, and GPU support. Multiple backends
@@ -101,7 +102,7 @@ Each goal links to its quickstart below.
 | [Add speech to an Android app](#android) | Android `ptts` (QNN) | [QNN Android guide](qnn/android/README.md) | Kotlin API and AAR for supported Snapdragon NPUs. Not published to Maven Central yet. |
 | | Android CPU library | [Build guide](android/README.md#1-build-the-library) | `libptts_ffi.so` and a Kotlin wrapper, built from source with Rust and the Android NDK. |
 | [Give Home Assistant's voice assistant a local voice](ptts-openai-server/README.md#home-assistant) | Home Assistant app | [phonon-home-assistant](https://github.com/gradium-ai/phonon-home-assistant) | App for Home Assistant OS that runs the server image and connects it to your voice assistants. No custom integration. |
-| [Connect an existing app or self-host](#docker-and-openai-compatible-api) | `ptts-openai-server` | `ghcr.io/gradium-ai/ptts-openai-server:<version>` | CPU image for amd64 and arm64; it downloads the default model on first start, or mounts your own. [Server guide](ptts-openai-server/README.md). |
+| [Connect an existing app or self-host](#docker-and-openai-compatible-api) | `ptts-openai-server` | `ghcr.io/gradium-ai/ptts-openai-server:<version>` | CPU image for amd64 and arm64, and a `-vulkan` one for a GPU; it downloads the default model on first start, or mounts your own. [Server guide](ptts-openai-server/README.md). |
 | [Embed the runtime in Rust](#rust) | Rust `ptts` | [crates.io](https://crates.io/crates/ptts) | Library API; add the `cli` feature to install the command. [Rust guide](ptts/README.md). |
 | [Call Phonon from C, C++ or another language](#c) | C library | [Build guide](ptts-ffi/README.md#1-build-the-library) | `ptts.h` and `libptts_ffi`, built from source with Rust, for Linux, Windows, macOS, iOS and Android. Works from any language that can call C. [C guide](ptts-ffi/README.md). |
 
@@ -116,8 +117,8 @@ The Phonon models on Hugging Face:
 | Model | Hugging Face repo | Languages | License |
 |---|---|---|---|
 | Phonon 31m | [`gradium/phonon-31m-en`](https://huggingface.co/gradium/phonon-31m-en) | English | Apache 2.0 |
-| Phonon 40m | `gradium/phonon-40m-`[`en`](https://huggingface.co/gradium/phonon-40m-en), [`fr`](https://huggingface.co/gradium/phonon-40m-fr), [`de`](https://huggingface.co/gradium/phonon-40m-de), [`es`](https://huggingface.co/gradium/phonon-40m-es), [`pt`](https://huggingface.co/gradium/phonon-40m-pt) | English, French, German, Spanish, Portuguese: one model each | CC BY-NC 4.0 |
-| Phonon 40m multilingual | [`gradium/phonon-40m-multilingual`](https://huggingface.co/gradium/phonon-40m-multilingual) | the same five, in one model | CC BY-NC 4.0 |
+| Phonon 40m | `gradium/phonon-40m-`[`en`](https://huggingface.co/gradium/phonon-40m-en), [`fr`](https://huggingface.co/gradium/phonon-40m-fr), [`de`](https://huggingface.co/gradium/phonon-40m-de), [`es`](https://huggingface.co/gradium/phonon-40m-es), [`pt`](https://huggingface.co/gradium/phonon-40m-pt), [`ar`](https://huggingface.co/gradium/phonon-40m-ar), [`nl`](https://huggingface.co/gradium/phonon-40m-nl), [`fi`](https://huggingface.co/gradium/phonon-40m-fi), [`hi`](https://huggingface.co/gradium/phonon-40m-hi), [`it`](https://huggingface.co/gradium/phonon-40m-it), [`ja`](https://huggingface.co/gradium/phonon-40m-ja), [`ko`](https://huggingface.co/gradium/phonon-40m-ko), [`no`](https://huggingface.co/gradium/phonon-40m-no), [`pl`](https://huggingface.co/gradium/phonon-40m-pl), [`sv`](https://huggingface.co/gradium/phonon-40m-sv) | English, French, German, Spanish, Portuguese, Arabic, Dutch, Finnish, Hindi, Italian, Japanese, Korean, Norwegian, Polish, Swedish: one model each | CC BY-NC 4.0 |
+| Phonon 40m multilingual | [`gradium/phonon-40m-multilingual`](https://huggingface.co/gradium/phonon-40m-multilingual) | English, French, German, Spanish, Portuguese, in one model | CC BY-NC 4.0 |
 
 Phonon 31m is public. The Phonon 40m models are gated. To use one, accept its terms on its Hugging Face page; approval is automatic. Then set `HF_TOKEN` or run `hf auth login`, and the command line, Python, the servers and Rust download it like any other model. The browser package has no token to send, so it loads only Phonon 31m from Hugging Face. To use a Phonon 40m model in a browser, download its files and serve them with your app, under the model's license.
 
@@ -369,7 +370,7 @@ Start the speech server, which downloads the default model on first start:
 docker run --rm -p 127.0.0.1:8880:8880 -e PTTS_LANG=en -e PTTS_QUANT=q8 ghcr.io/gradium-ai/ptts-openai-server:latest
 ```
 
-`latest` follows the newest release; for a repeatable deployment, use a version tag such as `0.7.1`.
+`latest` follows the newest release; for a repeatable deployment, use a version tag such as `0.8.4`.
 
 In a second terminal:
 
@@ -461,7 +462,7 @@ Apps built on Phonon, in the [examples repository](https://github.com/gradium-ai
 
 Besides each integration's guide:
 
-- [WebSocket server](ptts-ws-server/README.md): streaming text and audio over one connection.
+- [WebSocket server](ptts-ws-server/README.md): streaming text-to-speech, and speech-to-text with Graphon, each over one connection.
 - [Development](docs/development.md): build packages, run the local demo, and develop from source.
 
 ### Questions and feedback
@@ -486,7 +487,7 @@ On an iPhone, speaking takes about 95 MB, according to the [Swift guide](ios/Pho
 
 ### How does it handle numbers, names and mixed-language text?
 
-Text is normalized for one language, the one you pass when you load the model (`--lang`, `lang=`, `language:`). In English, French, German, Spanish and Portuguese, numbers, amounts, emails, URLs and symbols are spelled out the way that language reads them. The other languages get symbols spelled out only, and `none` keeps the text as written. Names are not rewritten: the model reads raw text, with no phoneme conversion or pronunciation dictionary. A sentence that switches language is normalized and spoken as the language you chose, so the other language's words get that language's pronunciation and its numbers are read in the language you chose. Swift (`setLanguage`) and C (`ptts_set_language`) can change the language between utterances without reloading the model.
+Text is normalized for one language, the one you pass when you load the model (`--lang`, `lang=`, `language:`). In all 15 languages, numbers, amounts, emails, URLs and symbols are spelled out the way that language reads them, and `none` keeps the text as written. Names are not rewritten: the model reads raw text, with no phoneme conversion or pronunciation dictionary. A sentence that switches language is normalized and spoken as the language you chose, so the other language's words get that language's pronunciation and its numbers are read in the language you chose. Swift (`setLanguage`) and C (`ptts_set_language`) can change the language between utterances without reloading the model.
 
 ### Does Phonon support word-level timestamps or emotion and non-verbal tags?
 

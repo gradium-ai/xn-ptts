@@ -1,14 +1,31 @@
 //! Build the Mimi decoder graph.
 //!
-//! One Mimi frame: `latent -> output_proj -> depthwise upsample -> transformer -> SEANet
+//! One or more Mimi frames: `latent -> output_proj -> depthwise upsample -> transformer -> SEANet
 //! (one transposed conv per ratio) -> PCM`, sized from the checkpoint's config.
 //!
+//! Exported as a multi-function f32 program sharing one `weight.bin`: `step` (1 frame, default,
+//! used for frame 0 to minimize TTFA and for trailing frames), plus batched `step2` (2 frames)
+//! and `step4` (4 frames) when they fit within the attention window. Because Mimi's 41 MB f32
+//! weights are memory-bandwidth bound at 1 frame, decoding 2 or 4 queued frames together cuts
+//! per-frame CPU time roughly in half while producing exact f32 streaming audio.
+//!
 //! Streaming state travels as ordinary inputs and outputs rather than CoreML state, because
-//! CoreML states are fp16-only and Mimi has to run in f32. Almost all of it is the transformer
-//! KV cache.
+//! CoreML states are fp16-only and Mimi has to run in f32. The driver binds two ping-pong sets of
+//! state arrays via `outputBackings` so state is never copied on the host.
 
-use crate::mil::{Builder, DType, Gelu, Var};
+use crate::blob::BlobWriter;
+use crate::mil::{Builder, DType, Gelu, Var, program_with_blob};
 use crate::weights::Weights;
+
+/// Default single-frame function name (also the program's default function).
+pub const STEP: &str = "step";
+/// Multi-frame batch sizes exported alongside `STEP` (when `b * dm.steps <= window`).
+pub const BATCH_SIZES: &[usize] = &[2, 4];
+
+/// Function name for a `batch`-frame Mimi function (`step` for 1, `step2`, `step4`).
+pub fn batch_fn_name(batch: usize) -> String {
+    if batch == 1 { STEP.to_string() } else { format!("step{batch}") }
+}
 
 /// The Mimi decoder's sizes, from the checkpoint's config (`ptts::mimi::MimiConfig`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,13 +85,8 @@ impl Dims {
         self.steps * self.ratios.iter().product::<usize>()
     }
 
-    /// Slots of the transformer KV cache for an attention window of `window` positions.
-    ///
-    /// The reference keeps `window - 1` positions between calls and appends the call's `steps`
-    /// new rows before attending, so every query sees `window` positions, itself included. This
-    /// cache keeps one more, which the mask never shows, so bundles exported with it still load.
-    /// A cache of only `window` slots, new rows included, would drop up to `steps` of the oldest
-    /// ones.
+    /// Slots of the transformer KV cache for an attention window of `window` positions (also used
+    /// in the package filename for compatibility with existing bundles).
     pub fn cache_len(&self, window: usize) -> usize {
         window + self.steps
     }
@@ -85,10 +97,11 @@ impl Dims {
         format!("mimi-c{}", self.cache_len(window))
     }
 
-    /// Every streaming buffer, in the order the graph takes and returns them. `ctx` is the cache
-    /// length, `cache_len(window)`. The convolutions' buffers are named after their index in the
-    /// SEANet decoder.
-    pub fn state_spec(&self, ctx: usize) -> Vec<(String, Vec<usize>)> {
+    /// Every streaming buffer, in the order the graph takes and returns them. `kv_slots` is the
+    /// number of KV positions stored per layer (`window` in current multi-function bundles, or
+    /// `cache_len(window)` in older single-function bundles). The convolutions' buffers are named
+    /// after their index in the SEANet decoder.
+    pub fn state_spec(&self, kv_slots: usize) -> Vec<(String, Vec<usize>)> {
         let mut v: Vec<(String, Vec<usize>)> = vec![
             ("up_partial".into(), vec![1, self.dim, self.steps]),
             ("c0_prev".into(), vec![1, self.out_dim, self.kernel_size - 1]),
@@ -102,8 +115,8 @@ impl Dims {
         let last = 3 * self.ratios.len() + 2;
         v.push((format!("c{last}_prev"), vec![1, self.n_filters, self.last_kernel_size - 1]));
         for i in 0..self.layers {
-            v.push((format!("k{i}"), vec![1, self.heads, ctx, self.hd()]));
-            v.push((format!("v{i}"), vec![1, self.heads, ctx, self.hd()]));
+            v.push((format!("k{i}"), vec![1, self.heads, kv_slots, self.hd()]));
+            v.push((format!("v{i}"), vec![1, self.heads, kv_slots, self.hd()]));
         }
         v
     }
@@ -195,20 +208,41 @@ fn sconvtr(
 ) -> (Var, Var) {
     let full = (tin - 1) * stride + k;
     let pt = k - stride;
+    let out_len = full - pt;
     let y = b.conv_transpose1d(x, wv, bv, stride, groups, &[1, cout, full]);
     let head = b.slice(&y, &[0, 0, 0], &[1, cout as i32, pt as i32], &[1, cout, pt]);
     let head = b.add(&head, buf, &[1, cout, pt]);
-    let rest =
-        b.slice(&y, &[0, 0, pt as i32], &[1, cout as i32, full as i32], &[1, cout, full - pt]);
-    let joined = b.concat(&[&head, &rest], 2, &[1, cout, full]);
-    let out =
-        b.slice(&joined, &[0, 0, 0], &[1, cout as i32, (full - pt) as i32], &[1, cout, full - pt]);
-    let mut tail = b.slice(
-        &joined,
-        &[0, 0, (full - pt) as i32],
-        &[1, cout as i32, full as i32],
-        &[1, cout, pt],
-    );
+    let (out, mut tail) = if out_len >= pt {
+        // Common case (`k <= 2 * stride`): `head` and `tail` do not overlap, so skip building an
+        // intermediate `full`-length `joined` copy of the activation tensor.
+        let out = if out_len == pt {
+            head
+        } else {
+            let mid = b.slice(
+                &y,
+                &[0, 0, pt as i32],
+                &[1, cout as i32, out_len as i32],
+                &[1, cout, out_len - pt],
+            );
+            b.concat(&[&head, &mid], 2, &[1, cout, out_len])
+        };
+        let tail =
+            b.slice(&y, &[0, 0, out_len as i32], &[1, cout as i32, full as i32], &[1, cout, pt]);
+        (out, tail)
+    } else {
+        let rest =
+            b.slice(&y, &[0, 0, pt as i32], &[1, cout as i32, full as i32], &[1, cout, full - pt]);
+        let joined = b.concat(&[&head, &rest], 2, &[1, cout, full]);
+        let out =
+            b.slice(&joined, &[0, 0, 0], &[1, cout as i32, out_len as i32], &[1, cout, out_len]);
+        let tail = b.slice(
+            &joined,
+            &[0, 0, out_len as i32],
+            &[1, cout as i32, full as i32],
+            &[1, cout, pt],
+        );
+        (out, tail)
+    };
     if let Some(bias) = bv {
         // ptts stores the tail with the bias removed, so it is not added twice.
         let br = b.reshape(bias, &[1, cout, 1]);
@@ -241,25 +275,68 @@ fn resblock(
     Ok((b.add(x, &h, &[1, cin, t]), tail))
 }
 
-/// The Mimi graph for one frame of a `dm`-sized decoder, with a `ctx`-slot transformer cache
-/// (`dm.cache_len(window)`) and `gelu` as its transformer's FFN activation.
+/// The Mimi multi-function program for a `dm`-sized decoder with attention window `ctx - dm.steps`
+/// (taking `ctx = dm.cache_len(window)` to match the existing signature) and `gelu` as its
+/// transformer's FFN activation.
 ///
 /// f32 throughout, so it runs on the CPU: the vocoder is kept at its original precision, and
-/// the Neural Engine is fp16-only.
+/// the Neural Engine is fp16-only. Exports `step` (1 frame, default) plus `step2` and `step4`
+/// where they fit in `window`, all sharing one deduplicated `weight.bin`.
 pub fn build(
     wt: &Weights,
     dm: &Dims,
     ctx: usize,
     gelu: Gelu,
 ) -> Result<super::flow_lm::Built, String> {
+    let window = ctx.checked_sub(dm.steps).ok_or("mimi ctx smaller than steps")?;
+    let mut blob = BlobWriter::new();
+    let mut funcs = Vec::new();
+
+    let (desc, func, next_blob) = build_fn(STEP, blob, wt, dm, window, 1, gelu)?;
+    funcs.push((desc, func));
+    blob = next_blob;
+
+    for &batch in BATCH_SIZES {
+        if batch * dm.steps <= window {
+            let name = batch_fn_name(batch);
+            let (desc, func, next_blob) = build_fn(&name, blob, wt, dm, window, batch, gelu)?;
+            funcs.push((desc, func));
+            blob = next_blob;
+        }
+    }
+
+    program_with_blob(funcs, blob)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fn(
+    name: &str,
+    blob: BlobWriter,
+    wt: &Weights,
+    dm: &Dims,
+    window: usize,
+    batch: usize,
+    gelu: Gelu,
+) -> Result<
+    (
+        crate::proto::core_ml::specification::FunctionDescription,
+        crate::proto::core_ml::specification::mil_spec::Function,
+        BlobWriter,
+    ),
+    String,
+> {
     let fp = DType::Fp32;
-    let mut b = Builder::new().with_float(fp);
-    let (steps, heads, hd, d) = (dm.steps, dm.heads, dm.hd(), dm.d_model);
-    let latent = b.input("latent", fp, &[1, 1, dm.ldim]);
-    let cos = b.input("cos", fp, &[1, 1, steps, hd]);
-    let sin = b.input("sin", fp, &[1, 1, steps, hd]);
+    let mut b = Builder::with_blob(blob).with_float(fp);
+    let steps = batch * dm.steps;
+    let ctx = window + steps;
+    let (heads, hd, d) = (dm.heads, dm.hd(), dm.d_model);
+    let latent = b.input("latent", fp, &[1, batch, dm.ldim]);
+    let cos = b.input("cos", fp, &[1, 1, steps, hd / 2]);
+    let sin = b.input("sin", fp, &[1, 1, steps, hd / 2]);
     let mask = b.input("mask", fp, &[1, 1, steps, ctx]);
-    let spec = dm.state_spec(ctx);
+    // KV state stores `window` past positions, identical across batch = 1, 2, 4 so all functions
+    // share the same ping-pong state buffers.
+    let spec = dm.state_spec(window);
     let st: Vec<Var> = spec.iter().map(|(n, sh)| b.input(n, fp, sh)).collect();
     // The convolutions' buffers, then each layer's K and V.
     let (conv_st, kv_st) = st.split_at(spec.len() - 2 * dm.layers);
@@ -267,16 +344,16 @@ pub fn build(
     // denormalise, then the latent width to the transformer's input width
     let mean = w(&mut b, wt, "flow_lm.emb_mean")?;
     let sd = w(&mut b, wt, "flow_lm.emb_std")?;
-    let x = b.mul(&latent, &sd, &[1, 1, dm.ldim]);
-    let x = b.add(&x, &mean, &[1, 1, dm.ldim]);
-    let x = b.transpose(&x, &[0, 2, 1], &[1, dm.ldim, 1]);
+    let x = b.mul(&latent, &sd, &[1, batch, dm.ldim]);
+    let x = b.add(&x, &mean, &[1, batch, dm.ldim]);
+    let x = b.transpose(&x, &[0, 2, 1], &[1, dm.ldim, batch]);
     let opw = w(&mut b, wt, "mimi.quantizer.output_proj.weight")?;
-    let x = b.conv1d(&x, &opw, None, 1, &[1, dm.dim, 1]);
+    let x = b.conv1d(&x, &opw, None, 1, &[1, dm.dim, batch]);
 
     // depthwise upsample from the latent frame rate to the transformer's
     let upw = w(&mut b, wt, "mimi.upsample.convtr.convtr.weight")?;
     let (x, up_o) =
-        sconvtr(&mut b, &x, &conv_st[0], &upw, None, dm.dim, 1, steps, 2 * steps, dm.dim);
+        sconvtr(&mut b, &x, &conv_st[0], &upw, None, dm.dim, batch, dm.steps, 2 * dm.steps, dm.dim);
 
     // transformer over the new positions, behind projections where the widths differ
     let mut h = b.transpose(&x, &[0, 2, 1], &[1, steps, dm.dim]);
@@ -285,52 +362,50 @@ pub fn build(
         h = b.linear(&h, &ipw, None, &[1, steps, d]);
     }
     let mut kv_out = Vec::new();
+    let sc = b.scalar_f32((hd as f32).powf(-0.5));
+    let (di, si) = (d as i32, steps as i32);
     for i in 0..dm.layers {
         let p = format!("mimi.decoder_transformer.transformer.layers.{i}");
         let n1w = w(&mut b, wt, &format!("{p}.norm1.weight"))?;
         let n1b = w(&mut b, wt, &format!("{p}.norm1.bias"))?;
         let n = b.layer_norm(&h, &n1w, &n1b, 1e-5);
-        let inw = w(&mut b, wt, &format!("{p}.self_attn.in_proj.weight"))?;
-        let qkv = b.linear(&n, &inw, None, &[1, steps, 3 * d]);
-        let qkv = b.reshape(&qkv, &[1, steps, 3, heads, hd]);
-        let qkv = b.transpose(&qkv, &[2, 0, 3, 1, 4], &[3, 1, heads, steps, hd]);
-        let part = |b: &mut Builder, k: i32| {
-            let s = b.slice(
-                &qkv,
-                &[k, 0, 0, 0, 0],
-                &[k + 1, 1, heads as i32, steps as i32, hd as i32],
-                &[1, 1, heads, steps, hd],
-            );
-            b.reshape(&s, &[1, heads, steps, hd])
+        let inw = {
+            let (shape, data) = wt.get(&format!("{p}.self_attn.in_proj.weight"))?;
+            b.weight(&super::flow_lm::permute_rope_rows_raw(heads, d, data, shape[1]), shape)
         };
-        let q = part(&mut b, 0);
-        let k = part(&mut b, 1);
+        let qkv = b.linear(&n, &inw, None, &[1, steps, 3 * d]);
+        let part = |b: &mut Builder, k: i32| {
+            let s = b.slice(&qkv, &[0, 0, k * di], &[1, si, (k + 1) * di], &[1, steps, d]);
+            let r = b.reshape(&s, &[1, steps, heads, hd]);
+            b.transpose(&r, &[0, 2, 1, 3], &[1, heads, steps, hd])
+        };
+        let q0 = part(&mut b, 0);
+        let k0 = part(&mut b, 1);
         let v = part(&mut b, 2);
-        let q = rope(&mut b, &q, &cos, &sin, heads, steps, hd);
-        let k = rope(&mut b, &k, &cos, &sin, heads, steps, hd);
+        let q = super::flow_lm::rope_half(&mut b, &q0, &cos, &sin, heads, steps, hd);
+        let k = super::flow_lm::rope_half(&mut b, &k0, &cos, &sin, heads, steps, hd);
 
         let kin = &kv_st[2 * i];
         let vin = &kv_st[2 * i + 1];
-        let kk = b.slice(
-            kin,
+        let knew = b.concat(&[kin, &k], 2, &[1, heads, ctx, hd]);
+        let vnew = b.concat(&[vin, &v], 2, &[1, heads, ctx, hd]);
+        let kkeep = b.slice(
+            &knew,
             &[0, 0, steps as i32, 0],
             &[1, heads as i32, ctx as i32, hd as i32],
-            &[1, heads, ctx - steps, hd],
+            &[1, heads, window, hd],
         );
-        let vv = b.slice(
-            vin,
+        let vkeep = b.slice(
+            &vnew,
             &[0, 0, steps as i32, 0],
             &[1, heads as i32, ctx as i32, hd as i32],
-            &[1, heads, ctx - steps, hd],
+            &[1, heads, window, hd],
         );
-        let knew = b.concat(&[&kk, &k], 2, &[1, heads, ctx, hd]);
-        let vnew = b.concat(&[&vv, &v], 2, &[1, heads, ctx, hd]);
-        kv_out.push(knew.clone());
-        kv_out.push(vnew.clone());
+        kv_out.push(kkeep);
+        kv_out.push(vkeep);
 
-        let att = b.matmul(&q, &knew, true, &[1, heads, steps, ctx]);
-        let sc = b.scalar_f32((hd as f32).powf(-0.5));
-        let att = b.mul(&att, &sc, &[1, heads, steps, ctx]);
+        let qs = b.mul(&q, &sc, &[1, heads, steps, hd]);
+        let att = b.matmul(&qs, &knew, true, &[1, heads, steps, ctx]);
         let att = b.add(&att, &mask, &[1, heads, steps, ctx]);
         let att = b.softmax(&att, -1);
         let o = b.matmul(&att, &vnew, false, &[1, heads, steps, hd]);
@@ -402,29 +477,7 @@ pub fn build(
         .collect();
     let mut outs: Vec<&Var> = vec![&pcm];
     outs.extend(named.iter());
-    Ok(b.finish_with_weights(&outs))
-}
-
-fn rope(
-    b: &mut Builder,
-    x: &Var,
-    cos: &Var,
-    sin: &Var,
-    heads: usize,
-    steps: usize,
-    hd: usize,
-) -> Var {
-    let pr = hd / 2;
-    let (h, t) = (heads as i32, steps as i32);
-    let xr = b.reshape(x, &[1, heads, steps, pr, 2]);
-    let lo = b.slice(&xr, &[0, 0, 0, 0, 0], &[1, h, t, pr as i32, 1], &[1, heads, steps, pr, 1]);
-    let hi = b.slice(&xr, &[0, 0, 0, 0, 1], &[1, h, t, pr as i32, 2], &[1, heads, steps, pr, 1]);
-    let nh = b.neg(&hi);
-    let r = b.concat(&[&nh, &lo], 4, &[1, heads, steps, pr, 2]);
-    let r = b.reshape(&r, &[1, heads, steps, hd]);
-    let a = b.mul(x, cos, &[1, heads, steps, hd]);
-    let c = b.mul(&r, sin, &[1, heads, steps, hd]);
-    b.add(&a, &c, &[1, heads, steps, hd])
+    Ok(b.finish_function(name, &outs))
 }
 
 #[cfg(test)]

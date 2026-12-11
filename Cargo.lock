@@ -186,6 +186,7 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
+ "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -1399,6 +1400,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "graphon"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ptts",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "xn",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2262,6 +2277,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fafa6961cabd9c63bcd77a45d7e3b7f3b552b70417831fb0f56db717e72407e"
 
 [[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin",
+ "version_check",
+]
+
+[[package]]
 name = "naga"
 version = "26.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2811,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "ptts"
-version = "0.7.1"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -2838,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "ptts-coreml"
-version = "0.7.1"
+version = "0.8.4"
 dependencies = [
  "block2",
  "half",
@@ -2859,21 +2891,24 @@ dependencies = [
 
 [[package]]
 name = "ptts-ffi"
-version = "0.7.1"
+version = "0.8.4"
 dependencies = [
+ "graphon",
  "ptts",
  "ptts-coreml",
  "serde_json",
+ "xn",
 ]
 
 [[package]]
 name = "ptts-openai-server"
-version = "0.7.1"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
  "futures-util",
+ "graphon",
  "kaudio",
  "ptts",
  "serde",
@@ -2887,8 +2922,9 @@ dependencies = [
 
 [[package]]
 name = "ptts-pyo3"
-version = "0.7.1"
+version = "0.8.4"
 dependencies = [
+ "graphon",
  "numpy",
  "ptts",
  "pyo3",
@@ -2897,9 +2933,10 @@ dependencies = [
 
 [[package]]
 name = "ptts-wasm"
-version = "0.7.1"
+version = "0.8.4"
 dependencies = [
  "getrandom 0.3.4",
+ "graphon",
  "js-sys",
  "ptts",
  "rayon",
@@ -2912,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "ptts-ws-server"
-version = "0.7.1"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -2920,6 +2957,7 @@ dependencies = [
  "byteorder",
  "clap",
  "futures-util",
+ "graphon",
  "kaudio",
  "ptts",
  "rubato",
@@ -3774,6 +3812,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spirv"

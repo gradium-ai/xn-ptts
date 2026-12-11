@@ -61,16 +61,18 @@ pub(crate) fn resolve(source: &HubSource, _: ResolveOptions<'_>) -> Result<Check
     )))
 }
 
+/// Download one file of `source`, or find it in the cache. Without the `hub` feature, an error.
 #[cfg(not(feature = "hub"))]
-pub(crate) fn download(source: &HubSource, _: &str) -> Result<std::path::PathBuf> {
+pub fn download(source: &HubSource, _: &str) -> Result<std::path::PathBuf> {
     Err(Error::Unsupported(format!(
         "cannot download {source}: ptts was built without the `hub` feature"
     )))
 }
 
-/// Download one file of `source`, or find it in the cache.
+/// Download one file of `source`, or find it in the cache. A file the repo does not have is
+/// [`Error::NotFound`].
 #[cfg(feature = "hub")]
-pub(crate) fn download(source: &HubSource, filename: &str) -> Result<std::path::PathBuf> {
+pub fn download(source: &HubSource, filename: &str) -> Result<std::path::PathBuf> {
     Repo::open(source)?.get(filename)
 }
 

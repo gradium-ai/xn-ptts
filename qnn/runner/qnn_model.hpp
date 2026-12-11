@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "f16.hpp"
 #include "QnnInterface.h"
 #include "System/QnnSystemInterface.h"
 
@@ -49,6 +50,31 @@ class QnnModel {
   // memory. It may also be bound to any other tensor of the same shape and type.
   void* alloc(const TensorInfo& tensor);
 
+  // Allocates a batch of buffers together. On HTP this packs all eligible
+  // buffers into one contiguous shared-memory slab (QNN_HTP_MEM_SHARED_BUFFER)
+  // so FastRPC and the HTP SMMU manage a single DMA-BUF FD instead of one per
+  // tensor; falls back to per-tensor alloc() when unsupported.
+  std::vector<void*> alloc_batch(const std::vector<const TensorInfo*>& tensors);
+
+  // Pre-bound input/output tensor descriptors for repeated graph execution
+  // without per-call map lookups or heap allocations.
+  struct PreparedCall {
+    const Graph* graph = nullptr;
+    std::vector<Qnn_Tensor_t> inputs;
+    std::vector<Qnn_Tensor_t> outputs;
+    struct Staging {
+      std::vector<float> buf;
+      f16* host = nullptr;
+    };
+    std::vector<Staging> copy_in;
+    std::vector<Staging> copy_out;
+  };
+
+  PreparedCall prepare(const Graph& graph, const std::map<std::string, const void*>& inputs,
+                       const std::map<std::string, void*>& outputs) const;
+
+  void execute(PreparedCall& call);
+
   // Binds buffers by tensor name; every input and output must be given. Float
   // buffers are fp16; a tensor the graph declares fp32 is converted on the way
   // in and out. Other buffers are exactly the graph's size. Buffers from alloc()
@@ -89,17 +115,21 @@ class QnnModel {
   std::map<std::string, Graph> graphs_;
   uint32_t power_config_id_ = 0;
   bool has_power_config_ = false;
+  uint32_t rpc_power_config_id_ = 0;
+  bool has_rpc_power_config_ = false;
 
   // Shared memory (rpcmem from libcdsprpc), HTP only.
   struct Shared {
     Qnn_MemHandle_t handle = nullptr;
     size_t bytes = 0;
+    bool owns_ptr = true;  // false for slices of a shared_slabs_ allocation
   };
   void* cdsprpc_ = nullptr;
   void* (*rpcmem_alloc_)(int, uint32_t, int) = nullptr;
   void (*rpcmem_free_)(void*) = nullptr;
   int (*rpcmem_to_fd_)(void*) = nullptr;
   std::map<void*, Shared> shared_;
+  std::vector<void*> shared_slabs_;
   std::vector<void*> plain_;  // alloc()'s ordinary buffers
 
   Qnn_ProfileHandle_t profile_ = nullptr;

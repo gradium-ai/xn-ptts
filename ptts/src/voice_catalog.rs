@@ -19,7 +19,7 @@ pub const CATALOG_FILE: &str = "voices.jsonl";
 /// The catalog frontends use when none is given, pinned to a commit like
 /// [`crate::checkpoint::DEFAULT_MODEL`].
 pub const DEFAULT_VOICE_CATALOG: &str =
-    "hf://gradium/phonon-voices@da6c9ec0d47be8df5c87c730a3aa97187f3229c3";
+    "hf://gradium/phonon-voices@a0637bef1714e5a42545a52932fedd71ed9ed522";
 
 /// One voice of a catalog.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]

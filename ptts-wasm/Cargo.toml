@@ -14,6 +14,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ptts = { workspace = true, features = ["hf"] }
+# Speech to text, the `Transcriber` export. `audio`: sessions resample audio at any rate.
+graphon = { path = "../graphon", features = ["audio"] }
 xn = { workspace = true }
 wasm-bindgen = { workspace = true }
 js-sys = { workspace = true }

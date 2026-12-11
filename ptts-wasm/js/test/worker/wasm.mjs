@@ -69,3 +69,53 @@ export class Preparer extends Meta {
     fake().log.push('Preparer.free');
   }
 }
+
+/** Speech to text: a word for every second of audio pushed, and an end of turn after silence. */
+export class Transcriber {
+  static load(config, tokenizer, weights, encoder, quant) {
+    for (const b of [config, tokenizer, weights, ...(encoder ? [encoder] : [])]) bytesOf(b);
+    fake().log.push(`Transcriber.load ${encoder ? 'graphon' : 'graphlet'} ${quant}`);
+    return new Transcriber();
+  }
+  sample_rate() {
+    return 24000;
+  }
+  delay() {
+    return 0.8;
+  }
+  languages() {
+    return ['en'];
+  }
+  inactivity_windows() {
+    return new Float32Array([0.5, 2]);
+  }
+  session(rate) {
+    fake().log.push(`session ${rate}`);
+    return new TranscriberSession(rate);
+  }
+}
+
+class TranscriberSession {
+  constructor(rate) {
+    this.rate = rate;
+    this.samples = 0;
+    this.silent = 0;
+  }
+  push(pcm) {
+    const words = [];
+    for (const s of pcm) {
+      this.silent = s === 0 ? 1 : 0;
+      if (++this.samples % this.rate === 0) words.push({ text: `w${this.samples / this.rate}`, start: 0, end: 0 });
+    }
+    return words;
+  }
+  flush() {
+    return [{ text: 'last', start: 0, end: 0 }];
+  }
+  inactivity() {
+    return new Float32Array([this.silent, this.silent / 2]);
+  }
+  free() {
+    fake().log.push('session.free');
+  }
+}

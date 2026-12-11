@@ -3,7 +3,7 @@ name = "ptts-ffi"
 version.workspace = true
 edition = "2024"
 publish = false
-description = "C interface to Phonon: Core ML on Apple, which the PhononTTS Swift package wraps, and the CPU elsewhere"
+description = "C interface to Phonon and Graphon: Phonon on Core ML on Apple, which the PhononTTS Swift package wraps, and on the CPU elsewhere; Graphon on the CPU"
 repository.workspace = true
 license.workspace = true
 
@@ -15,7 +15,21 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # Text preparation, normalization and the tokenizer come from ptts, so both engines speak the
 # same prompt the other frontends do.
 ptts = { workspace = true, features = ["hf"] }
+# `audio`: speech to text takes audio at another rate than the model's.
+graphon = { path = "../graphon", features = ["audio"] }
 serde_json = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 ptts-coreml = { path = "../ptts-coreml" }
+
+[features]
+default = []
+# The CPU kernels speech to text runs on: Apple's Accelerate for the float matmuls, and Arm
+# KleidiAI's SME2 kernels for the q8_0 linears on CPUs that have SME2 (a no-op elsewhere).
+# `ios/build-xcframework.sh` turns both on; Phonon's Core ML engine does not use them.
+accelerate = ["graphon/accelerate"]
+kai = ["graphon/kai"]
+
+[dev-dependencies]
+# The speech-to-text tests run on a fake model, whose trait returns `xn::Result`.
+xn = { workspace = true }

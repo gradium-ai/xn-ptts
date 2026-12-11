@@ -18,6 +18,8 @@ Without `model`, `load` uses the default model, `DEFAULT_MODEL`, from the Huggin
 
 The first `load` downloads the files, whose size depends on the checkpoint. They are kept in the browser's Cache API, so later page loads start from disk.
 
+It also turns speech into text, with `GraphonSTT`: see [Speech to text](#speech-to-text).
+
 ## Streaming
 
 `stream` yields audio as it is generated, in 80 ms chunks of mono `Float32Array` at `tts.sampleRate`. Playback can start after the first chunk.
@@ -123,6 +125,41 @@ await PhononTTS.load({ lang: 'en', model: 'hf://gradium/phonon-31m-en@COMMIT_SHA
 One request to the Hub finds the commit and the repo's files, and every file URL is pinned to that commit, so a cached file is never served after the repo changes. The files are picked as the native frontends pick them: `config.json`, `tokenizer.json`, `model.q8.gguf` or `model.safetensors`, and voices under `voices/` or `embeddings/` plus `default-voice.safetensors` as `default`. The Hub's answer is cached too, so a model loaded once also loads offline, or while the Hub fails; a branch then means the commit it pointed at when last looked up. Private and gated repos cannot be loaded this way: the browser has no token to send. That includes the Phonon 40m models. To use one, accept its terms on its Hugging Face page, download its files, and serve them with your app through a `ModelSpec` as above, under the model's license.
 
 Every model needs its own `config.json` and `tokenizer.json`. Supply their URLs in `ModelSpec`, or a repo that has them; the package has no model or config fallback. Pocket TTS checkpoints work through this same interface when they supply those files and compatible weights.
+
+## Speech to text
+
+`GraphonSTT` turns speech into text on the device, with a Graphon export or one of the smaller Graphlet. It runs on the CPU in a worker of its own, on several threads when the page is cross-origin isolated (see [Threads](#threads)). There is no default model: `model` says where the export's files are, or names a public Hugging Face repo as `hf://owner/name[@revision]`.
+
+```js
+import { GraphonSTT } from 'phonon-tts';
+
+const stt = await GraphonSTT.load({
+  model: {
+    weights: { q8: '/stt/model.q8.gguf' },
+    encoder: { q8: '/stt/gemimi.q8.gguf' }, // a Graphon export only: Graphlet has no encoder file
+    tokenizer: '/stt/tokenizer.json',
+    config: '/stt/config.json',
+  },
+});
+const words = await stt.transcribe(pcm, { sampleRate: 16000 });
+console.log(words.map((w) => w.text).join(' '));
+```
+
+`transcribe` takes a whole recording, mono `Float32Array` samples at any rate. Each word comes with `start` and `end`, about where it is in the audio, in seconds. `signal` stops a long one.
+
+For live audio, a session takes the samples as they arrive, in pieces of any length, and resolves to the words the model has finished writing so far:
+
+```js
+const session = await stt.session({ sampleRate: 16000 });
+// For each piece of microphone audio:
+for (const word of await session.push(pcm)) show(word.text);
+// The speaker has likely finished: bring out the last words.
+if (session.turnEnded()) for (const word of await session.flush()) show(word.text);
+```
+
+Words come `stt.delay` seconds behind the audio, and the last ones of a turn at a `flush`, after which the session carries on. `turnEnded()` reads the export's end-of-turn heads; without them it is always false, so flush when your app decides the turn is over. `close()` frees a session.
+
+`quant: 'q8'`, the default, reads `model.q8.gguf` or quantizes float weights at load. The weights load into the worker's wasm memory, which never shrinks: the peak of loading, about twice the model's size, stays reserved until `dispose()`.
 
 ## How it runs
 

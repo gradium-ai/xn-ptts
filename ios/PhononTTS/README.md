@@ -138,6 +138,41 @@ only clears scheduled playback; it does not cancel the task producing more audio
 the language. `.none` speaks the text as written. `computeUnit: .cpu` is a slower fallback
 whose audio differs slightly from the Neural Engine's, which computes in 16-bit floating point.
 
+## 4. Speech to text
+
+`Graphon` turns speech into text on the device, with Graphon or the smaller Graphlet. It runs on
+the CPU, not Core ML, and loads an export folder as it is (`config.json`, the weights and
+`tokenizer.json`), so a folder inside the app bundle works without copying. Each session takes
+audio as it arrives, at any rate, and returns the words the model has written so far:
+
+```swift
+let model = Bundle.main.url(forResource: "Graphon", withExtension: nil)!
+let stt = try await Graphon.load(model: model)
+
+let engine = AVAudioEngine()
+let input = engine.inputNode
+let format = input.outputFormat(forBus: 0)
+let session = try await stt.session(sampleRate: format.sampleRate)
+let (chunks, feed) = AsyncStream.makeStream(of: [Float].self)
+input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+    feed.yield(Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))))
+}
+try engine.start()
+for await chunk in chunks {
+    for word in try await session.push(chunk) { show(word.text) }
+    // The speaker has likely finished: bring out the last words.
+    if await session.turnEnded() {
+        for word in try await session.flush() { show(word.text) }
+    }
+}
+```
+
+Words come `stt.delay` seconds behind the audio, and the last ones of a turn at a `flush`.
+`turnEnded` needs an export with end-of-turn heads; without them, flush when your app decides
+the turn is over. `transcribe(_:sampleRate:)` takes a whole recording. The app needs
+`NSMicrophoneUsageDescription` in its Info.plist. Keep `stt` alive while sessions run, as for
+`tts`.
+
 ## Performance
 
 On an iPhone 16 Pro, speaking a 2.3-second sentence:

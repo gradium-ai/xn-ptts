@@ -111,9 +111,26 @@ impl std::str::FromStr for Rules {
 
 /// Rewrite `word` under `rules`, or `None` when no rule claims it.
 pub fn rewrite_word(word: &str, lang: Lang, rules: Rules) -> Option<String> {
+    // Egyptian spelling writes the final ي of a few common words as ى, which reads as another
+    // word: "فى" (in) as "fa". Only words where ى cannot be meant.
+    if lang == Lang::Ar {
+        let (body, end) = split_suffix(word);
+        let fixed = match body {
+            "فى" => Some("في"),
+            "الذى" => Some("الذي"),
+            "التى" => Some("التي"),
+            _ => None,
+        };
+        if let Some(fixed) = fixed {
+            return Some(format!("{fixed}{end}"));
+        }
+    }
     // Japanese and Korean join a number to the word around it, "12345人", "5,000원입니다": the
-    // rules read each run of digits inside such a word on its own.
-    if matches!(lang, Lang::Ja | Lang::Ko) && !word.is_ascii() {
+    // rules read each run of digits inside such a word on its own. A Korean percentage is such a
+    // word too, "2.5%", so that its decimal is read as one joined to a word is.
+    if matches!(lang, Lang::Ja | Lang::Ko)
+        && (!word.is_ascii() || (lang == Lang::Ko && word.contains('%')))
+    {
         let marked = (lang == Lang::Ja && rules.has("numbers")).then(|| japanese::marks(word));
         let marked = marked.flatten();
         let word = marked.as_deref().unwrap_or(word);
@@ -137,6 +154,36 @@ pub fn rewrite_word(word: &str, lang: Lang, rules: Rules) -> Option<String> {
     claim(word, lang, rules)
 }
 
+/// Whether `word` is a month and a day with a point that names a Korean event, "3.1운동", "4.19
+/// 혁명", "5.18 민주화운동", "6.25 전쟁", read as the event's name and not as a decimal.
+fn korean_event(word: &str, next: Option<&&str>) -> bool {
+    const EVENTS: &[&str] = &[
+        "운동",
+        "혁명",
+        "전쟁",
+        "사태",
+        "항쟁",
+        "민주",
+        "선언",
+        "정변",
+        "사변",
+        "쿠데타",
+        "의거",
+        "참사",
+        "광복",
+    ];
+    let digits = word.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+    let (date, tail) = word.split_at(digits);
+    let Some((month, day)) = date.split_once('.') else { return false };
+    let number = |s: &str, top: u32| {
+        (1..=2).contains(&s.len())
+            && all_digits(s)
+            && s.parse::<u32>().is_ok_and(|n| (1..=top).contains(&n))
+    };
+    let rest = if tail.is_empty() { next.copied().unwrap_or("") } else { tail };
+    number(month, 12) && number(day, 31) && EVENTS.iter().any(|e| rest.starts_with(e))
+}
+
 /// Whether `prev`, the word before, is a number sign: "nr.", "No.", "nummer". Hindi spells
 /// every number out, so it keeps its rule there too, and the languages the serving stack reads
 /// keep its readings.
@@ -147,6 +194,18 @@ fn numbered(prev: Option<&str>, lang: Lang) -> bool {
         && (matches!(prev.as_str(), "nr" | "nr." | "nro" | "nro." | "no." | "n." | "nº" | "#")
             || prev.ends_with(".nr.")
             || prev == lang.number_sign())
+}
+
+/// Whether `word` is a year from 1000 to 1899 that `prev`, a Norwegian word like "i" or "år",
+/// dates.
+fn old_year(prev: Option<&str>, word: &str) -> bool {
+    const DATING: &[&str] =
+        &["i", "år", "året", "siden", "innen", "anno", "våren", "sommeren", "høsten", "vinteren"];
+    let body = split_suffix(word).0;
+    prev.is_some_and(|p| DATING.contains(&p.to_lowercase().as_str()))
+        && body.len() == 4
+        && all_digits(body)
+        && (1000..1900).contains(&body.parse::<u32>().unwrap_or(0))
 }
 
 /// The counters a Japanese or Korean count is written before.
@@ -175,6 +234,12 @@ fn ends_a_sentence_as_address(body: &str) -> bool {
 
 /// What the first rule of `rules` that claims `word` makes of it.
 fn claim(word: &str, lang: Lang, rules: Rules) -> Option<String> {
+    // Swedish and Norwegian abbreviations are dotted words like the ones below, but read out.
+    if rules.has("abbreviations")
+        && let Some(read) = abbreviations::nordic(word, lang)
+    {
+        return Some(read);
+    }
     // A dotted abbreviation, "ref.nr.", "t.ex.", is not an address: every part short letters and
     // a closing point. An address that ends a sentence, "rai.it.", still is one.
     let body = word.strip_suffix('.');
@@ -300,8 +365,42 @@ pub(super) fn rewrite_text(
     let mut i = 0;
     while i < words.len() {
         let prev = out.last().map(String::as_str);
+        // A length unit with its power written as a digit after a number, "3136 mm2", "9174 mi2":
+        // an area or a volume, as the superscript is in the character pass.
+        if rules.has("numbers") && prev.is_some_and(|p| p.ends_with(|c: char| c.is_ascii_digit())) {
+            // In Japanese and Korean the unit runs on into the next characters: "mm2）が".
+            let lead = words[i].bytes().take_while(u8::is_ascii_alphanumeric).count();
+            let (body, end) = match words[i][lead..].starts_with(|c: char| !c.is_ascii()) {
+                true => words[i].split_at(lead),
+                false => split_suffix(words[i]),
+            };
+            let split = body.len().saturating_sub(1);
+            if body.is_ascii()
+                && body.len() >= 2
+                && let Some(area) = lang.area_unit(&body[..split], &body[split..])
+            {
+                out.push(format!("{area}{end}"));
+                i += 1;
+                continue;
+            }
+        }
+        if rules.has("abbreviations")
+            && let Some(read) = abbreviations::so_called(prev, words[i], lang)
+        {
+            out.push(read);
+            i += 1;
+            continue;
+        }
         // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
         if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
+            out.push(unclaimed(words[i]));
+            i += 1;
+            continue;
+        }
+        // A Norwegian year before 1900 stays as written after a word that dates it, "i 1895", as
+        // the later years do everywhere: the numbers rule would read it as a quantity, "tusen
+        // 895", which the model loses its way in.
+        if lang == Lang::No && rules.has("numbers") && old_year(prev, words[i]) {
             out.push(unclaimed(words[i]));
             i += 1;
             continue;
@@ -321,6 +420,9 @@ pub(super) fn rewrite_text(
             })
             .or_else(|| {
                 rules.has("numbers").then(|| numbers::hindi_fraction(&words[i..], lang)).flatten()
+            })
+            .or_else(|| {
+                rules.has("numbers").then(|| numbers::spaced_thousands(&words[i..], lang)).flatten()
             })
             .or_else(|| {
                 rules.has("numbers").then(|| numbers::digit_run(&words[i..], lang)).flatten()
@@ -352,6 +454,12 @@ pub(super) fn rewrite_text(
         if let Some((rewritten, used)) = span {
             out.push(rewritten);
             i += used;
+            continue;
+        }
+        // A Korean event named by its date, "3.1운동", "5.18 민주화운동", is no decimal.
+        if lang == Lang::Ko && rules.has("numbers") && korean_event(words[i], words.get(i + 1)) {
+            out.push(unclaimed(words[i]));
+            i += 1;
             continue;
         }
         // A Japanese or Korean word a rule rewrote inside may still carry symbols to spell.
@@ -454,12 +562,28 @@ mod tests {
         assert_eq!(ko("12345명입니다.").as_deref(), Some("1만 2345명입니다."));
         assert_eq!(ko("5,000원입니다.").as_deref(), Some("5000 원입니다."));
         assert_eq!(ko("61%에서"), None);
+        assert_eq!(ko("65.4%로").as_deref(), Some("육십오 점 사%로"));
+        assert_eq!(ko("2.5%").as_deref(), Some("이 점 오%"));
+        assert_eq!(ko("50%"), None);
+        assert_eq!(ko("7.75kg나").as_deref(), Some("칠 점 칠오kg나"));
         assert_eq!(ko("₩5,000입니다.").as_deref(), Some("5000 원입니다."));
         assert_eq!(ko("12345").as_deref(), Some("1만 2345"));
         assert_eq!(ko("48213907입니다.").as_deref(), Some("사 팔 이 일 삼 구 공 칠 입니다."));
         assert_eq!(ko("48213907").as_deref(), Some("사 팔 이 일 삼 구 공 칠"));
         assert_eq!(ko("1234567명").as_deref(), Some("123만 4567명"));
         assert_eq!(ko("#773102가"), None);
+    }
+
+    #[test]
+    fn korean_events_named_by_a_date_are_not_decimals() {
+        let ko = |t| rewrite_text(t, Lang::Ko, Rules::DEFAULT, |w: &str| w.to_string());
+        assert_eq!(ko("그는 3.1운동을 기념했다."), "그는 3.1운동을 기념했다.");
+        assert_eq!(ko("5.18 민주화운동"), "5.18 민주화운동");
+        assert_eq!(ko("6.25 전쟁"), "6.25 전쟁");
+        assert_eq!(ko("4.19 혁명"), "4.19 혁명");
+        // A decimal before another word still is one.
+        assert_eq!(ko("3.1배"), "삼 점 일배");
+        assert_eq!(ko("5.18 정도"), "오 점 일팔 정도");
     }
 
     /// Numbers are tried before times, so a German thousand is not read as a time, while a
@@ -469,6 +593,20 @@ mod tests {
         let all = Rules::ALL;
         assert_eq!(rewrite_word("1.234", Lang::De, all).as_deref(), Some("ein Tausend 234"));
         assert_eq!(rewrite_word("22.45", Lang::De, all).as_deref(), Some("22 Uhr 45"));
+    }
+
+    #[test]
+    fn norwegian_years_before_1900_stay_after_a_dating_word() {
+        let no = |t| rewrite_text(t, Lang::No, Rules::DEFAULT, |w: &str| w.to_string());
+        assert_eq!(no("i 1895, signerte"), "i 1895, signerte");
+        assert_eq!(no("Året 1066 og høsten 1814."), "Året 1066 og høsten 1814.");
+        // A count stays a count, a later year was already left, a Swedish year is not touched.
+        assert_eq!(no("1895 menn"), "tusen 895 menn");
+        assert_eq!(no("i 2009"), "i 2009");
+        assert_eq!(
+            rewrite_text("i 1895", Lang::Sv, Rules::DEFAULT, |w| w.to_string()),
+            "i tusen 895"
+        );
     }
 
     #[test]

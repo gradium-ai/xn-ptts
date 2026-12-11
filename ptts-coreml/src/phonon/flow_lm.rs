@@ -1,21 +1,25 @@
 //! Build the flow LM graph: one call of `t` positions against a host-managed ring KV cache.
 //!
 //! `emb -> transformer layers -> out_norm -> (eos logit, flow_net sample)`, plus each layer's
-//! new K and V rows. The same graph at `t = 1` is the decode step and at `t = prefill_len` the
-//! batched text prefill. Both are functions of one program, `step` and `prefill`, which share
-//! one copy of the weights.
+//! new K and V rows. At `t = 1` (`step`), it uses split attention (computing the current token's
+//! attention contribution separately so the 15-22 MB KV cache is never concatenated/copied on the
+//! ANE) and runs the EOS and flow heads. Prefill functions (`prefill` at `prefill_len`, plus
+//! shorter buckets like `prefill_32` and `prefill_64` for fast TTFA on short/medium prompts) omit
+//! the unused heads and share one deduplicated copy of the weights.
 //!
 //! Three things keep it on the Neural Engine, and each one fails silently when broken, by
 //! planning the whole graph back onto the CPU:
 //! - Every shape is static. One symbolic dimension anywhere disqualifies the graph.
 //! - No CoreML `state`: a graph containing one does not compile for the ANE at all. The cache is
 //!   ordinary I/O instead, held by the host in IOSurface buffers the ANE reads in place.
-//! - Nothing above rank 4 in the attention path, which is why rope is half-split (see `rope`).
+//! - Nothing above rank 4 in the attention path, which is why rope is half-split (see `rope`)
+//!   and QKV is sliced in 3D before reshaping to 4D.
 //!
 //! It is fp16 throughout, which the ANE requires. rope cos/sin and the attention mask arrive
 //! ready-made from the host.
 
-use crate::mil::{Builder, DType, Gelu, Var, program};
+use crate::blob::BlobWriter;
+use crate::mil::{Builder, DType, Gelu, Var, program_with_blob};
 use crate::weights::Weights;
 
 /// The flow LM's sizes, from the checkpoint's config (`ptts::flow_lm::FlowLMConfig`).
@@ -72,72 +76,97 @@ pub fn legacy_package_name(ctx: usize, t: usize) -> String {
 
 /// The function that takes one row, the decode step, and the program's default.
 pub const STEP: &str = "step";
-/// The function that takes `prefill_len` rows, the batched text prefill.
+/// The function that takes `prefill_len` rows, the full batched text prefill.
 pub const PREFILL: &str = "prefill";
+/// Shorter prefill bucket row counts exported alongside `PREFILL` when smaller than `prefill_len`,
+/// so short and medium prompts avoid paying for 200 padded rows on TTFA.
+pub const PREFILL_BUCKETS: &[usize] = &[32, 64];
+
+/// Function name for a shorter prefill bucket of `t` rows.
+pub fn prefill_bucket_name(t: usize) -> String {
+    format!("prefill_{t}")
+}
 
 fn w(b: &mut Builder, wt: &Weights, name: &str) -> Result<Var, String> {
     let (shape, data) = wt.get(name)?;
     Ok(b.weight(data, shape))
 }
 
-/// Rope on a half-split layout: the first `HD/2` channels rotate against the second half.
+/// Rope on a half-split layout: the first `hd/2` channels rotate against the second half.
 ///
 /// The checkpoint stores rope in the interleaved convention -- adjacent pairs -- which needs a
-/// rank-5 reshape to express, and the Neural Engine tops out at rank 4. `permute_rope_rows`
+/// rank-5 reshape to express, and the Neural Engine tops out at rank 4. `permute_rope_rows_raw`
 /// reorders the q and k projection rows once at build time so the projection lands in half-split
 /// order instead. Attention is unchanged: the same permutation applied to q and k cancels in
 /// `q . k^T`, and v is left alone, so `out_proj` still sees v-space.
 ///
-/// `cos`/`sin` are `[1, 1, t, HD/2]`, one entry per rotating pair.
-fn rope(dm: &Dims, b: &mut Builder, x: &Var, cos: &Var, sin: &Var, t: usize) -> Var {
-    let (p, hi_, ti) = (dm.hd() / 2, dm.heads as i32, t as i32);
+/// `cos`/`sin` are `[1, 1, t, hd/2]`, one entry per rotating pair.
+pub(super) fn rope_half(
+    b: &mut Builder,
+    x: &Var,
+    cos: &Var,
+    sin: &Var,
+    heads: usize,
+    t: usize,
+    hd: usize,
+) -> Var {
+    let (p, hi_, ti) = (hd / 2, heads as i32, t as i32);
     let lo = b.slice_masked(
         x,
         &[0, 0, 0, 0],
         &[1, hi_, ti, p as i32],
         &[true, true, true, false],
         &[true, true, true, false],
-        &[1, dm.heads, t, p],
+        &[1, heads, t, p],
     );
     let hi = b.slice_masked(
         x,
         &[0, 0, 0, p as i32],
-        &[1, hi_, ti, dm.hd() as i32],
+        &[1, hi_, ti, hd as i32],
         &[true, true, true, false],
         &[true, true, true, false],
-        &[1, dm.heads, t, p],
+        &[1, heads, t, p],
     );
-    let lc = b.mul(&lo, cos, &[1, dm.heads, t, p]);
-    let hs = b.mul(&hi, sin, &[1, dm.heads, t, p]);
-    let out_lo = b.sub(&lc, &hs, &[1, dm.heads, t, p]);
-    let ls = b.mul(&lo, sin, &[1, dm.heads, t, p]);
-    let hc = b.mul(&hi, cos, &[1, dm.heads, t, p]);
-    let out_hi = b.add(&ls, &hc, &[1, dm.heads, t, p]);
-    b.concat(&[&out_lo, &out_hi], 3, &[1, dm.heads, t, dm.hd()])
+    let lc = b.mul(&lo, cos, &[1, heads, t, p]);
+    let hs = b.mul(&hi, sin, &[1, heads, t, p]);
+    let out_lo = b.sub(&lc, &hs, &[1, heads, t, p]);
+    let ls = b.mul(&lo, sin, &[1, heads, t, p]);
+    let hc = b.mul(&hi, cos, &[1, heads, t, p]);
+    let out_hi = b.add(&ls, &hc, &[1, heads, t, p]);
+    b.concat(&[&out_lo, &out_hi], 3, &[1, heads, t, hd])
+}
+
+fn rope(dm: &Dims, b: &mut Builder, x: &Var, cos: &Var, sin: &Var, t: usize) -> Var {
+    rope_half(b, x, cos, sin, dm.heads, t, dm.hd())
 }
 
 /// Reorder the q and k rows of a fused `in_proj` from interleaved to half-split rope order.
 ///
 /// Row `h*HD + 2i` moves to `h*HD + i`, and `h*HD + 2i+1` to `h*HD + HD/2 + i`, per head. The v
 /// third is untouched.
-fn permute_rope_rows(dm: &Dims, w: &[f32], cols: usize) -> Vec<f32> {
-    let half = dm.hd() / 2;
+pub(super) fn permute_rope_rows_raw(heads: usize, attn: usize, w: &[f32], cols: usize) -> Vec<f32> {
+    let hd = attn / heads;
+    let half = hd / 2;
     let mut out = w.to_vec();
     for part in 0..2 {
         // q occupies rows [0, A), k occupies [A, 2A); v stays as it is.
-        let base = part * dm.attn;
-        for h in 0..dm.heads {
+        let base = part * attn;
+        for h in 0..heads {
             for i in 0..half {
-                let src_lo = (base + h * dm.hd() + 2 * i) * cols;
-                let src_hi = (base + h * dm.hd() + 2 * i + 1) * cols;
-                let dst_lo = (base + h * dm.hd() + i) * cols;
-                let dst_hi = (base + h * dm.hd() + half + i) * cols;
+                let src_lo = (base + h * hd + 2 * i) * cols;
+                let src_hi = (base + h * hd + 2 * i + 1) * cols;
+                let dst_lo = (base + h * hd + i) * cols;
+                let dst_hi = (base + h * hd + half + i) * cols;
                 out[dst_lo..dst_lo + cols].copy_from_slice(&w[src_lo..src_lo + cols]);
                 out[dst_hi..dst_hi + cols].copy_from_slice(&w[src_hi..src_hi + cols]);
             }
         }
     }
     out
+}
+
+fn permute_rope_rows(dm: &Dims, w: &[f32], cols: usize) -> Vec<f32> {
+    permute_rope_rows_raw(dm.heads, dm.attn, w, cols)
 }
 
 /// Repeat the k and v rows of a fused `in_proj` once for each query head sharing them, in
@@ -165,7 +194,7 @@ fn layer(
     wt: &Weights,
     i: usize,
     x: &Var,
-    (cos, sin, mask): (&Var, &Var, &Var),
+    (cos, sin, mask, sc): (&Var, &Var, &Var, &Var),
     (k_all, v_all): (&Var, &Var),
     rows: &mut Vec<Var>,
     ctx: usize,
@@ -173,7 +202,7 @@ fn layer(
     gelu: Gelu,
 ) -> Result<Var, String> {
     let p = format!("flow_lm.transformer.layers.{i}");
-    let (hi_, di) = (dm.heads as i32, dm.hd() as i32);
+    let (ai, ti, hi_, ctxi) = (dm.attn as i32, t as i32, dm.heads as i32, ctx as i32);
 
     let n1w = w(b, wt, &format!("{p}.norm1.weight"))?;
     let n1b = w(b, wt, &format!("{p}.norm1.bias"))?;
@@ -184,31 +213,31 @@ fn layer(
         b.weight(&permute_rope_rows(dm, &rows, shape[1]), &[3 * dm.attn, shape[1]])
     };
     let qkv = b.linear(&h, &inw, None, &[1, t, 3 * dm.attn]);
-    let qkv = b.reshape(&qkv, &[1, t, 3, dm.heads, dm.hd()]);
-    let qkv = b.transpose(&qkv, &[2, 0, 3, 1, 4], &[3, 1, dm.heads, t, dm.hd()]);
+    // Split Q, K, V in 3D then reshape/transpose to 4D, keeping every op strictly <= rank 4.
     let part = |b: &mut Builder, k: i32| {
         let s = b.slice_masked(
             &qkv,
-            &[k, 0, 0, 0, 0],
-            &[k + 1, 1, hi_, 0, di],
-            &[false, true, true, true, true],
-            &[false, true, true, true, true],
-            &[1, 1, dm.heads, t, dm.hd()],
+            &[0, 0, k * ai],
+            &[1, ti, (k + 1) * ai],
+            &[true, true, false],
+            &[true, true, false],
+            &[1, t, dm.attn],
         );
-        b.reshape(&s, &[1, dm.heads, t, dm.hd()])
+        let r = b.reshape(&s, &[1, t, dm.heads, dm.hd()]);
+        b.transpose(&r, &[0, 2, 1, 3], &[1, dm.heads, t, dm.hd()])
     };
-    let q = part(b, 0);
-    let k = part(b, 1);
+    let q0 = part(b, 0);
+    let k0 = part(b, 1);
     let v = part(b, 2);
-    let q = rope(dm, b, &q, cos, sin, t);
-    let k = rope(dm, b, &k, cos, sin, t);
+    let q = rope(dm, b, &q0, cos, sin, t);
+    let k = rope(dm, b, &k0, cos, sin, t);
 
     // One stacked buffer for all layers rather than one per layer: binding 48 buffers a call
     // cost 0.31 ms on the M5 ANE against 4, and the phone showed the same ratio.
     let (i0, i1) = (i as i32, i as i32 + 1);
-    let sl = |b: &mut Builder, t: &Var| {
+    let sl = |b: &mut Builder, arr: &Var| {
         b.slice_masked(
-            t,
+            arr,
             &[i0, 0, 0, 0],
             &[i1, 0, 0, 0],
             &[false, true, true, true],
@@ -217,20 +246,51 @@ fn layer(
         )
     };
     let (kc, vc) = (sl(b, k_all), sl(b, v_all));
-    // Attention runs over the ring plus this call's rows, and the graph emits only the rows: the
-    // host writes them into the ring, so the 15 MB cache is never shifted or written back.
-    let aw = ctx + t;
-    let katt = b.concat(&[&kc, &k], 2, &[1, dm.heads, aw, dm.hd()]);
-    let vatt = b.concat(&[&vc, &v], 2, &[1, dm.heads, aw, dm.hd()]);
-    rows.push(k);
-    rows.push(v);
+    rows.push(k.clone());
+    rows.push(v.clone());
 
-    let att = b.matmul(&q, &katt, true, &[1, dm.heads, t, aw]);
-    let sc = b.scalar_f32((dm.hd() as f32).powf(-0.5));
-    let att = b.mul(&att, &sc, &[1, dm.heads, t, aw]);
-    let att = b.add(&att, mask, &[1, dm.heads, t, aw]);
-    let att = b.softmax(&att, -1);
-    let o = b.matmul(&att, &vatt, false, &[1, dm.heads, t, dm.hd()]);
+    let aw = ctx + t;
+    let qs = b.mul(&q, sc, &[1, dm.heads, t, dm.hd()]);
+    let o = if t == 1 {
+        // Split attention for decode (`t = 1`): attend over the ring slice directly and compute
+        // the current token's self-attention via elementwise ops (`mul` + `reduce_sum`), avoiding
+        // concatenating the 15-22 MB KV cache on every layer.
+        let att_past = b.matmul(&qs, &kc, true, &[1, dm.heads, 1, ctx]);
+        let prod = b.mul(&qs, &k, &[1, dm.heads, 1, dm.hd()]);
+        let att_cur = b.reduce_sum(&prod, &[-1], true, &[1, dm.heads, 1, 1]);
+        let att = b.concat(&[&att_past, &att_cur], 3, &[1, dm.heads, 1, aw]);
+        let att = b.add(&att, mask, &[1, dm.heads, 1, aw]);
+        let probs = b.softmax(&att, -1);
+        let p_past = b.slice_masked(
+            &probs,
+            &[0, 0, 0, 0],
+            &[1, hi_, 1, ctxi],
+            &[true, true, true, false],
+            &[true, true, true, false],
+            &[1, dm.heads, 1, ctx],
+        );
+        let p_cur = b.slice_masked(
+            &probs,
+            &[0, 0, 0, ctxi],
+            &[1, hi_, 1, aw as i32],
+            &[true, true, true, false],
+            &[true, true, true, false],
+            &[1, dm.heads, 1, 1],
+        );
+        let o_past = b.matmul(&p_past, &vc, false, &[1, dm.heads, 1, dm.hd()]);
+        let o_cur = b.mul(&p_cur, &v, &[1, dm.heads, 1, dm.hd()]);
+        b.add(&o_past, &o_cur, &[1, dm.heads, 1, dm.hd()])
+    } else {
+        // For batched prefill (`t > 1`), concatenating K/V is cheaper than concatenating and
+        // slicing the `[1, H, t, ctx + t]` attention matrix.
+        let katt = b.concat(&[&kc, &k], 2, &[1, dm.heads, aw, dm.hd()]);
+        let vatt = b.concat(&[&vc, &v], 2, &[1, dm.heads, aw, dm.hd()]);
+        let att = b.matmul(&qs, &katt, true, &[1, dm.heads, t, aw]);
+        let att = b.add(&att, mask, &[1, dm.heads, t, aw]);
+        let att = b.softmax(&att, -1);
+        b.matmul(&att, &vatt, false, &[1, dm.heads, t, dm.hd()])
+    };
+
     let o = b.transpose(&o, &[0, 2, 1, 3], &[1, t, dm.heads, dm.hd()]);
     let o = b.reshape(&o, &[1, t, dm.attn]);
     let ow = w(b, wt, &format!("{p}.self_attn.out_proj.weight"))?;
@@ -332,13 +392,14 @@ fn flow_net(
         Some(ts) => b.add(&ts, &c, &[1, dm.flow_d]),
         None => c,
     };
+    // Every block and the final layer modulate from `silu(y)`; compute it once.
+    let ys = b.silu(&y);
     let fd = dm.flow_d as i32;
 
     for i in 0..dm.flow_blocks {
         let q = format!("{p}.res_blocks.{i}");
         let aw = w(b, wt, &format!("{q}.adaLN_modulation.1.weight"))?;
         let ab = w(b, wt, &format!("{q}.adaLN_modulation.1.bias"))?;
-        let ys = b.silu(&y);
         let ada = b.linear(&ys, &aw, Some(&ab), &[1, 3 * dm.flow_d]);
         let shift = b.slice(&ada, &[0, 0], &[1, fd], &[1, dm.flow_d]);
         let scale = b.slice(&ada, &[0, fd], &[1, 2 * fd], &[1, dm.flow_d]);
@@ -361,7 +422,6 @@ fn flow_net(
     let q = format!("{p}.final_layer");
     let aw = w(b, wt, &format!("{q}.adaLN_modulation.1.weight"))?;
     let ab = w(b, wt, &format!("{q}.adaLN_modulation.1.bias"))?;
-    let ys = b.silu(&y);
     let ada = b.linear(&ys, &aw, Some(&ab), &[1, 2 * dm.flow_d]);
     let shift = b.slice(&ada, &[0, 0], &[1, fd], &[1, dm.flow_d]);
     let scale = b.slice(&ada, &[0, fd], &[1, 2 * fd], &[1, dm.flow_d]);
@@ -374,7 +434,9 @@ fn flow_net(
     Ok(b.linear(&h, &fw, Some(&fb), &[1, dm.ldim]))
 }
 
-/// The flow LM program: `STEP`, one row per call, and `PREFILL`, `prefill_len` rows.
+/// The flow LM program: `STEP` (1 row, with EOS + flow head), `PREFILL` (`prefill_len` rows,
+/// transformer-only), and shorter prefill buckets (`prefill_32`, `prefill_64`) where smaller than
+/// `prefill_len`, all sharing one deduplicated `weight.bin`.
 pub fn build(
     wt: &Weights,
     dm: &Dims,
@@ -384,9 +446,29 @@ pub fn build(
     gelu: Gelu,
     flow: FlowType,
 ) -> Result<Built, String> {
-    let step = graph(wt, dm, ctx, 1, time_norm, gelu, flow)?;
-    let prefill = graph(wt, dm, ctx, prefill_len, time_norm, gelu, flow)?;
-    program(vec![(STEP, step), (PREFILL, prefill)])
+    let mut blob = BlobWriter::new();
+    let mut funcs = Vec::new();
+    let (desc, func, next_blob) =
+        build_fn(STEP, blob, wt, dm, ctx, 1, time_norm, gelu, flow, true)?;
+    funcs.push((desc, func));
+    blob = next_blob;
+
+    for &bt in PREFILL_BUCKETS {
+        if bt < prefill_len {
+            let name = prefill_bucket_name(bt);
+            let (desc, func, next_blob) =
+                build_fn(&name, blob, wt, dm, ctx, bt, time_norm, gelu, flow, false)?;
+            funcs.push((desc, func));
+            blob = next_blob;
+        }
+    }
+
+    let (desc, func, next_blob) =
+        build_fn(PREFILL, blob, wt, dm, ctx, prefill_len, time_norm, gelu, flow, false)?;
+    funcs.push((desc, func));
+    blob = next_blob;
+
+    program_with_blob(funcs, blob)
 }
 
 /// The step graph alone, as a single-function package, for a checkpoint with no text to
@@ -399,18 +481,16 @@ pub fn build_step(
     gelu: Gelu,
     flow: FlowType,
 ) -> Result<Built, String> {
-    graph(wt, dm, ctx, 1, time_norm, gelu, flow)
+    let b = build_graph(BlobWriter::new(), wt, dm, ctx, 1, time_norm, gelu, flow, true)?;
+    let (b, outs) = b;
+    let out_refs: Vec<&Var> = outs.iter().collect();
+    Ok(b.finish_with_weights(&out_refs))
 }
 
-/// The flow LM for `t` positions against a `ctx`-slot ring cache.
-///
-/// Inputs: `emb [1, t, D]` (the host applies `input_linear` and the speaker embedding, so the
-/// same graph serves prefill and decode), `cos`/`sin [1, 1, t, HD/2]`, `mask [1, 1, t, ctx + t]`,
-/// `noise [1, LDIM]`, and the ring `k_all_in`/`v_all_in [L, H, ctx, HD]`. Outputs: `next_latent`
-/// and `eos` for the last position, and `k_new`/`v_new [L, H, t, HD]` for the host to store.
-/// `time_norm` is the checkpoint's time-embedding norm, baked into the graph as a constant,
-/// `gelu` its FFN activation and `flow` its flow head.
-fn graph(
+#[allow(clippy::too_many_arguments)]
+fn build_fn(
+    name: &str,
+    blob: BlobWriter,
     wt: &Weights,
     dm: &Dims,
     ctx: usize,
@@ -418,28 +498,73 @@ fn graph(
     time_norm: TimeNorm,
     gelu: Gelu,
     flow: FlowType,
-) -> Result<Built, String> {
-    let mut b = Builder::new().with_float(FP);
+    include_heads: bool,
+) -> Result<
+    (
+        crate::proto::core_ml::specification::FunctionDescription,
+        crate::proto::core_ml::specification::mil_spec::Function,
+        BlobWriter,
+    ),
+    String,
+> {
+    let (b, outs) = build_graph(blob, wt, dm, ctx, t, time_norm, gelu, flow, include_heads)?;
+    let out_refs: Vec<&Var> = outs.iter().collect();
+    Ok(b.finish_function(name, &out_refs))
+}
+
+/// The flow LM for `t` positions against a `ctx`-slot ring cache.
+///
+/// When `include_heads` is true (decode step), runs `out_norm`, `out_eos`, and `flow_net` on the
+/// final position and emits `(next_latent, eos, k_new, v_new)`. When false (batched text prefill),
+/// omits the unused heads and emits only `(k_new, v_new)`.
+#[allow(clippy::too_many_arguments)]
+fn build_graph(
+    blob: BlobWriter,
+    wt: &Weights,
+    dm: &Dims,
+    ctx: usize,
+    t: usize,
+    time_norm: TimeNorm,
+    gelu: Gelu,
+    flow: FlowType,
+    include_heads: bool,
+) -> Result<(Builder, Vec<Var>), String> {
+    let mut b = Builder::with_blob(blob).with_float(FP);
     let emb = b.input("emb", FP, &[1, t, dm.d]);
     let cos = b.input("cos", FP, &[1, 1, t, dm.hd() / 2]);
     let sin = b.input("sin", FP, &[1, 1, t, dm.hd() / 2]);
     let mask = b.input("mask", FP, &[1, 1, t, ctx + t]);
-    let noise = b.input("noise", FP, &[1, dm.ldim]);
+    let noise = include_heads.then(|| b.input("noise", FP, &[1, dm.ldim]));
     let k_all = b.input("k_all_in", FP, &[dm.layers, dm.heads, ctx, dm.hd()]);
     let v_all = b.input("v_all_in", FP, &[dm.layers, dm.heads, ctx, dm.hd()]);
 
     let mut x = emb;
     let mut rows: Vec<Var> = Vec::new();
+    let sc = b.scalar_f32((dm.hd() as f32).powf(-0.5));
     for i in 0..dm.layers {
-        let (rope, kv) = ((&cos, &sin, &mask), (&k_all, &v_all));
+        let (rope, kv) = ((&cos, &sin, &mask, &sc), (&k_all, &v_all));
         x = layer(dm, &mut b, wt, i, &x, rope, kv, &mut rows, ctx, t, gelu)?;
     }
+
+    // Only this call's rows, for every layer: [L, H, t, HD], 18 KB at t = 1.
+    let ks: Vec<&Var> = rows.iter().step_by(2).collect();
+    let vs: Vec<&Var> = rows.iter().skip(1).step_by(2).collect();
+    let k = b.concat(&ks, 0, &[dm.layers, dm.heads, t, dm.hd()]);
+    let v = b.concat(&vs, 0, &[dm.layers, dm.heads, t, dm.hd()]);
+    let k_new = b.alias(&k, "k_new");
+    let v_new = b.alias(&v, "v_new");
+
+    if !include_heads {
+        return Ok((b, vec![k_new, v_new]));
+    }
+
+    let noise = noise.expect("noise input present when include_heads is true");
     let onw = w(&mut b, wt, "flow_lm.out_norm.weight")?;
     let onb = w(&mut b, wt, "flow_lm.out_norm.bias")?;
-    let h = b.layer_norm(&x, &onw, &onb, 1e-5);
     // Only the final position feeds the heads.
-    let last = b.slice_tail(&h, 1, 1, &[1, 1, dm.d]);
-    let t_out = b.reshape(&last, &[1, dm.d]);
+    let last = b.slice_tail(&x, 1, 1, &[1, 1, dm.d]);
+    let h = b.layer_norm(&last, &onw, &onb, 1e-5);
+    let t_out = b.reshape(&h, &[1, dm.d]);
     let t_out = match dm.z {
         Some(z) => {
             let zw = w(&mut b, wt, "flow_lm.z_proj.weight")?;
@@ -459,14 +584,7 @@ fn graph(
     };
     let next = b.alias(&next, "next_latent");
     let eos = b.alias(&eos, "eos");
-    // Only this call's rows, for every layer: [L, H, t, HD], 18 KB at t = 1.
-    let ks: Vec<&Var> = rows.iter().step_by(2).collect();
-    let vs: Vec<&Var> = rows.iter().skip(1).step_by(2).collect();
-    let k = b.concat(&ks, 0, &[dm.layers, dm.heads, t, dm.hd()]);
-    let v = b.concat(&vs, 0, &[dm.layers, dm.heads, t, dm.hd()]);
-    let k_new = b.alias(&k, "k_new");
-    let v_new = b.alias(&v, "v_new");
-    Ok(b.finish_with_weights(&[&next, &eos, &k_new, &v_new]))
+    Ok((b, vec![next, eos, k_new, v_new]))
 }
 
 #[cfg(test)]

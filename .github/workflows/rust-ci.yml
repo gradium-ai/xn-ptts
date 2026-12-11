@@ -59,6 +59,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: ptts, every optional feature on
         run: cargo clippy -p ptts --features cli --all-targets -- -D warnings
+      - name: graphon, with its command
+        run: cargo clippy -p graphon --features cli --all-targets -- -D warnings
       # The C interface as android/build.sh builds it, so it keeps compiling for Android. No NDK
       # is needed: nothing links and no build script compiles C.
       - name: ptts-ffi for Android
@@ -96,6 +98,9 @@ jobs:
       - name: ptts, every optional feature on
         run: cargo test -p ptts --features cli --all-targets
         shell: bash
+      - name: graphon, with its command
+        run: cargo test -p graphon --features cli --all-targets
+        shell: bash
       # `-p ptts` rather than `--workspace`: it is the only crate with doctests, and selecting
       # the two `cdylib` crates only produces "doc tests are not supported for crate type(s)
       # `cdylib`" warnings.
@@ -107,7 +112,7 @@ jobs:
       # longer exports fails to link. Argument types are not checked. With no model it can only
       # fail to load one, which still runs `ptts_new` and `ptts_last_error` through the C ABI.
       # Not on Windows, whose linker takes different flags.
-      - name: C example
+      - name: C examples
         if: runner.os != 'Windows' && matrix.rust == 'stable'
         shell: bash
         run: |
@@ -117,6 +122,11 @@ jobs:
             -L target/debug -lptts_ffi -Wl,-rpath,"$PWD/target/debug" -o "$RUNNER_TEMP/speak"
           status=0
           "$RUNNER_TEMP/speak" no-such-model en "Hello." "$RUNNER_TEMP/speech.wav" || status=$?
+          test "$status" = 1
+          cc -std=c11 -Wall -Wextra -Wpedantic -Werror ptts-ffi/examples/transcribe.c -I ptts-ffi/include \
+            -L target/debug -lptts_ffi -Wl,-rpath,"$PWD/target/debug" -o "$RUNNER_TEMP/transcribe"
+          status=0
+          "$RUNNER_TEMP/transcribe" no-such-export "$RUNNER_TEMP/speech.wav" || status=$?
           test "$status" = 1
       # Features that only build on this platform's SDK, or need an arm64 runner like `kai`.
       - name: macOS and arm64 features compile
@@ -146,7 +156,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for features in "" hf audio hf,audio hub cli; do
+          for features in "" hf resample audio hf,audio hub cli; do
             echo "::group::ptts --features ${features:-<none>}"
             cargo check -p ptts --no-default-features --features "$features" --all-targets
             echo "::endgroup::"
@@ -412,7 +422,8 @@ jobs:
           fi
       # `speak.c` against the C interface: on macOS its Core ML engine, which needs the
       # checkpoint exported first, and elsewhere its CPU one, which reads the checkpoint the
-      # command just downloaded. Not on Windows, whose linker takes different flags.
+      # command just downloaded, and also speaks in a voice file kept outside it, through
+      # `ptts_add_voice`. Not on Windows, whose linker takes different flags.
       - name: Speak through the C interface
         if: runner.os != 'Windows'
         shell: bash
@@ -435,6 +446,11 @@ jobs:
           cc -std=c11 -O2 ptts-ffi/examples/speak.c -I ptts-ffi/include -L target/release -lptts_ffi \
             -Wl,-rpath,"$PWD/target/release" -o "$RUNNER_TEMP/speak"
           "$RUNNER_TEMP/speak" "$model" en "$SPEECH_TEXT" "speech/${{ matrix.name }}-$name.wav"
+          if [ "$RUNNER_OS" != macOS ]; then
+            cp "$model/default-voice.safetensors" "$RUNNER_TEMP/added.safetensors"
+            "$RUNNER_TEMP/speak" "$model" en "$SPEECH_TEXT" "speech/${{ matrix.name }}-$name-added-voice.wav" \
+              "$RUNNER_TEMP/added.safetensors"
+          fi
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

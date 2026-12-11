@@ -1,4 +1,4 @@
-//! C interface to Phonon. The PhononTTS Swift package wraps it, and Android apps call it
+//! C interface to Phonon and Graphon. The PhononTTS Swift package wraps it, and Android apps call it
 //! through JNA (`android/README.md`).
 //!
 //! The same calls run on one of two engines. On Apple platforms, `coreml` drives the Core ML
@@ -7,6 +7,8 @@
 //!
 //! `ptts_new` loads the model; it is the expensive call. `ptts_speak` may then be called
 //! repeatedly, streaming the audio to a callback as it is decoded.
+//!
+//! Speech to text is in [`stt`]: Graphon on the CPU, on every platform, behind `ptts_stt_` calls.
 //!
 //! Only the platform glue lives here. `include/ptts.h` declares this interface by hand, so any
 //! change to a signature or to `PttsResult` has to be made there too.
@@ -24,6 +26,7 @@ use coreml::Engine;
 mod cpu;
 #[cfg(not(target_vendor = "apple"))]
 use cpu::Engine;
+pub mod stt;
 
 /// Where the flow LM runs. Only `PTTS_UNIT_CPU` exists off Apple.
 pub const PTTS_UNIT_CPU: u32 = 0;
@@ -193,6 +196,48 @@ pub unsafe extern "C" fn ptts_set_voice(h: *mut PttsHandle, name: *const c_char)
     }
 }
 
+/// Add the voice file at `path`, a voice from the voice catalog or Gradium Studio for instance,
+/// as `name`, replacing a voice of that name: `ptts_voices` lists it from then on and
+/// `ptts_set_voice` picks it. The file can be anywhere, not only in the checkpoint's `voices/`.
+/// A file made for another model is refused, when it records the encoder it was made with, as
+/// the catalog's and Studio's do. The block `ptts_voices` returned before is invalid after a
+/// success. Not supported on Core ML bundles yet. Returns false on failure; see
+/// `ptts_last_error`.
+///
+/// # Safety
+/// `h` must come from `ptts_new`; `name` and `path` must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ptts_add_voice(
+    h: *mut PttsHandle,
+    name: *const c_char,
+    path: *const c_char,
+) -> bool {
+    let h = unsafe { &mut *h };
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().to_string();
+    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().to_string();
+    let r = guarded(|| {
+        check_voice_name(&name)?;
+        h.engine.add_voice(&name, Path::new(&path))?;
+        h.voice_blob = nul_separated(h.engine.voices());
+        Ok(())
+    });
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            h.last_error = Some(c_string(&e));
+            false
+        }
+    }
+}
+
+/// An empty name would end the `ptts_voices` block early, hiding every voice after it.
+fn check_voice_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("a voice name must not be empty".into());
+    }
+    Ok(())
+}
+
 /// Normalize text as `lang` (a code `ptts_new` takes, or `none`) from the next `ptts_speak`
 /// on, as `ptts_new` does: switching languages needs no reload. Returns false on failure; see
 /// `ptts_last_error`.
@@ -276,7 +321,13 @@ pub unsafe extern "C" fn ptts_free(h: *mut PttsHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::check_temperature;
+    use super::{check_temperature, check_voice_name};
+
+    #[test]
+    fn voice_name_is_not_empty() {
+        assert!(check_voice_name("mine").is_ok());
+        assert!(check_voice_name("").is_err());
+    }
 
     #[test]
     fn temperature_is_not_negative() {

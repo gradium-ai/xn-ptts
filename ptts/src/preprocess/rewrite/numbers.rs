@@ -4,14 +4,16 @@
 //! digits below a thousand (ten thousand in Japanese and Korean) on their own, with the
 //! agreement and the sound changes of the language, and lose their place above that. Hindi is
 //! the exception: its model reads round numbers in English ("500" as "five hundred"), so every
-//! number is spelled out in words there, years included.
+//! number is spelled out in words there, years included. Japanese writes the digits that are
+//! left in kanji at the end of the normalization, after these rules.
 
 use super::{all_digits, split_suffix, suffix};
 use crate::preprocess::Lang;
 
 /// Large numbers with their scale words: "1,234.56" becomes "1 thousand 234 point 56", and in
 /// French "1234,56" becomes "mille 234 virgule 56". Values under a thousand and years stay as
-/// digits, and a leading zero marks a code, not a quantity.
+/// digits, and a leading zero marks a code, not a quantity. Korean spells a decimal out in
+/// words, "65.4" as "육십오 점 사".
 pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
     let (body, end) = split_suffix(word);
     if body.len() >= 2 && body.starts_with('0') && all_digits(body) {
@@ -51,6 +53,11 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
             _ => {}
         }
     }
+    if lang == Lang::No
+        && let Some(read) = standard(body)
+    {
+        return Some(format!("{read}{end}"));
+    }
     if let Some((words, suffix)) = number_words(word, lang) {
         return Some(format!("{words}{suffix}"));
     }
@@ -62,6 +69,35 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
         (words, "") => Some(format!("{words}{tail}")),
         _ => None,
     }
+}
+
+/// A Norwegian standard's number, "802.11n" or "802.11ac-standarden": the first part digit by
+/// digit, then "punkt" and the rest as written, "åtte null to punkt 11 n". Norwegian writes its
+/// decimals with a comma, so a point between digits with letters after them is a name, which the
+/// model otherwise loses its way in. Not a unit after them: "100.5km" is a decimal written the
+/// English way.
+fn standard(body: &str) -> Option<String> {
+    const UNITS: &[&str] = &[
+        "m", "km", "cm", "mm", "g", "kg", "mg", "l", "ml", "dl", "cl", "s", "ms", "h", "t", "w",
+        "kw", "kb", "mb", "gb", "tb", "hz",
+    ];
+    let (name, tail) = match body.split_once('-') {
+        Some((name, tail)) if tail.starts_with(|c: char| c.is_alphabetic()) => {
+            (name, &body[name.len()..])
+        }
+        Some(_) => return None,
+        None => (body, ""),
+    };
+    let (first, rest) = name.split_once('.')?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (second, letters) = rest.split_at(digits);
+    let fits = first.len() >= 3
+        && all_digits(first)
+        && (1..=2).contains(&second.len())
+        && (1..=2).contains(&letters.len())
+        && letters.bytes().all(|b| b.is_ascii_lowercase())
+        && !UNITS.contains(&letters);
+    fits.then(|| format!("{} punkt {second} {letters}{tail}", spell(first, Lang::No)))
 }
 
 /// The languages whose readings follow the serving stack's, quirks included.
@@ -80,6 +116,9 @@ pub(super) fn is_identifier(body: &str, lang: Lang) -> bool {
 
 fn range(body: &str, lang: Lang) -> Option<String> {
     let (from, to) = body.split_once('-')?;
+    if let Some(range) = decimal_range(from, to, lang) {
+        return Some(range);
+    }
     // German ranges start from a single digit too: "8-10 Stunden", "0-2 Jahren".
     let shortest = if lang == Lang::De { 1 } else { 2 };
     let small = |s: &str| {
@@ -102,7 +141,38 @@ fn range(body: &str, lang: Lang) -> Option<String> {
     if !ok {
         return None;
     }
-    let word = match lang {
+    Some(format!("{from} {} {to}", range_word(lang)?))
+}
+
+/// A range with a decimal at either end, "4,2-3,9 milioni" or "1-2.5 kg", each end read as the
+/// number it is. Such a range can run downwards, "4.2-3.9 million years ago". Three digits after a
+/// comma are a thousand, as Spanish writes it in the Americas: "1,000-2,000 pesos" is no decimal.
+fn decimal_range(from: &str, to: &str, lang: Lang) -> Option<String> {
+    let point = match lang {
+        Lang::En | Lang::Ar | Lang::Hi | Lang::Ja | Lang::Ko => '.',
+        _ => ',',
+    };
+    let number = |s: &str| {
+        let (int, decimals) = s.split_once(point).unwrap_or((s, "0"));
+        (1..=3).contains(&int.len())
+            && all_digits(int)
+            && (int.len() == 1 || !int.starts_with('0'))
+            && decimals.len() <= if point == ',' { 2 } else { 3 }
+            && all_digits(decimals)
+    };
+    if !(from.contains(point) || to.contains(point)) || !number(from) || !number(to) {
+        return None;
+    }
+    // Finnish, which has no word to put between, reads the dash as a pause; a hyphen would be
+    // "miinus".
+    let word = if lang == Lang::Fi { "–" } else { range_word(lang)? };
+    let read = |s: &str| number_words(s, lang).map_or_else(|| s.to_string(), |(words, _)| words);
+    Some(format!("{} {word} {}", read(from), read(to)))
+}
+
+/// The word read between the ends of a range, "20 to 25".
+fn range_word(lang: Lang) -> Option<&'static str> {
+    Some(match lang {
         Lang::En => "to",
         Lang::Fr => "à",
         Lang::De => "bis",
@@ -116,8 +186,7 @@ fn range(body: &str, lang: Lang) -> Option<String> {
         Lang::Pl => "do",
         // Finnish reads a range in two cases or with a pause: nothing to put between.
         _ => return None,
-    };
-    Some(format!("{from} {word} {to}"))
+    })
 }
 
 pub(super) fn spell(s: &str, lang: Lang) -> String {
@@ -190,6 +259,40 @@ pub(super) fn spell(s: &str, lang: Lang) -> String {
         None => c.to_string(),
     });
     spoken.collect::<Vec<_>>().join(" ")
+}
+
+/// A number of a million or more with its thousands spaced, "5 000 000", "12 345 678,5", read as
+/// one number in the languages that space them: a head of one or two digits and two groups of
+/// three digits or more. A head of three digits, or a longer group after them, is a code, which
+/// [`digit_run`] reads.
+pub(super) fn spaced_thousands(words: &[&str], lang: Lang) -> Option<(String, usize)> {
+    if !matches!(lang, Lang::Fi | Lang::Sv | Lang::No | Lang::Pl | Lang::Nl) {
+        return None;
+    }
+    let head = *words.first()?;
+    if !(1..=2).contains(&head.len()) || !all_digits(head) || head.starts_with('0') {
+        return None;
+    }
+    let mut joined = head.to_string();
+    let mut n = 1;
+    for word in &words[1..] {
+        let digits = word.bytes().take_while(u8::is_ascii_digit).count();
+        if digits != 3 {
+            break;
+        }
+        joined.push_str(word);
+        n += 1;
+        if word.len() > 3 {
+            break;
+        }
+    }
+    let groups = n - 1;
+    let more = words.get(n).is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit()));
+    if groups < 2 || more && !words[n - 1].contains(|c: char| !c.is_ascii_digit()) {
+        return None;
+    }
+    let (spoken, end) = number_words(&joined, lang)?;
+    Some((format!("{spoken}{end}"), n))
 }
 
 pub(super) fn digit_run(words: &[&str], lang: Lang) -> Option<(String, usize)> {
@@ -284,9 +387,15 @@ pub(super) fn number_words(word: &str, lang: Lang) -> Option<(String, &str)> {
     }
     // Japanese and Korean count in myriads, so their first scale word is at ten thousand.
     let small = if matches!(lang, Lang::Ja | Lang::Ko) { 10_000 } else { 1000 };
-    // The Korean model reads a small decimal as written ("4.2%"), better than spelled.
-    if lang == Lang::Ko && value < small && decimal.is_some() && !negative {
-        return None;
+    // Korean decimals are spelled out in Sino-Korean, "65.4" as "육십오 점 사": the models misread
+    // the digits after the point, most of all in a cloned voice.
+    if lang == Lang::Ko
+        && let Some(decimal) = decimal
+    {
+        let fraction: String =
+            decimal.bytes().map(|d| SINO_DIGITS[usize::from(d - b'0')]).collect();
+        let words = format!("{} 점 {fraction}", sino_korean(value));
+        return Some((if negative { format!("{} {words}", minus(lang)) } else { words }, suffix));
     }
     let mut words = if lang == Lang::Hi {
         hindi_words(value)
@@ -352,6 +461,10 @@ fn thousands(value: i64, lang: Lang) -> String {
             parts.push("og".to_string());
         }
         parts.push((value % 1000).to_string());
+    }
+    // Arabic joins every group to the one before with و: "ألف و 100", "مليونين و 500 ألف".
+    if lang == Lang::Ar {
+        return parts.join(" و ");
     }
     parts.join(" ")
 }
@@ -541,6 +654,42 @@ pub(super) fn hindi_words(value: i64) -> String {
     parts.join(" ")
 }
 
+/// The Sino-Korean digits, zero as a quantity's.
+const SINO_DIGITS: [&str; 10] = ["영", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구"];
+
+/// `value`, under a trillion, in Sino-Korean words: "육십오", "천이백삼십사", "만 이천삼백사십오",
+/// "일억 이천만". A one is left out before 십, 백, 천 and a first 만, as it is said.
+fn sino_korean(value: i64) -> String {
+    let group = |n: i64| -> String {
+        let mut out = String::new();
+        for (unit, word) in [(1000, "천"), (100, "백"), (10, "십"), (1, "")] {
+            let digit = (n / unit % 10) as usize;
+            if digit > 1 || (digit == 1 && unit == 1) {
+                out.push_str(SINO_DIGITS[digit]);
+            }
+            if digit > 0 {
+                out.push_str(word);
+            }
+        }
+        out
+    };
+    if value == 0 {
+        return SINO_DIGITS[0].to_string();
+    }
+    let mut parts = Vec::new();
+    for (div, word) in [(100_000_000, "억"), (10_000, "만")] {
+        match value / div % 10_000 {
+            0 => {}
+            1 if word == "만" && value < 100_000_000 => parts.push(word.to_string()),
+            n => parts.push(format!("{}{word}", group(n))),
+        }
+    }
+    if value % 10_000 != 0 {
+        parts.push(group(value % 10_000));
+    }
+    parts.join(" ")
+}
+
 /// Groups of ten thousand, as Japanese and Korean count: "123万4567", "1억 2345만 6789". Korean
 /// spaces the groups, as its spelling rules have it.
 fn myriads(value: i64, lang: Lang) -> String {
@@ -599,12 +748,12 @@ mod tests {
         let cases = [
             (Lang::Ar, "123", Some("123")),
             (Lang::Ar, "1985", Some("1985")),
-            (Lang::Ar, "1234", Some("ألف 234")),
+            (Lang::Ar, "1234", Some("ألف و 234")),
             (Lang::Ar, "2000", Some("2000")),
-            (Lang::Ar, "2500", Some("ألفين 500")),
+            (Lang::Ar, "2500", Some("ألفين و 500")),
             (Lang::Ar, "3000", Some("3 آلاف")),
-            (Lang::Ar, "12345", Some("12 ألف 345")),
-            (Lang::Ar, "1,234,567", Some("مليون 234 ألف 567")),
+            (Lang::Ar, "12345", Some("12 ألف و 345")),
+            (Lang::Ar, "1,234,567", Some("مليون و 234 ألف و 567")),
             (Lang::Ar, "2,000,000", Some("مليونين")),
             (Lang::Ar, "3.5", Some("3 فاصلة 5")),
             (Lang::Ar, "-5", Some("سالب 5")),
@@ -684,6 +833,15 @@ mod tests {
             (Lang::Pl, "5000000,5", Some("5 milionów przecinek 5")),
             (Lang::Pl, "2,5", Some("2 przecinek 5")),
             (Lang::Pl, "20-25", Some("20 do 25")),
+            // Decimal ranges, which may run downwards; Finnish reads a pause between.
+            (Lang::It, "4,2-3,9", Some("4 virgola 2 a 3 virgola 9")),
+            (Lang::Sv, "1-2,5", Some("1 till 2 komma 5")),
+            (Lang::Pl, "1,5-2", Some("1 przecinek 5 do 2")),
+            (Lang::Fi, "4,2-3,9", Some("4 pilkku 2 – 3 pilkku 9")),
+            (Lang::Ar, "4.2-3.9", Some("4 فاصلة 2 إلى 3 فاصلة 9")),
+            (Lang::It, "4.2-3.9", None),
+            (Lang::Es, "1,000-2,000", None),
+            (Lang::Es, "1,5-2", Some("1 coma 5 a 2")),
             // Identifiers: a plain run of seven or more digits, digit by digit.
             (
                 Lang::Fi,
@@ -696,11 +854,28 @@ mod tests {
             (Lang::It, "123456", Some("123 mila 456")),
             (Lang::En, "48213907", Some("48 million 213 thousand 907")),
             // A year and two digits is a range a few years on only.
+            (Lang::No, "802.11n-standarden", Some("åtte null to punkt 11 n-standarden")),
+            (Lang::No, "802.11ac", Some("åtte null to punkt 11 ac")),
+            (Lang::No, "802.11n.", Some("åtte null to punkt 11 n.")),
+            // A decimal with a unit, a thousand and a plain dotted number are not standards.
+            (Lang::No, "2.4Ghz", None),
+            (Lang::No, "3.5mm", None),
+            (Lang::No, "100.5km", None),
+            (Lang::No, "120.5kg", None),
+            (Lang::No, "737.8m", None),
+            (Lang::No, "802.11", None),
             (Lang::No, "2026-77", None),
             (Lang::No, "2024-27", Some("2024 til 27")),
             (Lang::Ja, "3.10", Some("3 点 1 0")),
-            (Lang::Ko, "2.75", None),
-            (Lang::Ko, "12345.75", Some("1만 2345 점 7 5")),
+            (Lang::Ko, "2.75", Some("이 점 칠오")),
+            (Lang::Ko, "65.4", Some("육십오 점 사")),
+            (Lang::Ko, "4.0", Some("사 점 영")),
+            (Lang::Ko, "0.5", Some("영 점 오")),
+            (Lang::Ko, "-3.5", Some("마이너스 삼 점 오")),
+            (Lang::Ko, "1,234.56", Some("천이백삼십사 점 오육")),
+            (Lang::Ko, "110.05", Some("백십 점 영오")),
+            (Lang::Ko, "12345.75", Some("만 이천삼백사십오 점 칠오")),
+            (Lang::Ko, "100010000.5", Some("일억 일만 점 오")),
             // Not claimed: a time, a word, a value past a trillion.
             (Lang::Fi, "10.30", None),
             (Lang::It, "10.30", None),
@@ -753,6 +928,9 @@ mod tests {
             ("12:30", None),
             ("10-15", Some("10 to 15")),
             ("1445-1450", Some("1445 to 1450")),
+            ("4.2-3.9", Some("4 point 2 to 3 point 9")),
+            ("1-2.5", Some("1 to 2 point 5")),
+            ("1.2.3-4", None),
             ("2024-25", Some("2024 to 25")),
             ("1999-1998", None),
             ("3.5%", None),

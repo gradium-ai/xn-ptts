@@ -1,5 +1,6 @@
 // The worker that owns the model. `index.js` starts it and talks to it; nothing else should
-// need to.
+// need to. A worker runs one of two models: Phonon for `PhononTTS` (`init`, `generate`), or
+// Graphon for `GraphonSTT` (the `stt_` messages, at the end of this file).
 //
 // There are two engines behind one protocol. On the CPU the wasm `Model` holds the whole
 // model, and each `generation_step` returns one frame; the loop yields to the event loop
@@ -451,6 +452,75 @@ async function generateCpu(id, { text, voice, temperature, seed }) {
   return stats;
 }
 
+// ---- speech to text ----
+
+/** The wasm `Transcriber`, when this worker runs `GraphonSTT`. */
+let stt = null;
+/** Session id -> its wasm `TranscriberSession`. */
+const sessions = new Map();
+let nextSession = 0;
+
+async function handleSttInit(id, options) {
+  settings = options;
+  const { model: spec, quant } = options;
+  const progress = (file) => (p) => post({ type: 'progress', id, file, ...p });
+  // The module first, so a browser that cannot compile it finds out before the download.
+  const { wasm, threads } = await loadWasm(options);
+  const config = await download(spec.config, progress('config'));
+  // A Graphon export needs its encoder's file too: said before the big downloads.
+  if ('trunk' in parseConfig(config.bytes) && !spec.encoder?.[quant]) {
+    throw new Error(`this is a Graphon export: set model.encoder.${quant}, the URL of its encoder's weights (gemimi)`);
+  }
+  const urls = { tokenizer: spec.tokenizer, weights: spec.weights[quant], encoder: spec.encoder?.[quant] };
+  const names = Object.keys(urls).filter((name) => urls[name]);
+  const files = [config, ...(await Promise.all(names.map((name) => download(urls[name], progress(name)))))];
+  const [c, t, w, e] = files.map((f) => f.bytes);
+  stt = wasm.Transcriber.load(c, t, w, e, quant);
+  // The model holds its own copy now: the page can have these to cache.
+  for (const f of files) f.keep();
+  return {
+    sampleRate: stt.sample_rate(),
+    delay: stt.delay(),
+    inactivityWindows: [...stt.inactivity_windows()],
+    threads,
+  };
+}
+
+function session(id) {
+  const s = sessions.get(id);
+  if (!s) throw new Error('this session is closed');
+  return s;
+}
+
+/** What a push or a flush gives the page: the words, and the end-of-turn values after them. */
+const heard = (s, words) => ({ words, inactivity: [...s.inactivity()] });
+
+async function handleStt(id, data) {
+  if (data.type === 'stt_init') return handleSttInit(id, data.options);
+  if (!stt) throw new Error('no speech-to-text model is loaded');
+  switch (data.type) {
+    case 'stt_session': {
+      const sid = nextSession++;
+      sessions.set(sid, stt.session(data.sampleRate));
+      return sid;
+    }
+    case 'stt_push': {
+      const s = session(data.session);
+      return heard(s, s.push(data.pcm));
+    }
+    case 'stt_flush': {
+      const s = session(data.session);
+      return heard(s, s.flush());
+    }
+    case 'stt_close':
+      sessions.get(data.session)?.free();
+      sessions.delete(data.session);
+      return undefined;
+    default:
+      throw new Error(`unknown message type '${data.type}'`);
+  }
+}
+
 self.onmessage = async ({ data }) => {
   const { type, id } = data;
   if (type === 'cancel') {
@@ -462,6 +532,7 @@ self.onmessage = async ({ data }) => {
     if (type === 'init') value = await handleInit(id, data.options);
     else if (type === 'add_voice') value = await handleAddVoice(data.name, data.source);
     else if (type === 'generate') value = await handleGenerate(id, data);
+    else if (type.startsWith('stt_')) value = await handleStt(id, data);
     else throw new Error(`unknown message type '${type}'`);
     post({ type: 'result', id, value });
   } catch (e) {

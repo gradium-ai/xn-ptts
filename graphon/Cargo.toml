@@ -1,0 +1,60 @@
+[package]
+name = "graphon"
+version.workspace = true
+edition = "2024"
+autoexamples = false
+autobins = false
+description = "Graphon streaming speech-to-text inference"
+readme = "README.md"
+repository.workspace = true
+keywords = ["asr", "speech-to-text", "speech-recognition", "streaming", "on-device"]
+categories = ["multimedia::audio"]
+license.workspace = true
+
+[package.metadata.docs.rs]
+features = ["hub"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+ptts = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+xn = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+ptts = { workspace = true, features = ["audio", "hub"] }
+
+[features]
+default = []
+# Download `hf://` exports in `checkpoint::Checkpoint::locate`.
+hub = ["ptts/hub"]
+# Sessions that take audio at any rate (`transcriber::SessionOptions::sample_rate`).
+audio = ["ptts/resample"]
+# The `graphon` command; the library stays free of its dependencies by default.
+cli = ["hub", "audio", "ptts/audio", "dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
+accelerate = ["xn/accelerate", "ptts/accelerate"]
+metal = ["xn/metal", "ptts/metal"]
+kai = ["xn/kai", "ptts/kai"]
+cuda = ["xn/cuda", "ptts/cuda"]
+
+[[bin]]
+name = "graphon"
+path = "src/bin/graphon/main.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "transcribe"
+path = "examples/transcribe.rs"
+
+[[example]]
+name = "bench"
+path = "examples/bench.rs"
+
+[[example]]
+name = "quantize"
+path = "examples/quantize.rs"

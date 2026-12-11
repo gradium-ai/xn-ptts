@@ -199,3 +199,61 @@ export declare function encodeWav(pcm: Float32Array, sampleRate: number): Blob;
 
 /** Join PCM chunks into one buffer. */
 export declare function concatPcm(chunks: Float32Array[]): Float32Array;
+
+/** Where a Graphon or Graphlet export's files are. Relative URLs resolve against the page. */
+export interface SpeechModelSpec extends Pick<ModelSpec, 'weights' | 'tokenizer' | 'config'> {
+  /** A Graphon export's encoder weights (`gemimi`), per format. A Graphlet export has none. */
+  encoder?: Partial<Record<Quant, string | URL>>;
+}
+
+export interface SpeechLoadOptions
+  extends Pick<
+    LoadOptions,
+    'quant' | 'cache' | 'onProgress' | 'workerUrl' | 'wasmUrl' | 'threadsWasmUrl' | 'simdWasmUrl' | 'threadsSimdWasmUrl' | 'threads'
+  > {
+  /** Required. Where the export's files are, or a public Hugging Face repo, `'hf://owner/name'`. */
+  model: SpeechModelSpec | string;
+}
+
+/** A word (sometimes a few short ones), and about where it starts and ends in the audio, in seconds. */
+export interface TranscribedWord {
+  text: string;
+  start: number;
+  end: number;
+}
+
+/** Speech to text with Graphon or Graphlet, on the CPU, in a worker. */
+export declare class GraphonSTT {
+  /** Download (or read from cache) an export and start it in a worker. */
+  static load(options: SpeechLoadOptions): Promise<GraphonSTT>;
+  private constructor();
+  /** The rate of the audio the model reads, in Hz. Sessions take any rate and resample it. */
+  readonly sampleRate: number;
+  /** Seconds the words run behind the audio. */
+  readonly delay: number;
+  /** The windows of the end-of-turn heads, in seconds; empty for a model without them. */
+  readonly inactivityWindows: number[];
+  /** CPU threads the model runs on. */
+  readonly threads: number;
+  /** Start a stream of audio at `sampleRate` Hz, the model's own when left out. */
+  session(options?: { sampleRate?: number }): Promise<GraphonSession>;
+  /** Transcribe a whole recording through a session of its own. */
+  transcribe(pcm: Float32Array | number[], options?: { sampleRate?: number; signal?: AbortSignal }): Promise<TranscribedWord[]>;
+  /** Stop the worker and free the model. */
+  dispose(): void;
+}
+
+/** One stream of audio on a `GraphonSTT`. */
+export declare class GraphonSession {
+  private constructor();
+  /** The probability that the speaker stays silent for each of `inactivityWindows`, after the last push or flush. */
+  readonly inactivity: number[];
+  /** Feed samples in pieces of any length; resolves to the words the model finished writing. */
+  push(pcm: Float32Array | number[]): Promise<TranscribedWord[]>;
+  /** Bring out the last words of the audio pushed so far. The session carries on after it. */
+  flush(): Promise<TranscribedWord[]>;
+  /** Whether the longest window's probability of silence is past `threshold` (default 0.5). */
+  turnEnded(threshold?: number): boolean;
+  /** Free the session. */
+  close(): Promise<void>;
+}

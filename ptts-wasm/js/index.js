@@ -1,16 +1,17 @@
-// phonon-tts: on-device text-to-speech in the browser.
+// phonon-tts: on-device text-to-speech in the browser, and speech to text beside it.
 //
-// `PhononTTS` is the public API. The model runs in a dedicated worker (`worker.js`), so
-// generating never blocks the page; this file only posts requests to it and turns its
-// replies into promises and async iterators.
+// `PhononTTS` is the public API for speech, and `GraphonSTT` (`stt.js`) for speech to text.
+// The model runs in a dedicated worker (`worker.js`), so generating never blocks the page;
+// this file only posts requests to it and turns its replies into promises and async iterators.
 
 import { DEFAULT_MODEL, resolveHubModel } from './hub.js';
 import { concatPcm, encodeWav } from './wav.js';
-import { storeBytes } from './fetch.js';
+import { WorkerClient, checkQuantAndThreads, isUrl, resolveUrl, wasmUrls } from './client.js';
 
 export { clearCache } from './fetch.js';
 export { DEFAULT_MODEL } from './hub.js';
 export { encodeWav, concatPcm } from './wav.js';
+export { GraphonSTT, GraphonSession } from './stt.js';
 
 const LANGS = [
   'en', 'fr', 'de', 'es', 'pt', 'ar', 'hi', 'ko', 'pl', 'sv', 'fi', 'no', 'it', 'nl', 'ja',
@@ -28,17 +29,11 @@ const WHOLE_RULES = ['default', 'all', 'none', 'off'];
 const DEFAULT_SEED = 4242424242424242n;
 
 export class PhononTTS {
-  #worker;
-  #nextId = 0;
-  /** Request id -> handlers for its replies. */
-  #pending = new Map();
+  #client;
   /** Tail of the generation queue: the worker runs one generation at a time. */
   #queue = Promise.resolve();
   #voices;
   #defaultVoice;
-  #disposed = false;
-  /** Why the instance stopped, when it was not `dispose()`: the worker's crash. */
-  #failure = null;
 
   /** Samples per second of the audio this model produces (24000 for Phonon). */
   sampleRate;
@@ -72,10 +67,6 @@ export class PhononTTS {
       cache = true,
       onProgress,
       workerUrl,
-      wasmUrl,
-      threadsWasmUrl,
-      simdWasmUrl,
-      threadsSimdWasmUrl,
       threads = 'auto',
       device,
     } = options ?? {};
@@ -84,17 +75,12 @@ export class PhononTTS {
     if (!LANGS.includes(lang)) {
       throw new TypeError(`lang is required: one of ${LANGS.map((l) => `'${l}'`).join(', ')}`);
     }
-    if (quant !== 'f32' && quant !== 'q8') {
-      throw new TypeError(`quant must be 'f32' or 'q8', got '${quant}'`);
-    }
+    checkQuantAndThreads(quant, threads);
     if (device !== undefined && device !== 'auto' && device !== 'webgpu' && device !== 'cpu') {
       throw new TypeError(`device must be 'auto', 'webgpu' or 'cpu', got ${JSON.stringify(device)}`);
     }
     if (device === 'webgpu' && quant !== 'q8') {
       throw new TypeError("device 'webgpu' needs quant 'q8': f32 weights cannot be quantized on the GPU");
-    }
-    if (threads !== 'auto' && !(Number.isInteger(threads) && threads >= 1)) {
-      throw new TypeError(`threads must be 'auto' or a positive integer, got ${JSON.stringify(threads)}`);
     }
     // Checked here rather than left to Rust: `load` is async and the error would otherwise
     // arrive after the weights had been downloaded. This mirrors `Rules`'s `FromStr`, which trims
@@ -149,14 +135,9 @@ export class PhononTTS {
     const defaultVoice = spec.defaultVoice ?? Object.keys(spec.voices ?? {})[0];
     const preload = voices ?? (defaultVoice ? [defaultVoice] : []);
 
-    // `new URL(..., import.meta.url)` inline, not through a variable: it is the pattern Vite,
-    // webpack 5, Parcel and esbuild recognise and rewrite when bundling the worker.
-    const worker = workerUrl
-      ? new Worker(workerUrl, { type: 'module' })
-      : new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-    const tts = new PhononTTS(worker, spec, defaultVoice);
+    const tts = new PhononTTS(new WorkerClient(workerUrl, 'PhononTTS'), spec, defaultVoice);
     try {
-      const reply = await tts.#request(
+      const reply = await tts.#client.request(
         {
           type: 'init',
           options: {
@@ -167,10 +148,7 @@ export class PhononTTS {
             model: resolveModel(spec),
             preload,
             cache,
-            wasmUrl: wasmUrl ? resolveUrl(wasmUrl) : undefined,
-            threadsWasmUrl: threadsWasmUrl ? resolveUrl(threadsWasmUrl) : undefined,
-            simdWasmUrl: simdWasmUrl ? resolveUrl(simdWasmUrl) : undefined,
-            threadsSimdWasmUrl: threadsSimdWasmUrl ? resolveUrl(threadsSimdWasmUrl) : undefined,
+            ...wasmUrls(options),
             threads,
             device,
           },
@@ -197,25 +175,10 @@ export class PhononTTS {
   }
 
   /** @private Use `PhononTTS.load`. */
-  constructor(worker, model, defaultVoice) {
-    this.#worker = worker;
+  constructor(client, model, defaultVoice) {
+    this.#client = client;
     this.#voices = new Set(Object.keys(model.voices ?? {}));
     this.#defaultVoice = defaultVoice;
-    worker.onmessage = ({ data }) => {
-      // A file the worker downloaded, for the page to cache: see `storeBytes` for why.
-      if (data.type === 'store') return void storeBytes(data.url, data.bytes);
-      this.#pending.get(data.id)?.[data.type]?.(data);
-    };
-    worker.onerror = (e) => {
-      e.preventDefault?.();
-      // A dead worker never replies: fail what is pending and refuse what comes next, rather
-      // than leaving later requests waiting forever.
-      const error = new Error(`phonon-tts worker failed: ${e.message || 'could not start'}`);
-      this.#disposed = true;
-      this.#failure = error;
-      worker.terminate();
-      this.#failAll(error);
-    };
   }
 
   /** Names of the voices this model can speak with: bundled ones and any added. */
@@ -249,7 +212,7 @@ export class PhononTTS {
       payload = bytes instanceof ArrayBuffer ? bytes.slice(0) : bytes.slice().buffer;
       transfer.push(payload);
     }
-    await this.#request({ type: 'add_voice', name, source: payload }, { transfer });
+    await this.#client.request({ type: 'add_voice', name, source: payload }, { transfer });
     this.#voices.add(name);
   }
 
@@ -264,7 +227,8 @@ export class PhononTTS {
   stream(text, options = {}) {
     const { voice = this.#defaultVoice, temperature = 0.3, signal } = options;
     const seed = toSeed(options.seed ?? DEFAULT_SEED);
-    const id = this.#nextId++;
+    const client = this.#client;
+    const id = client.nextId();
     // Chunks the consumer has not taken yet, and the consumer waiting for the next one.
     const buffered = [];
     let waiting = null;
@@ -295,7 +259,7 @@ export class PhononTTS {
       buffered.length = 0;
       if (finished || cancelled) return;
       cancelled = true;
-      if (started) this.#worker.postMessage({ type: 'cancel', id });
+      if (started) client.post({ type: 'cancel', id });
       else finish(null, { cancelled: true });
     };
     if (signal?.aborted) cancel();
@@ -308,11 +272,11 @@ export class PhononTTS {
         wake();
       },
       result: ({ value }) => {
-        this.#pending.delete(id);
+        client.forget(id);
         finish(null, value);
       },
       error: ({ message }) => {
-        this.#pending.delete(id);
+        client.forget(id);
         finish(new Error(message));
       },
     };
@@ -320,10 +284,10 @@ export class PhononTTS {
     const run = () =>
       new Promise((settled) => {
         done.then(settled, settled);
-        if (finished || this.#disposed) return finish(this.#disposed ? this.#endError() : null, { cancelled: true });
+        if (finished || client.disposed) return finish(client.disposed ? client.endError() : null, { cancelled: true });
         started = true;
-        this.#pending.set(id, handlers);
-        this.#worker.postMessage({ type: 'generate', id, text, voice, temperature, seed });
+        client.listen(id, handlers);
+        client.post({ type: 'generate', id, text, voice, temperature, seed });
       });
     this.#queue = this.#queue.then(run, run);
 
@@ -374,38 +338,7 @@ export class PhononTTS {
 
   /** Stop the worker and free the model. Every pending request fails. */
   dispose() {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    this.#worker.terminate();
-    this.#failAll(disposedError());
-  }
-
-  #endError() {
-    return this.#failure ?? disposedError();
-  }
-
-  #failAll(error) {
-    for (const handlers of this.#pending.values()) handlers.error({ message: error.message });
-    this.#pending.clear();
-  }
-
-  #request(message, { onProgress, transfer = [] } = {}) {
-    if (this.#disposed) return Promise.reject(this.#endError());
-    const id = this.#nextId++;
-    return new Promise((resolve, reject) => {
-      this.#pending.set(id, {
-        progress: ({ file, loaded, total, cached }) => onProgress?.({ file, loaded, total, cached }),
-        result: ({ value }) => {
-          this.#pending.delete(id);
-          resolve(value);
-        },
-        error: ({ message }) => {
-          this.#pending.delete(id);
-          reject(new Error(message));
-        },
-      });
-      this.#worker.postMessage({ ...message, id }, transfer);
-    });
+    this.#client.dispose();
   }
 }
 
@@ -422,19 +355,6 @@ function toSeed(seed) {
   return value;
 }
 
-/** What `resolveUrl` takes: a URL string, relative to the page or absolute, or a `URL`. */
-function isUrl(url) {
-  return typeof url === 'string' || url instanceof URL;
-}
-
-/**
- * An absolute URL for `url`. The worker resolves relative URLs against its own script, which
- * lives inside the package, so anything relative has to be made absolute against the page.
- */
-function resolveUrl(url) {
-  return globalThis.location ? new URL(url, globalThis.location.href).href : String(url);
-}
-
 function resolveModel({ weights, tokenizer, config, voices }) {
   const map = (o) => Object.fromEntries(Object.entries(o).map(([k, u]) => [k, resolveUrl(u)]));
   return {
@@ -443,8 +363,4 @@ function resolveModel({ weights, tokenizer, config, voices }) {
     config: resolveUrl(config),
     voices: map(voices ?? {}),
   };
-}
-
-function disposedError() {
-  return new Error('this PhononTTS has been disposed');
 }

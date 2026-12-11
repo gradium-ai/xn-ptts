@@ -32,7 +32,7 @@ impl std::str::FromStr for Format {
             "wav" => Self::Wav,
             "opus" => Self::OggOpus,
             s => anyhow::bail!(
-                "unsupported output format '{s}', supported formats: 'pcm', 'pcm_24000', 'ulaw_8000', 'alaw_8000', 'wav', 'opus'"
+                "unsupported audio format '{s}', supported formats: 'pcm', 'pcm_24000', 'ulaw_8000', 'alaw_8000', 'wav', 'opus'"
             ),
         };
         Ok(format)
@@ -50,6 +50,14 @@ impl Format {
 
     pub fn alaw(sample_rate: usize) -> Self {
         Self::Pcm { sample_rate: Some(sample_rate), format: PcmFormat::Alaw }
+    }
+
+    /// The rate of the audio sent in this format, or `None` for the model's own rate.
+    pub fn sample_rate(&self) -> Option<usize> {
+        match self {
+            Self::Pcm { sample_rate, .. } => *sample_rate,
+            Self::Wav | Self::OggOpus => None,
+        }
     }
 }
 
