@@ -24,20 +24,24 @@ A route without a model answers each connection with an `error` of code 501 in i
 
 ## Text to speech: `/speech/tts`
 
-`--tts-model hf://gradium/phonon-40m-fr` with `--lang fr` loads another model. The checkpoint supplies its config, tokenizer, weights, and voices. The server also offers the voices in its `--lang` from the voice catalog [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start, or from the one `--voice-catalog` names: an `hf://` repo or a local `voices.jsonl`. `--voice-catalog ''` offers only the checkpoint's voices. `--tts-quant` (or `--quant`) and `--device` choose the weights and the device it runs on.
+`--tts-model hf://gradium/phonon-40m-fr` with `--lang fr` loads another model. The checkpoint supplies its config, tokenizer, weights, and voices. The server also offers the voices of the voice catalog [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start, or of the one `--voice-catalog` names (an `hf://` repo or a local `voices.jsonl`): those of every language the checkpoint's `config.json` lists plus `--lang`, or all of them with `--lang none`. A `--voice-dir` voice wins a name the catalog also has. `--voice-catalog ''` offers only the checkpoint's voices. `--tts-quant` (or `--quant`) and `--device` choose the weights and the device it runs on.
 
 ### Protocol
 
 Messages are JSON text frames. In `ready`, `sample_rate` is the rate of the audio the session receives (48000 for `pcm_48000`, the model's rate for `pcm`, `wav` and `opus`), and `frame_size` the samples of one model frame at that rate.
 
-1. Send `{"type": "setup", "output_format": "pcm", "voice": "Zoey"}` first. `output_format` is `pcm` (16-bit mono at the model's rate), `pcm_8000`, `pcm_16000`, `pcm_22050`, `pcm_24000`, `pcm_44100`, `pcm_48000`, `ulaw_8000` (or `mulaw_8000`), `alaw_8000`, `wav` or `opus`. Leave out `voice` for the default voice. The server answers `{"type": "ready", "sample_rate": ..., "frame_size": ..., ...}`, or an `error`.
+1. Send `{"type": "setup", "output_format": "pcm", "voice": "Zoey", "lang": "pt"}` first. `output_format` is `pcm` (16-bit mono at the model's rate), `pcm_8000`, `pcm_16000`, `pcm_22050`, `pcm_24000`, `pcm_44100`, `pcm_48000`, `ulaw_8000` (or `mulaw_8000`), `alaw_8000`, `wav` or `opus`. Leave out `voice` for the default voice. `lang` is optional and takes the same values as `--lang`, including `none`: without it (or with an empty value) the session uses `--lang`. A `lang` the checkpoint does not list is logged as a warning and the session continues. The server answers `{"type": "ready", "sample_rate": ..., "frame_size": ..., ...}`, or an `error`.
 2. Send text with `{"type": "text", "text": "..."}`. Text is buffered, up to 4096 characters.
 3. `{"type": "flush", "flush_id": 1}` speaks the buffered text. The server answers with `audio` messages, then `{"type": "flushed", "flush_id": 1}`. The session stays open.
 4. `{"type": "end_of_stream"}` speaks the rest, answers `{"type": "end_of_stream"}` and ends the session.
 
-Audio arrives as `{"type": "audio", "audio": "<base64>", "start_s": ..., "stop_s": ..., "stream_id": ...}`. Errors are `{"type": "error", "message": ..., "code": ...}`, with codes 400, 404, 408, 500 and 501.
+Audio arrives as `{"type": "audio", "audio": "<base64>", "start_s": ..., "stop_s": ..., "stream_id": ...}`. Errors are `{"type": "error", "message": ..., "code": ...}`, with codes 400, 404, 408, 500 and 501. 404 means the voice does not exist; a `lang` that cannot be parsed is a 400.
 
 A setup can also name its voice with `voice_id`, which wins over `voice`: a voice's name, or the `voice_id` the voice catalog gives it, the id the hosted Gradium API knows the voice by. Clients written for that API send one.
+
+The server also offers the catalog voices of every language the checkpoint's `config.json` lists, plus those of `--lang` (all of them with `--lang none`), from the voice catalog [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), or the one `--voice-catalog` names. `--voice-catalog ''` offers only the checkpoint's voices.
+
+`--lang` is the language text is normalized as for sessions that send no `lang` in `setup` (`none` serves the text as written). A session can send its own `lang`, which only changes text normalization, since the checkpoint has no language input; any voice can read any language.
 
 ## Speech to text: `/speech/asr`
 

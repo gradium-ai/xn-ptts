@@ -423,6 +423,35 @@ mod tests {
     }
 
     #[test]
+    fn the_same_text_plans_differently_per_language() {
+        use crate::preprocess::Lang;
+        let tok = Words::default();
+        let plan = |lang| {
+            let chunks =
+                chunks(&tok, "custa R$ 10,50", Normalize::for_lang(lang), 50, 12.5).unwrap();
+            chunks.into_iter().map(|c| c.text).collect::<Vec<_>>()
+        };
+        // pt reads the decimal comma and the R$ prefix; en has no R$ and reads "10,50" as grouped.
+        assert_eq!(plan(Lang::Pt), ["Custa 10 vírgula 50 reais."]);
+        assert_eq!(plan(Lang::En), ["Custa R$ 1 thousand 50."]);
+    }
+
+    #[test]
+    fn a_decimal_comma_and_euro_plan_differently_in_german_and_french_than_in_english() {
+        use crate::preprocess::Lang;
+        let tok = Words::default();
+        let plan = |lang| {
+            let chunks =
+                chunks(&tok, "kostet 10,50 €", Normalize::for_lang(lang), 50, 12.5).unwrap();
+            chunks.into_iter().map(|c| c.text).collect::<Vec<_>>()
+        };
+        // en groups thousands with a comma; de and fr read it as the decimal separator.
+        assert_eq!(plan(Lang::En), ["Kostet 1 thousand 50 euros."]);
+        assert_eq!(plan(Lang::De), ["Kostet 10 Komma 50 Euro."]);
+        assert_eq!(plan(Lang::Fr), ["Kostet 10 euros et 50 centimes."]);
+    }
+
+    #[test]
     fn empty_text_is_an_error() {
         let err = chunks(&Words::default(), "   ", Normalize::OFF, 50, 12.5).unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");

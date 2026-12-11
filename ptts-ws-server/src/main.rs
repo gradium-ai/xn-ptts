@@ -80,7 +80,8 @@ struct Args {
     /// Language incoming text is normalized as before tokenizing: `en`, `fr`, `de`, `es`, `pt`,
     /// `ar`, `hi`, `ko`, `pl`, `sv`, `fi`, `no`, `it`, `nl` or `ja`. Required to serve
     /// text-to-speech: the spoken forms differ per language, so there is nothing safe to guess.
-    /// `none` serves the text as written, which the model reads less well.
+    /// `none` serves the text as written, which the model reads less well. It is the default for
+    /// sessions that send no `lang` in `setup`.
     #[arg(long, help_heading = "Text to speech")]
     lang: Option<String>,
 
@@ -179,7 +180,8 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
     // Device and weight-format checks run before downloading: `SynthBuilder`
     // would catch them, but only after the checkpoint is on disk.
     quant.check_device(device)?;
-    let normalize = lang.parse::<Normalize>()?.with_rules(args.rewrites.parse::<Rules>()?);
+    let rules = args.rewrites.parse::<Rules>()?;
+    let normalize = lang.parse::<Normalize>()?.with_rules(rules);
     let mut conditions = Vec::new();
     for condition in &args.conditions {
         let (name, value) = condition.split_once('=').context("--condition takes NAME=VALUE")?;
@@ -195,6 +197,7 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
         args.seed,
         args.max_seq_len,
         normalize,
+        rules,
         &conditions,
         args.max_concurrent_requests,
     )
