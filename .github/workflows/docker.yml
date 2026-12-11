@@ -1,10 +1,11 @@
 name: Docker
 
-# The `ptts-openai-server` image for linux/amd64 and linux/arm64. Each platform builds on a
-# native runner, since compiling Rust under QEMU takes hours, and the two are joined into one
-# multi-platform tag. A pull request that touches the server builds both without pushing; a push
-# to main that changes what goes into the image pushes `main`; and a `v*` tag pushes the version,
-# and `latest` unless it is a pre-release.
+# The `ptts-openai-server` images for linux/amd64 and linux/arm64: the CPU one, and the one with
+# the Vulkan backend, tagged with a `-vulkan` suffix. Each platform builds on a native runner,
+# since compiling Rust under QEMU takes hours, and the two are joined into one multi-platform
+# tag. A pull request that touches the server builds them all without pushing; a push to main
+# that changes what goes into the images pushes `main` and `main-vulkan`; and a `v*` tag pushes
+# the version, and `latest` and `latest-vulkan` unless it is a pre-release.
 
 on:
   push:
@@ -38,7 +39,7 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.platform }}
+    name: Build ${{ matrix.variant }} ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -47,6 +48,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        variant: [cpu, vulkan]
+        platform: [linux/amd64, linux/arm64]
         include:
           - { platform: linux/amd64, runner: ubuntu-24.04, arch: amd64 }
           - { platform: linux/arm64, runner: ubuntu-24.04-arm, arch: arm64 }
@@ -64,11 +67,13 @@ jobs:
         with:
           context: .
           file: ptts-openai-server/Dockerfile
+          target: ${{ matrix.variant }}
           platforms: ${{ matrix.platform }}
           # Pushed by digest only: the `merge` job gives both platforms their tags at once.
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+          # The CPU image keeps the scope it had before there were two images.
+          cache-from: type=gha,scope=${{ matrix.variant == 'cpu' && matrix.arch || format('{0}-{1}', matrix.variant, matrix.arch) }}
+          cache-to: type=gha,scope=${{ matrix.variant == 'cpu' && matrix.arch || format('{0}-{1}', matrix.variant, matrix.arch) }},mode=max
       - name: Save the digest
         if: env.PUSH == 'true'
         run: |
@@ -79,23 +84,29 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: env.PUSH == 'true'
         with:
-          name: digest-${{ matrix.arch }}
+          name: digest-${{ matrix.variant }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           retention-days: 1
 
   merge:
-    name: Tag the multi-platform image
+    name: Tag the multi-platform ${{ matrix.variant }} image
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: cpu, suffix: "" }
+          - { variant: vulkan, suffix: "-vulkan" }
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
-          pattern: digest-*
+          pattern: digest-${{ matrix.variant }}-*
           merge-multiple: true
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -107,6 +118,9 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
+          # `onlatest` puts the suffix on `latest` too: `latest-vulkan`, not a second `latest`.
+          flavor: |
+            suffix=${{ matrix.suffix }},onlatest=true
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}

@@ -9,7 +9,7 @@ services:
     environment:
       PTTS_MODEL: /models
       PTTS_LANG: en
-      PTTS_QUANT: q8
+      PTTS_QUANT: "${PTTS_QUANT:-q8}"
       # Speech-to-text as well: a Graphon export, an hf:// repo or a mounted folder.
       # PTTS_ASR_MODEL: hf://owner/name
       # Serve the Wyoming protocol, which Home Assistant uses, as well as the OpenAI API.
