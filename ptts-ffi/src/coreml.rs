@@ -111,6 +111,14 @@ impl Engine {
         self.phonon.set_voice(load_voice(&self.dir, name)?)
     }
 
+    /// Not supported yet: a bundle's voices are projected by the exporter, and the bundle
+    /// carries no speaker projection to do it for a voice file such as the catalog's.
+    pub fn add_voice(&mut self, _name: &str, _path: &Path) -> Result<(), String> {
+        Err("adding a voice is not supported for Core ML bundles yet; export the bundle with \
+             the voice in the checkpoint's voices/ folder"
+            .into())
+    }
+
     /// Normalize text as `lang` from the next utterance on.
     pub fn set_language(&mut self, lang: &str) -> Result<(), String> {
         self.normalize = lang.parse::<Normalize>().map_err(|e| e.to_string())?;

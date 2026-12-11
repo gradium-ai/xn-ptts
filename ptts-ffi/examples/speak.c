@@ -2,7 +2,8 @@
 //
 //     speak MODEL LANG TEXT OUT.wav [VOICE [TEMPERATURE [SEED]]]
 //
-// MODEL is a checkpoint folder, or on Apple platforms a Core ML bundle. ../README.md shows how to
+// MODEL is a checkpoint folder, or on Apple platforms a Core ML bundle. VOICE is one of its voices,
+// or a voice file anywhere, as a path ending in .safetensors. ../README.md shows how to
 // build the library and this program. A TEMPERATURE or SEED other than the model's gives another
 // take of the same text.
 
@@ -49,6 +50,12 @@ static bool on_audio(const float *pcm, size_t n, void *user) {
     return true;
 }
 
+// True if `s` ends in `suffix`.
+static bool ends_with(const char *s, const char *suffix) {
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && strcmp(s + n - m, suffix) == 0;
+}
+
 // Print a list from ptts_voices or ptts_languages: names separated by NULs, ending in a second NUL.
 static void print_names(const char *names) {
     for (const char *n = names; *n; n += strlen(n) + 1) fprintf(stderr, "  %s\n", n);
@@ -71,6 +78,12 @@ int main(int argc, char **argv) {
     PttsHandle *h = ptts_new(model, unit, lang);
     if (!h) {
         fprintf(stderr, "cannot load %s: %s\n", model, ptts_last_error(NULL));
+        return 1;
+    }
+    // A voice file is added under its path as its name, then chosen like any other voice.
+    if (argc >= 6 && ends_with(argv[5], ".safetensors") && !ptts_add_voice(h, argv[5], argv[5])) {
+        fprintf(stderr, "cannot add the voice %s: %s\n", argv[5], ptts_last_error(h));
+        ptts_free(h);
         return 1;
     }
     if (argc >= 6 && !ptts_set_voice(h, argv[5])) {
