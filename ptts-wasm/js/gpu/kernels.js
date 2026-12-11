@@ -48,7 +48,7 @@ export const P_FIELDS = ['wo', 'so', 'bo', 'lg', 'lb', 'sh', 'sc', 'ga', 'xo', '
 /** Bytes of the uniform binding. */
 export const P_BYTES = P_FIELDS.length * 4;
 /** Key ranges one head's decode attention is cut into: it runs on [SPLITS, 8] workgroups. */
-export const SPLITS = 8;
+export const SPLITS = 4;
 /** Floats per (head, split) partial: 64 unnormalized output sums, the running max, the sum of
  *  the weights, and two of padding so that every partial starts on 16 bytes. */
 export const PART_STRIDE = 68;
@@ -85,13 +85,16 @@ fn bf4(i: u32) -> vec4<f32> { return bitcast<vec4<f32>>(W[i >> 2u]); }
 fn bh(i: u32) -> f32 { return unpack2x16float(W[i >> 3u][(i >> 1u) & 3u])[i & 1u]; }`;
 
 // A 16-byte word as weights: its first or last four f16, or four int8 of one u32.
-const UNPACK = `
+const unpackSrc = (dp4a = false) => `
 fn hlo(w: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y)); }
 fn hhi(w: vec4<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(w.z), unpack2x16float(w.w)); }
-fn i8q(w: u32) -> vec4<f32> {
+${dp4a
+  ? 'fn i8q(w: u32) -> vec4<f32> { return vec4<f32>(unpack4xI8(w)); }'
+  : `fn i8q(w: u32) -> vec4<f32> {
   let i = bitcast<i32>(w);
   return vec4<f32>(vec4<i32>(i << 24u, i << 16u, i << 8u, i) >> vec4<u32>(24u));
-}`;
+}`}`;
+const UNPACK = unpackSrc(false);
 
 // GELU in its exact form: erf from Numerical Recipes' erfcc (fractional error below 1.2e-7).
 const GELU = `
@@ -142,15 +145,39 @@ function groupSum(sg, wg) {
   if (sg) return 'fn gsum(v: f32, lid: u32) -> f32 { return subgroupAdd(v); }';
   return `
 var<workgroup> gred: array<f32, ${wg}>;
+var<workgroup> gred2: array<f32, ${wg / 4}>;
 fn gsum(v: f32, lid: u32) -> f32 {
   gred[lid] = v;
   workgroupBarrier();
-  let b = lid & ~31u;
-  var s = 0.0;
-  for (var i = 0u; i < 32u; i++) { s += gred[b + i]; }
+  let lane = lid & 31u;
+  let g8 = (lid >> 5u) * 8u;
+  if (lane < 8u) {
+    gred2[g8 + lane] = (gred[lid] + gred[lid + 8u]) + (gred[lid + 16u] + gred[lid + 24u]);
+  }
   workgroupBarrier();
-  return s;
+  return ((gred2[g8] + gred2[g8 + 1u]) + (gred2[g8 + 2u] + gred2[g8 + 3u]))
+       + ((gred2[g8 + 4u] + gred2[g8 + 5u]) + (gred2[g8 + 6u] + gred2[g8 + 7u]));
 }`;
+}
+
+/**
+ * Fused 2-barrier reduction of `rw` (1, 2 or 4) parallel accumulators across each 32-invocation
+ * group when `sg = false`, returning `{ decl, lines }`.
+ */
+function groupVecSum(wg, rw, acc, out) {
+  const vt = rw === 1 ? 'f32' : `vec${rw}<f32>`;
+  const pack = rw === 1 ? `${acc}0` : `${vt}(${Array.from({ length: rw }, (_, r) => `${acc}${r}`).join(', ')})`;
+  const comp = (idx, r) => (rw === 1 ? `rred[${idx}]` : `rred[${idx}].${XYZW[r]}`);
+  const lines = [
+    `rred[lid] = ${pack};`,
+    'workgroupBarrier();',
+    'let gb = lid & ~31u;',
+    'if (lane < 8u) { rred[lid] = (rred[lid] + rred[lid + 8u]) + (rred[lid + 16u] + rred[lid + 24u]); }',
+    'workgroupBarrier();',
+    ...Array.from({ length: rw }, (_, r) =>
+      `let ${out}${r} = ((${comp('gb', r)} + ${comp('gb + 1u', r)}) + (${comp('gb + 2u', r)} + ${comp('gb + 3u', r)})) + ((${comp('gb + 4u', r)} + ${comp('gb + 5u', r)}) + (${comp('gb + 6u', r)} + ${comp('gb + 7u', r)}));`),
+  ];
+  return { decl: `var<workgroup> rred: array<${vt}, ${wg}>;`, lines };
 }
 
 /**
@@ -172,16 +199,29 @@ fn ${name}(v: f32, lid: u32) -> f32 {
   return r;
 }`;
   }
+  // 2-barrier balanced reduction: wg -> mid -> 1 (2 barriers instead of 1 + log2(wg)).
+  const mid = wg <= 64 ? 8 : 16;
+  const stride = wg / mid;
+  const tree = (items) => {
+    let cur = items;
+    while (cur.length > 1) {
+      const next = [];
+      for (let i = 0; i < cur.length; i += 2) next.push(i + 1 < cur.length ? `(${f(cur[i], cur[i + 1])})` : cur[i]);
+      cur = next;
+    }
+    return cur[0];
+  };
+  const stage1 = tree(Array.from({ length: stride }, (_, i) => `${name}m[lid + ${i * mid}u]`));
+  const stage2 = tree(Array.from({ length: mid }, (_, i) => `${name}m2[${i}u]`));
   return `
 var<workgroup> ${name}m: array<f32, ${wg}>;
+var<workgroup> ${name}m2: array<f32, ${mid}>;
 fn ${name}(v: f32, lid: u32) -> f32 {
   ${name}m[lid] = v;
   workgroupBarrier();
-  for (var s = ${wg / 2}u; s > 0u; s >>= 1u) {
-    if (lid < s) { ${name}m[lid] = ${f(`${name}m[lid]`, `${name}m[lid + s]`)}; }
-    workgroupBarrier();
-  }
-  return ${name}m[0];
+  if (lid < ${mid}u) { ${name}m2[lid] = ${stage1}; }
+  workgroupBarrier();
+  return ${stage2};
 }`;
 }
 
@@ -223,7 +263,7 @@ export function gemvGroups(N) {
  * exactly the 16 inputs the lane loads, normalizes and modulates, the statistics coming from
  * two group sums. All the weight loads are issued before the prologue.
  */
-export function gemv({ sg, K, N, wmode, pro = 'none', affine = false, modulate = false, store = false, eps = '1e-5', bias = false, actv = 'none', res = 'none' }) {
+export function gemv({ sg, dp4a = false, K, N, wmode, pro = 'none', affine = false, modulate = false, store = false, eps = '1e-5', bias = false, actv = 'none', res = 'none' }) {
   const q8 = wmode === 'q8';
   if (!q8 && wmode !== 'f16') throw new Error(`gemv: unknown weight format ${wmode}`);
   const kw = q8 ? 16 : 8; // weights per 16-byte word
@@ -248,8 +288,13 @@ export function gemv({ sg, K, N, wmode, pro = 'none', affine = false, modulate =
   const rows = Array.from({ length: RW }, (_, r) => r);
   const b = [STOPPED, 'let lane = lid & 31u;', `let row = (wg.x * ${groups}u + (lid >> 5u)) * ${RW}u;`];
   for (const r of rows) b.push(`let n${r} = min(row + ${r}u, ${N - 1}u);`);
-  for (const r of rows) for (let i = 0; i < WL; i++) b.push(`let w${r}_${i} = W[p.wo + n${r} * ${WPR}u + lane + ${32 * i}u];`);
-  if (q8) for (const r of rows) for (let i = 0; i < WL; i++) b.push(`let s${r}_${i} = bh(2u * p.so + n${r} * ${K / 32}u + ((lane + ${32 * i}u) >> 1u));`);
+  // Stream K-chunks when pro === 'none' and WL >= 4 (e.g. lm-fc2 K=2048) to avoid holding
+  // 64+ input floats and all weight words live in registers simultaneously.
+  const streamK = pro === 'none' && WL >= 4;
+  if (!streamK) {
+    for (const r of rows) for (let i = 0; i < WL; i++) b.push(`let w${r}_${i} = W[p.wo + n${r} * ${WPR}u + lane + ${32 * i}u];`);
+    if (q8) for (const r of rows) for (let i = 0; i < WL; i++) b.push(`let s${r}_${i} = bh(2u * p.so + n${r} * ${K / 32}u + ((lane + ${32 * i}u) >> 1u));`);
+  }
   for (const r of rows) {
     if (bias) b.push(`let bv${r} = bf(p.bo + n${r});`);
     if (res !== 'none') b.push(`let yv${r} = y[p.yo + n${r}];`);
@@ -258,12 +303,30 @@ export function gemv({ sg, K, N, wmode, pro = 'none', affine = false, modulate =
   // The input quads, x<i>_<h>: quad (lane + 32 i) * QW + h of x^.
   const X = [];
   for (let i = 0; i < WL; i++) for (let h = 0; h < QW; h++) X.push({ v: `x${i}_${h}`, q: `q${i}_${h}` });
-  for (const { q } of X) {
-    const [i, h] = q.slice(1).split('_').map(Number);
-    b.push(`let ${q} = (lane + ${32 * i}u) * ${QW}u + ${h}u;`);
+  if (!streamK) {
+    for (const { q } of X) {
+      const [i, h] = q.slice(1).split('_').map(Number);
+      b.push(`let ${q} = (lane + ${32 * i}u) * ${QW}u + ${h}u;`);
+    }
   }
+  // When sg = false and groups > 1 with pro === 'ln', compute LayerNorm once across the whole
+  // workgroup (128 threads x 1 vec4 each) into shared memory instead of 4x redundantly.
+  const wgLn = !sg && pro === 'ln' && groups === 4;
   if (pro === 'none') {
-    for (const { v, q } of X) b.push(`let ${v} = xin[(p.xo >> 2u) + ${q}];`);
+    if (!streamK) for (const { v, q } of X) b.push(`let ${v} = xin[(p.xo >> 2u) + ${q}];`);
+  } else if (wgLn) {
+    b.push(`let rxh = xin[(p.xo >> 2u) + lid];`);
+    b.push(`let mean = lnSum(dot(rxh, vec4<f32>(1.0)), lid) / 512.0;`);
+    b.push(`let dxh = rxh - mean;`);
+    b.push(`let inv = inverseSqrt(lnSum(dot(dxh, dxh), lid) / 512.0 + ${eps});`);
+    let e = 'dxh * inv';
+    if (affine) e = `${e} * bf4(p.lg + 4u * lid) + bf4(p.lb + 4u * lid)`;
+    if (modulate) e = `(${e}) * (1.0 + md[(p.sc >> 2u) + lid]) + md[(p.sh >> 2u) + lid]`;
+    b.push(`let xhv = ${e};`);
+    b.push('xs[lid] = xhv;');
+    if (store) b.push('if (wg.x == 0u) { aux[lid] = xhv; }');
+    b.push('workgroupBarrier();');
+    for (const { v, q } of X) b.push(`let ${v} = xs[${q}];`);
   } else if (pro === 'ln') {
     for (const { v, q } of X) b.push(`let r${v} = xin[(p.xo >> 2u) + ${q}];`);
     b.push(`let mean = gsum(${X.map(({ v }) => `dot(r${v}, vec4<f32>(1.0))`).join(' + ')}, lid) / 512.0;`);
@@ -296,16 +359,42 @@ export function gemv({ sg, K, N, wmode, pro = 'none', affine = false, modulate =
   workgroupBarrier();`);
     for (const { v, q } of X) b.push(`let ${v} = xs[${q}];`);
   }
-  for (const r of rows) {
-    const terms = [];
+  if (streamK) {
+    for (const r of rows) b.push(`var acc${r} = 0.0;`);
     for (let i = 0; i < WL; i++) {
-      if (q8) terms.push(`s${r}_${i} * (${XYZW.map((c, h) => `dot(i8q(w${r}_${i}.${c}), x${i}_${h})`).join(' + ')})`);
-      else terms.push(`dot(hlo(w${r}_${i}), x${i}_0) + dot(hhi(w${r}_${i}), x${i}_1)`);
+      b.push('{');
+      for (let h = 0; h < QW; h++) b.push(`  let xi${h} = xin[(p.xo >> 2u) + (lane + ${32 * i}u) * ${QW}u + ${h}u];`);
+      for (const r of rows) {
+        b.push(`  let wi${r} = W[p.wo + n${r} * ${WPR}u + lane + ${32 * i}u];`);
+        if (q8) {
+          b.push(`  let si${r} = bh(2u * p.so + n${r} * ${K / 32}u + ((lane + ${32 * i}u) >> 1u));`);
+          b.push(`  acc${r} += si${r} * (${XYZW.map((c, h) => `dot(i8q(wi${r}.${c}), xi${h})`).join(' + ')});`);
+        } else {
+          b.push(`  acc${r} += dot(hlo(wi${r}), xi0) + dot(hhi(wi${r}), xi1);`);
+        }
+      }
+      b.push('}');
     }
-    b.push(`let tot${r} = gsum(${terms.join('\n    + ')}, lid);`);
+  } else {
+    for (const r of rows) {
+      const terms = [];
+      for (let i = 0; i < WL; i++) {
+        if (q8) terms.push(`s${r}_${i} * (${XYZW.map((c, h) => `dot(i8q(w${r}_${i}.${c}), x${i}_${h})`).join(' + ')})`);
+        else terms.push(`dot(hlo(w${r}_${i}), x${i}_0) + dot(hhi(w${r}_${i}), x${i}_1)`);
+      }
+      b.push(`let acc${r} = ${terms.join('\n    + ')};`);
+    }
   }
   if (!['none', 'gelu', 'silu'].includes(actv)) throw new Error(`gemv: unknown activation ${actv}`);
   if (!['none', 'add', 'gate'].includes(res)) throw new Error(`gemv: unknown residual ${res}`);
+  let extraRedDecl = '';
+  if (sg) {
+    for (const r of rows) b.push(`let tot${r} = subgroupAdd(acc${r});`);
+  } else {
+    const red = groupVecSum(WG, RW, 'acc', 'tot');
+    extraRedDecl = red.decl;
+    b.push(...red.lines);
+  }
   const epi = (r) => {
     const e = [`var v = tot${r};`];
     if (bias) e.push(`v += bv${r};`);
@@ -316,12 +405,16 @@ export function gemv({ sg, K, N, wmode, pro = 'none', affine = false, modulate =
     return `if (lane == ${r}u && row + ${r}u < ${N}u) {\n    ${e.join('\n    ')}\n  }`;
   };
   b.push(...rows.map(epi));
+  const needsGsum = pro === 'ln' && !wgLn;
+  const needsXs = pro === 'combine' || wgLn;
   return `${head}
 ${BLOB}
-${UNPACK}
+${unpackSrc(dp4a)}
 ${actv === 'gelu' ? GELU : ''}${actv === 'silu' ? SILU : ''}
-${groupSum(sg, WG)}
-${pro === 'combine' ? 'var<workgroup> xs: array<vec4<f32>, 128>;' : ''}
+${needsGsum ? groupSum(sg, WG) : ''}
+${wgLn ? workgroupReduce(false, WG, 'Add', 'lnSum') : ''}
+${extraRedDecl}
+${needsXs ? 'var<workgroup> xs: array<vec4<f32>, 128>;' : ''}
 @compute @workgroup_size(${WG})
 fn main(${MAIN}) {
   ${b.join('\n  ')}
@@ -333,24 +426,29 @@ fn main(${MAIN}) {
 // Attention: the LM's decode and prompt attentions and Mimi's ring attention share one body.
 
 /**
- * One query row of one head against the f16 keys [j0, j1) of the LM cache, 256 at a time with
- * the online softmax. Invocation i scores key jb + i (its 128 bytes, against the query in `q`
- * quads); then invocation (g, c) = (lid >> 3, lid & 7) sums channels 8c .. 8c + 7 of keys
- * jb + g + 32 t, t < 8, whose values it loaded with its key. The 32 key groups are summed at
- * the end, into `o` (64 numerators, invocations 0..63), `mx` and `den`.
- *
- * `row(j)` is the 16-byte index of position j's first word for this head, and `q(i)` is quad i
- * of the scaled query.
+ * One query row of one head against the f16 keys [j0, j1) of the LM cache, WG (64) at a time
+ * with online softmax. Invocation lid scores key jb + lid (skipping loads when past j1); then
+ * invocation (g, c) = (lid >> 3, lid & 7) sums channels 8c .. 8c + 7 of keys jb + g + (WG/8)*t,
+ * skipping out-of-range V loads. The WG/8 key groups are summed at the end into `o` (64
+ * numerators, invocations 0..63), `mx` and `den` (only needed by lid == 0 if `denOnly0`).
  */
-function attentionByKey({ row, q }) {
+function attentionByKey({ row, q, wg = 64, denOnly0 = false }) {
+  const G = wg / 8; // key groups (8 for wg=64)
   const s = [];
-  for (let w = 0; w < 8; w++) s.push(`let k${w} = K[${row('jk')} + ${w}u];`);
-  s.push(`let sc = ${Array.from({ length: 8 }, (_, w) => `dot(hlo(k${w}), ${q(2 * w)}) + dot(hhi(k${w}), ${q(2 * w + 1)})`).join('\n      + ')};`);
-  const v = [];
+  for (let w = 0; w < 8; w++) s.push(`let k${w} = K[kr + ${w}u];`);
+  s.push(`sc = ${Array.from({ length: 8 }, (_, w) => `dot(hlo(k${w}), ${q(2 * w)}) + dot(hhi(k${w}), ${q(2 * w + 1)})`).join('\n        + ')};`);
   const acc = [];
   for (let t = 0; t < 8; t++) {
-    v.push(`let jv${t} = min(jb + g + ${32 * t}u, j1 - 1u);`, `let v${t} = V[${row(`jv${t}`)} + c];`);
-    acc.push(`let p${t} = ps[g + ${32 * t}u];`, `a0 = fma(vec4<f32>(p${t}), hlo(v${t}), a0);`, `a1 = fma(vec4<f32>(p${t}), hhi(v${t}), a1);`, `ls += p${t};`);
+    acc.push(`{
+      let jv = jb + g + ${G * t}u;
+      if (jv < j1) {
+        let pv = ps[g + ${G * t}u];
+        let v = V[${row('jv')} + c];
+        a0 = fma(vec4<f32>(pv), hlo(v), a0);
+        a1 = fma(vec4<f32>(pv), hhi(v), a1);
+        ls += pv;
+      }
+    }`);
   }
   return `
   let g = lid >> 3u;
@@ -359,12 +457,15 @@ function attentionByKey({ row, q }) {
   var lt = 0.0;
   var o0 = vec4<f32>(0.0);
   var o1 = vec4<f32>(0.0);
-  for (var jb = j0; jb < j1; jb += 256u) {
-    ${v.join('\n    ')}
-    let jk = min(jb + lid, j1 - 1u);
-    ${s.join('\n    ')}
-    let live = jb + lid < j1;
-    let mn = max(mx, bmax(select(SENT, sc, live), lid));
+  for (var jb = j0; jb < j1; jb += ${wg}u) {
+    let jk = jb + lid;
+    let live = jk < j1;
+    var sc = SENT;
+    if (live) {
+      let kr = ${row('jk')};
+      ${s.join('\n      ')}
+    }
+    let mn = max(mx, bmax(sc, lid));
     let al = exp(mx - mn);
     ps[lid] = select(0.0, exp(sc - mn), live);
     workgroupBarrier();
@@ -376,6 +477,7 @@ function attentionByKey({ row, q }) {
     o1 = o1 * al + a1;
     lt = lt * al + ls;
     mx = mn;
+    workgroupBarrier();
   }
   red[2u * lid] = o0;
   red[2u * lid + 1u] = o1;
@@ -385,64 +487,115 @@ function attentionByKey({ row, q }) {
   var den = 0.0;
   if (lid < 64u) {
     let at = 2u * (lid >> 3u) + ((lid >> 2u) & 1u);
-    for (var gg = 0u; gg < 32u; gg++) {
-      o += red[16u * gg + at][lid & 3u];
-      den += lsum[gg];
+    let comp = lid & 3u;
+    for (var gg = 0u; gg < ${G}u; gg++) {
+      o += red[16u * gg + at][comp];
     }
+    ${denOnly0
+      ? `if (lid == 0u) { for (var gg = 0u; gg < ${G}u; gg++) { den += lsum[gg]; } }`
+      : `for (var gg = 0u; gg < ${G}u; gg++) { den += lsum[gg]; }`}
   }`;
 }
 
 /**
- * One query row of one head against the f32 keys [j0, j1) of a Mimi ring, 256 at a time with
- * the online softmax. A key is 256 bytes here, so rather than one per invocation, invocation
- * (g, c) = (lid >> 3, lid & 7) owns channels 8c .. 8c + 7 of keys jb + g + 32 t, t < 8: it
- * loads that slice of each key and value (the 8 invocations of a group read a position's
- * channels contiguously), and the slices' dot products are summed across the group (subgroup
- * shuffles, or workgroup memory) into the scores, which every invocation of the group then
- * holds; weights and value sums stay in registers. The 32 key groups are summed at the end, as
- * in attentionByKey.
- *
- * `row(j)` is the 16-byte index of position j's first channel for this head (keys and values
- * alike); `ql` / `qh` are the scaled query's channels 8c .. 8c + 3 and 8c + 4 .. 8c + 7.
+ * Mimi's windowed causal attention over [j0, j1) where j1 - j0 <= 250 (always fits in one
+ * 256-key pass: no online softmax rescaling needed). K is loaded and scored first (discarding K
+ * immediately), then V is loaded only for live keys, keeping register pressure low.
+ * On sg = true, 8-lane slice sums use subgroupShuffleXor; on sg = false, each invocation
+ * (g, c) reduces only one key's 8 partials (8 loads instead of 64) and computes one exp.
  */
-function attentionBySlice({ sg, row, ql, qh }) {
+function attentionBySliceOnce({ sg, row, ql, qh }) {
   const T8 = [0, 1, 2, 3, 4, 5, 6, 7];
-  const L = [];
-  for (const t of T8) {
-    L.push(`let jk${t} = jb + g + ${32 * t}u;`, `let r${t} = ${row(`min(jk${t}, j1 - 1u)`)};`);
-    L.push(`let k${t} = K[r${t} + 2u * c];`, `let l${t} = K[r${t} + 2u * c + 1u];`, `let v${t} = V[r${t} + 2u * c];`, `let u${t} = V[r${t} + 2u * c + 1u];`,
-      `let d${t} = dot(k${t}, ql) + dot(l${t}, qh);`);
-  }
   if (sg) {
-    for (const t of T8) L.push(`var s${t} = d${t} + subgroupShuffleXor(d${t}, 1u);`, `s${t} += subgroupShuffleXor(s${t}, 2u);`, `s${t} += subgroupShuffleXor(s${t}, 4u);`);
-  } else {
-    for (const t of T8) L.push(`wsc[8u * (g + ${32 * t}u) + c] = d${t};`);
-    L.push('workgroupBarrier();');
-    for (const t of T8) L.push(`var s${t} = ${T8.map((e) => `wsc[8u * (g + ${32 * t}u) + ${e}u]`).join(' + ')};`);
+    const scoreLoop = T8.map((t) => `{
+    let jk = j0 + g + ${32 * t}u;
+    var d = 0.0;
+    if (jk < j1) {
+      let r = ${row('jk')};
+      d = dot(K[r + 2u * c], ql) + dot(K[r + 2u * c + 1u], qh);
+    }
+    var s = d + subgroupShuffleXor(d, 1u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 4u);
+    if (jk < j1) { s${t} = s; }
+  }`).join('\n  ');
+    const valLoop = T8.map((t) => `{
+    let jk = j0 + g + ${32 * t}u;
+    if (jk < j1) {
+      let pv = exp(s${t} - mn);
+      let r = ${row('jk')};
+      o0 = fma(vec4<f32>(pv), V[r + 2u * c], o0);
+      o1 = fma(vec4<f32>(pv), V[r + 2u * c + 1u], o1);
+      lt += pv;
+    }
+  }`).join('\n  ');
+    return `
+  let g = lid >> 3u;
+  let c = lid & 7u;
+  let ql = ${ql};
+  let qh = ${qh};
+  ${T8.map((t) => `var s${t} = SENT;`).join('\n  ')}
+  ${scoreLoop}
+  let mn = bmax(max(max(max(s0, s1), max(s2, s3)), max(max(s4, s5), max(s6, s7))), lid);
+  var o0 = vec4<f32>(0.0);
+  var o1 = vec4<f32>(0.0);
+  var lt = 0.0;
+  ${valLoop}
+  red[2u * lid] = o0;
+  red[2u * lid + 1u] = o1;
+  if (c == 0u) { lsum[g] = lt; }
+  workgroupBarrier();
+  var o = 0.0;
+  var den = 0.0;
+  if (lid < 64u) {
+    let at = 2u * (lid >> 3u) + ((lid >> 2u) & 1u);
+    let comp = lid & 3u;
+    for (var gg = 0u; gg < 32u; gg++) {
+      o += red[16u * gg + at][comp];
+      den += lsum[gg];
+    }
+  }`;
   }
-  for (const t of T8) L.push(`s${t} = select(SENT, s${t}, jk${t} < j1);`);
-  L.push('let mn = max(mx, bmax(max(max(max(s0, s1), max(s2, s3)), max(max(s4, s5), max(s6, s7))), lid));', 'let al = exp(mx - mn);');
-  L.push('var a0 = vec4<f32>(0.0);', 'var a1 = vec4<f32>(0.0);', 'var ls = 0.0;');
-  for (const t of T8) {
-    L.push(`let p${t} = exp(s${t} - mn);`, `a0 = fma(vec4<f32>(p${t}), v${t}, a0);`, `a1 = fma(vec4<f32>(p${t}), u${t}, a1);`);
-    L.push(`ls += p${t};`);
-  }
+  const scoreLoop = T8.map((t) => `{
+    let jk = j0 + g + ${32 * t}u;
+    var d = 0.0;
+    if (jk < j1) {
+      let r = ${row('jk')};
+      d = dot(K[r + 2u * c], ql) + dot(K[r + 2u * c + 1u], qh);
+    }
+    wsc[64u * g + ${8 * t}u + c] = d;
+  }`).join('\n  ');
+  const valLoop = T8.map((t) => `{
+    let jk = j0 + g + ${32 * t}u;
+    if (jk < j1) {
+      let pv = ps[8u * g + ${t}u];
+      let r = ${row('jk')};
+      o0 = fma(vec4<f32>(pv), V[r + 2u * c], o0);
+      o1 = fma(vec4<f32>(pv), V[r + 2u * c + 1u], o1);
+      lt += pv;
+    }
+  }`).join('\n  ');
   return `
   let g = lid >> 3u;
   let c = lid & 7u;
   let ql = ${ql};
   let qh = ${qh};
-  var mx = SENT;
-  var lt = 0.0;
+  ${scoreLoop}
+  workgroupBarrier();
+  let kb = 64u * g + 8u * c;
+  let my_jk = j0 + g + 32u * c;
+  let my_live = my_jk < j1;
+  let my_s = select(SENT,
+    ((wsc[kb] + wsc[kb + 1u]) + (wsc[kb + 2u] + wsc[kb + 3u])) +
+    ((wsc[kb + 4u] + wsc[kb + 5u]) + (wsc[kb + 6u] + wsc[kb + 7u])),
+    my_live);
+  let mn = bmax(my_s, lid);
+  ps[8u * g + c] = select(0.0, exp(my_s - mn), my_live);
+  workgroupBarrier();
   var o0 = vec4<f32>(0.0);
   var o1 = vec4<f32>(0.0);
-  for (var jb = j0; jb < j1; jb += 256u) {
-    ${L.join('\n    ')}
-    o0 = o0 * al + a0;
-    o1 = o1 * al + a1;
-    lt = lt * al + ls;
-    mx = mn;
-  }
+  var lt = 0.0;
+  ${valLoop}
   ${[0, 1, 2, 3].map((e) => `wsc[8u * lid + ${e}u] = o0.${XYZW[e]};\n  wsc[8u * lid + ${e + 4}u] = o1.${XYZW[e]};`).join('\n  ')}
   if (c == 0u) { lsum[g] = lt; }
   workgroupBarrier();
@@ -456,13 +609,18 @@ function attentionBySlice({ sg, row, ql, qh }) {
   }`;
 }
 
-const ATTN_BY_KEY = `
-var<workgroup> ps: array<f32, 256>;
+const attnByKeyDecls = (wg) => `
+var<workgroup> ps: array<f32, ${wg}>;
+var<workgroup> red: array<vec4<f32>, ${2 * wg}>;
+var<workgroup> lsum: array<f32, ${wg / 8}>;`;
+
+const ATTN_BY_SLICE_SG = `
 var<workgroup> red: array<vec4<f32>, 512>;
 var<workgroup> lsum: array<f32, 32>;`;
 
-const ATTN_BY_SLICE = `
+const ATTN_BY_SLICE_SH = `
 var<workgroup> wsc: array<f32, 2048>;
+var<workgroup> ps: array<f32, 256>;
 var<workgroup> lsum: array<f32, 32>;`;
 
 /**
@@ -472,6 +630,7 @@ var<workgroup> lsum: array<f32, 32>;`;
  * weights) goes to PART for the out-projection's `combine` prologue.
  */
 export function attention({ sg, theta = '10000.0' }) {
+  const WG = 64;
   const head = header(sg, [
     ['ro', 'qkv', 'vec4<f32>'],
     ['rw', 'K', 'vec4<u32>'],
@@ -482,8 +641,8 @@ export function attention({ sg, theta = '10000.0' }) {
   return `${head}
 ${UNPACK}
 ${rope(theta)}
-${workgroupReduce(sg, 256, 'Max', 'bmax')}
-${ATTN_BY_KEY}
+${workgroupReduce(sg, WG, 'Max', 'bmax')}
+${attnByKeyDecls(WG)}
 var<workgroup> qs: array<vec4<f32>, 16>;
 fn rot4(x: vec4<f32>, pos: f32, t: u32) -> vec4<f32> {
   return vec4<f32>(rot(x.xy, pos * OMEGA[t]), rot(x.zw, pos * OMEGA[t + 1u]));
@@ -491,7 +650,7 @@ fn rot4(x: vec4<f32>, pos: f32, t: u32) -> vec4<f32> {
 fn pk(a: vec4<f32>, b: vec4<f32>) -> vec4<u32> {
   return vec4<u32>(pack2x16float(a.xy), pack2x16float(a.zw), pack2x16float(b.xy), pack2x16float(b.zw));
 }
-@compute @workgroup_size(256)
+@compute @workgroup_size(${WG})
 fn main(${MAIN}) {
   ${STOPPED}
   let h = wg.y;
@@ -515,7 +674,7 @@ fn main(${MAIN}) {
   }
   workgroupBarrier();
   storageBarrier();
-  ${attentionByKey({ row: (j) => `(p.ko >> 2u) + 64u * ${j} + 8u * h`, q: (i) => `qs[${i}]` })}
+  ${attentionByKey({ row: (j) => `(p.ko >> 2u) + 64u * ${j} + 8u * h`, q: (i) => `qs[${i}]`, wg: WG, denOnly0: true })}
   let at = (h * ${SPLITS}u + wg.x) * ${PART_STRIDE}u;
   if (lid < 64u) { part[at + lid] = o; }
   if (lid == 0u) {
@@ -528,6 +687,7 @@ fn main(${MAIN}) {
 
 /** Causal attention of prompt row `wg.x`, head `wg.y`, over the f16 cache: keys 0 .. pos + m. */
 export function promptAttention({ sg }) {
+  const WG = 64;
   const head = header(sg, [
     ['ro', 'pq', 'vec4<f32>'],
     ['ro', 'K', 'vec4<u32>'],
@@ -537,9 +697,9 @@ export function promptAttention({ sg }) {
   ]);
   return `${head}
 ${UNPACK}
-${workgroupReduce(sg, 256, 'Max', 'bmax')}
-${ATTN_BY_KEY}
-@compute @workgroup_size(256)
+${workgroupReduce(sg, WG, 'Max', 'bmax')}
+${attnByKeyDecls(WG)}
+@compute @workgroup_size(${WG})
 fn main(${MAIN}) {
   let m = wg.x;
   if (m >= st[ST_ROWS]) { return; }
@@ -547,7 +707,7 @@ fn main(${MAIN}) {
   let j0 = 0u;
   let j1 = st[ST_POS] + m + 1u;
   ${Array.from({ length: 16 }, (_, i) => `let q${i} = pq[128u * m + 16u * h + ${i}u];`).join('\n  ')}
-  ${attentionByKey({ row: (j) => `(p.ko >> 2u) + 64u * ${j} + 8u * h`, q: (i) => `q${i}` })}
+  ${attentionByKey({ row: (j) => `(p.ko >> 2u) + 64u * ${j} + 8u * h`, q: (i) => `q${i}`, wg: WG })}
   if (lid < 64u) { att[512u * m + 64u * h + lid] = o / den; }
 }
 `;
@@ -566,7 +726,7 @@ export function ringAttention({ sg }) {
   const slot = (j) => `(p.ko >> 2u) + 128u * (${j} & ${CODEC_RING - 1}u) + 16u * h`;
   return `${head}
 ${workgroupReduce(sg, 256, 'Max', 'bmax')}
-${ATTN_BY_SLICE}
+${sg ? ATTN_BY_SLICE_SG : ATTN_BY_SLICE_SH}
 @compute @workgroup_size(256)
 fn main(${MAIN}) {
   ${PAST_END}
@@ -575,7 +735,7 @@ fn main(${MAIN}) {
   let P = 16u * st[ST_CPOS] + m;
   let j0 = max(P, 249u) - 249u;
   let j1 = P + 1u;
-  ${attentionBySlice({ sg, row: slot, ql: 'q[128u * m + 16u * h + 2u * (lid & 7u)]', qh: 'q[128u * m + 16u * h + 2u * (lid & 7u) + 1u]' })}
+  ${attentionBySliceOnce({ sg, row: slot, ql: 'q[128u * m + 16u * h + 2u * (lid & 7u)]', qh: 'q[128u * m + 16u * h + 2u * (lid & 7u) + 1u]' })}
   if (lid < 64u) { att[512u * m + 64u * h + lid] = o / den; }
 }
 `;
@@ -640,23 +800,37 @@ fn main(${MAIN}) {
 }
 
 /**
- * The step's end, in one workgroup: the latent into the chunk's list, the end-of-speech logit,
- * the next step's input row (input_linear(latent) + conditions), and the state.
+ * The step's end, in one workgroup (256 invocations): fuses the flow net's final layer
+ * (`cur += W_fin * mod(LN(hf)) + b_fin`, [32][512] f16) with the step finish (latent into
+ * LATS, next step's input row `input_linear(latent) + cond`, EOS logit, and state update).
+ * Saves one dispatch barrier and the `CUR` global write/read roundtrip every LM step.
  */
 export function finish({ sg }) {
   const head = header(sg, [
-    ['ro', 'cur', 'vec4<f32>'],
+    ['ro', 'cur', 'f32'],
     ['ro', 'tout', 'vec2<f32>'],
     ['ro', 'W', 'vec4<u32>'],
+    ['ro', 'hf', 'vec4<f32>'],
+    ['ro', 'md', 'vec4<f32>'],
     ['rw', 'x', 'f32'],
     ['rw', 'lats', 'vec4<f32>'],
     ['rw', 'st', 'u32'],
   ]);
-  const row = (n) => `bf(p.sh + ${n}) + ${[0, 1, 2, 3].map((j) => `dot(hlo(W[p.wo + 4u * ${n} + ${j}u]), c${2 * j}) + dot(hhi(W[p.wo + 4u * ${n} + ${j}u]), c${2 * j + 1})`).join('\n    + ')}`;
+  const finTerms = (r) => [0, 1].map((i) =>
+    `dot(hlo(w${r}_${i}), hfn[(lane + ${32 * i}u) * 2u]) + dot(hhi(w${r}_${i}), hfn[(lane + ${32 * i}u) * 2u + 1u])`
+  ).join(' + ');
+  const row = (n) => `bf(p.ga + ${n}) + ${[0, 1, 2, 3].map((j) => `dot(hlo(W[p.wo + 4u * ${n} + ${j}u]), c${2 * j}) + dot(hhi(W[p.wo + 4u * ${n} + ${j}u]), c${2 * j + 1})`).join('\n    + ')}`;
+  const finRedObj = sg ? null : groupVecSum(256, 4, 'fa', 'ft');
+  const finRed = sg
+    ? [0, 1, 2, 3].map((r) => `let ft${r} = subgroupAdd(fa${r});`).join('\n  ')
+    : finRedObj.lines.join('\n  ');
   return `${head}
 ${BLOB}
 ${UNPACK}
 ${workgroupReduce(sg, 256, 'Add', 'wsum')}
+${finRedObj ? finRedObj.decl : ''}
+var<workgroup> hfn: array<vec4<f32>, 128>;
+var<workgroup> curs: array<f32, 32>;
 var<workgroup> flag: u32;
 @compute @workgroup_size(256)
 fn main(${MAIN}) {
@@ -664,8 +838,28 @@ fn main(${MAIN}) {
   let f = st[ST_FRAME];
   if (lid == 0u) { flag = st[ST_STOP]; }
   if (workgroupUniformLoad(&flag) != 0u) { return; }
-  ${Array.from({ length: 8 }, (_, i) => `let c${i} = cur[${i}u];`).join('\n  ')}
-  if (lid < 8u) { lats[8u * f + lid] = cur[lid]; }
+  // 1. LayerNorm + adaLN modulation of HF[0..511] once across invocations 0..127.
+  var hx = vec4<f32>(0.0);
+  if (lid < 128u) { hx = hf[lid]; }
+  let mean = wsum(select(0.0, dot(hx, vec4<f32>(1.0)), lid < 128u), lid) / 512.0;
+  ${sg ? 'workgroupBarrier();' : ''}
+  let hd = hx - mean;
+  let inv = inverseSqrt(wsum(select(0.0, dot(hd, hd), lid < 128u), lid) / 512.0 + 1e-6);
+  if (lid < 128u) {
+    hfn[lid] = (hd * inv) * (1.0 + md[(p.sc >> 2u) + lid]) + md[(p.sh >> 2u) + lid];
+  }
+  workgroupBarrier();
+  // 2. Final [32][512] f16 GEMV across 8 groups of 32 invocations (4 rows per group), + noise.
+  let lane = lid & 31u;
+  let fr0 = (lid >> 5u) * 4u;
+  ${[0, 1, 2, 3].flatMap((r) => [0, 1].map((i) => `let w${r}_${i} = W[p.so + (fr0 + ${r}u) * 64u + lane + ${32 * i}u];`)).join('\n  ')}
+  ${[0, 1, 2, 3].map((r) => `let fa${r} = ${finTerms(r)};`).join('\n  ')}
+  ${finRed}
+  ${[0, 1, 2, 3].map((r) => `if (lane == ${r}u) { curs[fr0 + ${r}u] = cur[fr0 + ${r}u] + ft${r} + bf(p.bo + fr0 + ${r}u); }`).join('\n  ')}
+  workgroupBarrier();
+  // 3. Store latent, compute next input row X = input_linear(latent) + cond, EOS logit, state.
+  ${Array.from({ length: 8 }, (_, i) => `let c${i} = vec4<f32>(curs[${4 * i}u], curs[${4 * i + 1}u], curs[${4 * i + 2}u], curs[${4 * i + 3}u]);`).join('\n  ')}
+  if (lid < 8u) { lats[8u * f + lid] = vec4<f32>(curs[4u * lid], curs[4u * lid + 1u], curs[4u * lid + 2u], curs[4u * lid + 3u]); }
   let n0 = lid;
   let n1 = lid + 256u;
   x[n0] = ${row('n0')};
@@ -864,28 +1058,38 @@ const gemmCache = new Map();
  * 128) k at a time, so that W can be read straight from memory, many words in flight per
  * invocation (gemmNarrow). At most 4 columns (the final convolution): gemmThin.
  */
-export function gemm({ K, N, wmode = 'f16', phases = 1, eluA = false, bias = false, act = 'none', res = 'none', rowsFromState = false, gate = false }) {
+export function gemm({ K, N, wmode = 'f16', dp4a = false, tile = 'auto', phases = 1, eluA = false, eluY = false, bias = false, act = 'none', res = 'none', rowsFromState = false, gate = false }) {
   if (!(K > 0) || K % 32 !== 0) throw new Error(`gemm: K = ${K} is not a multiple of 32`);
   if (wmode !== 'q8' && wmode !== 'f16') throw new Error(`gemm: unknown weight format ${wmode}`);
   if (!['none', 'gelu'].includes(act)) throw new Error(`gemm: unknown activation ${act}`);
   if (!['none', 'add', 'addy', 'ls'].includes(res)) throw new Error(`gemm: unknown residual ${res}`);
-  const key = JSON.stringify([K, N, wmode, phases, eluA, bias, act, res, rowsFromState, gate]);
+  const t = tile === 'auto' ? (N <= 4 ? 'thin' : N <= 32 ? '32x32' : '64x64') : tile;
+  if (!['thin', '64x64', '32x32', '32x16', '16x16'].includes(t)) throw new Error(`gemm: unknown tile ${t}`);
+  const key = JSON.stringify([K, N, wmode, dp4a, t, phases, eluA, eluY, bias, act, res, rowsFromState, gate]);
   let code = gemmCache.get(key);
   if (code === undefined) {
-    code = gemmSource({ K, N, q8: wmode === 'q8', phases, eluA, bias, act, res, rowsFromState, gate });
+    code = gemmSource({ K, N, q8: wmode === 'q8', dp4a, tile: t, phases, eluA, eluY, bias, act, res, rowsFromState, gate });
     gemmCache.set(key, code);
   }
   return code;
 }
 
+/** Tile dimensions [BM, BN] for a `gemm` tile name. */
+export function gemmTileDims(tile) {
+  if (tile === '16x16') return [16, 16];
+  if (tile === '32x16') return [32, 16];
+  if (tile === '32x32') return [32, 32];
+  return [64, 64];
+}
+
 function gemmSource(o) {
-  const { K, N, q8, phases, eluA, bias, act, res, rowsFromState, gate } = o;
+  const { K, N, q8, dp4a, tile, phases, eluA, eluY, bias, act, res, rowsFromState, gate } = o;
   const vecY = N % 4 === 0;
   const head = header(false, [
     ['ro', 'A', 'vec4<f32>'],
     ['ro', 'W', 'vec4<u32>'],
     ['rw', 'Y', vecY ? 'vec4<f32>' : 'f32'],
-    ['ro', res === 'add' ? 'rsd' : null, 'f32'],
+    ['ro', res === 'add' ? 'rsd' : null, vecY ? 'vec4<f32>' : 'f32'],
     ['ro', 'st', 'u32'],
   ]);
   // Loads, zero past M rows, K or N columns.
@@ -906,34 +1110,53 @@ fn ldS(n: u32, k: u32) -> f32 {
 }` : `fn ldW(n: u32, k: u32, ph: u32) -> vec4<u32> {
   if (n >= N || k >= K) { return vec4<u32>(0u); }
   return W[p.wo + ph * p.wph + n * ${K / 8}u + (k >> 3u)];
-}`}
-fn swz(q: u32) -> u32 { return q ^ ((q >> 3u) & 3u); }`;
+}`}`;
+
+  const TILES = { '64x64': [64, 64, 256], '32x32': [32, 32, 128], '32x16': [32, 16, 128], '16x16': [16, 16, 64] };
+  let smLen, wgSize, bodyFn, mainCall, bm;
+  if (tile === 'thin') {
+    smLen = 256; wgSize = 256; bm = 64;
+    bodyFn = gemmThin(o);
+    mainCall = 'thin(lid, m0, wg.z, M);';
+  } else {
+    const [bM, bN, wg] = TILES[tile];
+    smLen = 8 * (bM + bN); wgSize = wg; bm = bM;
+    bodyFn = gemmTiled(bM, bN, wg, o);
+    mainCall = `tiled(lid, m0, ${bN}u * wg.x, wg.z, M);`;
+  }
   return `${head}
 ${BLOB}
-${UNPACK}
+${unpackSrc(dp4a)}
 ${act === 'gelu' ? GELU : ''}
-${eluA ? ELU : ''}
+${eluA || eluY ? ELU : ''}
 ${loads}
 ${gemmPut(o, vecY)}
-var<workgroup> sm: array<vec4<f32>, 1024>;
-${N <= 4 ? gemmThin(o) : `${gemmWide(o)}\n${gemmNarrow(16, 4, o)}\n${gemmNarrow(32, q8 ? 2 : 4, o)}`}
-@compute @workgroup_size(256)
+var<workgroup> sm: array<vec4<f32>, ${smLen}>;
+${bodyFn}
+@compute @workgroup_size(${wgSize})
 fn main(${MAIN}) {
   ${gate ? PAST_END : ''}
   let M = ${rowsFromState ? 'st[ST_ROWS]' : 'p.M'};
-  let m0 = 64u * wg.y;
+  let m0 = ${bm}u * wg.y;
   if (m0 >= M) { return; }
-  ${N <= 4 ? 'thin(lid, m0, wg.z, M);' : `let mt = min(64u, M - m0);
-  if (mt <= 16u) { nar16(lid, m0, 64u * wg.x, wg.z, mt); }
-  else if (mt <= 32u) { nar32(lid, m0, 64u * wg.x, wg.z, mt); }
-  else { wide(lid, m0, 64u * wg.x, wg.z, M); }`}
+  ${mainCall}
 }
 `;
 }
 
 /** The epilogue for 4 adjacent columns n .. n + 3 of output row `ro` (row m's phase). */
-function gemmPut({ N, bias, act, res, phases }, vecY) {
+function gemmPut({ N, bias, act, eluY = false, res, phases }, vecY) {
   const PH = phases;
+  if (vecY) {
+    const s = ['if (n >= N) { return; }', 'let o = (p.yb + ro * N + n) >> 2u;'];
+    s.push(`var v = acc${bias ? ' + bf4(p.bo + n)' : ''};`);
+    if (act === 'gelu') s.push('v = vec4<f32>(gelu(v.x), gelu(v.y), gelu(v.z), gelu(v.w));');
+    if (res === 'none') s.push(`Y[o] = ${eluY ? 'elu4(v)' : 'v'};`);
+    else if (res === 'add') s.push(`Y[o] = ${eluY ? 'elu4(' : ''}v + rsd[(p.rb + ro * N + n) >> 2u]${eluY ? ')' : ''};`);
+    else if (res === 'addy') s.push(`Y[o] = ${eluY ? 'elu4(' : ''}Y[o] + v${eluY ? ')' : ''};`);
+    else s.push(`Y[o] = ${eluY ? 'elu4(' : ''}Y[o] + bf4(p.lso + n) * v${eluY ? ')' : ''};`);
+    return `fn put(m: u32, ph: u32, n: u32, acc: vec4<f32>) {\n  let ro = m * ${PH}u + ph;\n  ${s.join('\n  ')}\n}`;
+  }
   const one = (v, j) => {
     const n = `n + ${j}u`;
     const s = [`var ${v} = acc.${XYZW[j]};`];
@@ -941,16 +1164,6 @@ function gemmPut({ N, bias, act, res, phases }, vecY) {
     if (act === 'gelu') s.push(`${v} = gelu(${v});`);
     return s;
   };
-  if (vecY) {
-    const s = ['if (n >= N) { return; }', 'let o = (p.yb + ro * N + n) >> 2u;'];
-    for (let j = 0; j < 4; j++) s.push(...one(`v${j}`, j));
-    const v = 'vec4<f32>(v0, v1, v2, v3)';
-    if (res === 'none') s.push(`Y[o] = ${v};`);
-    else if (res === 'add') s.push(`let r = p.rb + ro * N + n;`, `Y[o] = ${v} + vec4<f32>(rsd[r], rsd[r + 1u], rsd[r + 2u], rsd[r + 3u]);`);
-    else if (res === 'addy') s.push(`Y[o] = Y[o] + ${v};`);
-    else s.push(`Y[o] = Y[o] + vec4<f32>(bf(p.lso + n), bf(p.lso + n + 1u), bf(p.lso + n + 2u), bf(p.lso + n + 3u)) * ${v};`);
-    return `fn put(m: u32, ph: u32, n: u32, acc: vec4<f32>) {\n  let ro = m * ${PH}u + ph;\n  ${s.join('\n  ')}\n}`;
-  }
   const s = [];
   for (let j = 0; j < 4; j++) {
     const t = [...one('v', j), `let o = p.yb + ro * N + n + ${j}u;`];
@@ -987,158 +1200,75 @@ function gemmThin({ N, q8 }) {
 }`;
 }
 
-/** 64-row tiles: A and W both staged, 32 k per slab. */
-function gemmWide({ q8 }) {
-  const I = [0, 1, 2, 3];
+/**
+ * Staged BM x BN GEMM tile (32 k per slab, `wg` invocations): A and W both staged in `sm`.
+ * Covers 64x64 (wg=256), 32x32 (wg=128), 32x16 (wg=128), and 16x16 (wg=64) with one generator.
+ */
+function gemmTiled(bm, bn, wg, { K, q8 }) {
+  const I4 = [0, 1, 2, 3];
   const Q = [0, 1, 2, 3, 4, 5, 6, 7];
-  // Staging: A rows ar and ar + 32, quad aq; W column wc, words of 8 (f16) or 16 (q8) k.
-  const loadW = q8
-    ? (k) => [`if (lid < 128u) {`, `  rw = ldW(n0 + wc, ${k} + 16u * wh, ph);`, `  rs = ldS(n0 + wc, ${k});`, '}']
-    : (k) => [`rw = ldW(n0 + wc, ${k} + 8u * wh, ph);`];
-  const load = (k) => [`ra0 = ldA(m0 + ar, ${k} + 4u * aq, M);`, `ra1 = ldA(m0 + ar + 32u, ${k} + 4u * aq, M);`, ...loadW(k)];
-  const stageW = q8
-    ? [`if (lid < 128u) {`, ...I.map((h) => `  sm[wt + ((4u * wh + ${h}u) ^ wsw)] = i8q(rw.${XYZW[h]}) * rs;`), '}']
-    : ['sm[wt + ((2u * wh) ^ wsw)] = hlo(rw);', 'sm[wt + ((2u * wh + 1u) ^ wsw)] = hhi(rw);'];
+  const tCols = bn / 4;
+  const tRows = wg / tCols;
+  const nC = bm / tRows;
+  const aStep = wg / 8; // rows of A loaded per invocation per step (always 2 loads since bm == 2*aStep)
+  const wBase = 8 * bm;
+  const wThreads = bn * (q8 ? 2 : 4);
+  const wGuard = wThreads < wg;
+  const swMask = Math.min(tCols, 8) - 1;
+  const txShift = Math.log2(tCols);
+  const Cs = Array.from({ length: nC }, (_, i) => i);
+  const wrapW = (lines) => (wGuard ? [`if (lid < ${wThreads}u) {`, ...lines.map((l) => `  ${l}`), '}'] : lines);
+  const loadW = (k) => wrapW(q8
+    ? [`rw = ldW(n0 + wc, ${k} + 16u * wh, ph);`, `rs = ldS(n0 + wc, ${k});`]
+    : [`rw = ldW(n0 + wc, ${k} + 8u * wh, ph);`]);
+  const load = (k) => [`ra0 = ldA(m0 + ar, ${k} + 4u * aq, M);`, `ra1 = ldA(m0 + ar + ${aStep}u, ${k} + 4u * aq, M);`, ...loadW(k)];
+  const stageW = wrapW(q8
+    ? I4.map((h) => `sm[wt + ((4u * wh + ${h}u) ^ wsw)] = i8q(rw.${XYZW[h]}) * rs;`)
+    : ['sm[wt + ((2u * wh) ^ wsw)] = hlo(rw);', 'sm[wt + ((2u * wh + 1u) ^ wsw)] = hhi(rw);']);
+  const sxExpr = tCols > 8 ? '(tx & 7u)' : 'tx';
   const quad = (q) => [
-    `{`,
-    `  let pw = ${q}u ^ sx;`,
-    ...I.map((j) => `  let w${j} = sm[wb + ${8 * j}u + pw];`),
-    ...I.map((k) => `  let t${k} = vec4<f32>(w0.${XYZW[k]}, w1.${XYZW[k]}, w2.${XYZW[k]}, w3.${XYZW[k]});`),
-    ...I.flatMap((i) => [
-      `  let a${i} = sm[ab + ${128 * i + q}u];`,
+    '{',
+    `  let pw = ${q}u ^ ${sxExpr};`,
+    ...I4.map((j) => `  let w${j} = sm[wb + ${8 * j}u + pw];`),
+    ...I4.map((k) => `  let t${k} = vec4<f32>(w0.${XYZW[k]}, w1.${XYZW[k]}, w2.${XYZW[k]}, w3.${XYZW[k]});`),
+    ...Cs.flatMap((i) => [
+      `  let a${i} = sm[ab + ${8 * tRows * i + q}u];`,
       `  c${i} = fma(vec4<f32>(a${i}.x), t0, fma(vec4<f32>(a${i}.y), t1, fma(vec4<f32>(a${i}.z), t2, fma(vec4<f32>(a${i}.w), t3, c${i}))));`,
     ]),
-    `}`,
+    '}',
   ];
-  return `fn wide(lid: u32, m0: u32, n0: u32, ph: u32, M: u32) {
-  let tx = lid & 15u;
-  let ty = lid >> 4u;
-  let sx = tx & 7u;
-  let wb = 512u + 32u * tx;
+  return `fn tiled(lid: u32, m0: u32, n0: u32, ph: u32, M: u32) {
+  let tx = lid & ${tCols - 1}u;
+  let ty = lid >> ${txShift}u;
+  let wb = ${wBase}u + 32u * tx;
   let ab = 8u * ty;
   let ar = lid >> 3u;
   let aq = lid & 7u;
-  let wc = ${q8 ? '(lid >> 1u) & 63u' : 'lid >> 2u'};
+  let wc = ${wGuard ? `(lid >> ${q8 ? 1 : 2}u) & ${bn - 1}u` : `lid >> ${q8 ? 1 : 2}u`};
   let wh = lid & ${q8 ? 1 : 3}u;
-  let wt = 512u + 8u * wc;
-  let wsw = (wc >> 2u) & 7u;
-  ${I.map((i) => `var c${i} = vec4<f32>(0.0);`).join('\n  ')}
+  let wt = ${wBase}u + 8u * wc;
+  let wsw = (wc >> 2u) & ${swMask}u;
+  ${Cs.map((i) => `var c${i} = vec4<f32>(0.0);`).join('\n  ')}
   var ra0 = vec4<f32>(0.0);
   var ra1 = vec4<f32>(0.0);
   var rw = vec4<u32>(0u);
   ${q8 ? 'var rs = 0.0;' : ''}
   ${load('0u').join('\n  ')}
-  for (var k0 = 0u; k0 < K; k0 += 32u) {
+  ${K === 32 ? `sm[8u * ar + aq] = ra0;
+  sm[8u * ar + ${8 * aStep}u + aq] = ra1;
+  ${stageW.join('\n  ')}
+  workgroupBarrier();
+  ${Q.flatMap(quad).join('\n  ')}` : `for (var k0 = 0u; k0 < K; k0 += 32u) {
     workgroupBarrier();
     sm[8u * ar + aq] = ra0;
-    sm[8u * ar + 256u + aq] = ra1;
+    sm[8u * ar + ${8 * aStep}u + aq] = ra1;
     ${stageW.join('\n    ')}
     workgroupBarrier();
     if (k0 + 32u < K) {
       ${load('k0 + 32u').join('\n      ')}
     }
     ${Q.flatMap(quad).join('\n    ')}
-  }
-  ${I.map((i) => `if (ty + ${16 * i}u < M - m0) { put(m0 + ty + ${16 * i}u, ph, n0 + 4u * tx, c${i}); }`).join('\n  ')}
-}`;
-}
-
-/**
- * Tiles of at most R (16 or 32) rows: A staged R x (4096 / R) at a time, W from memory.
- * Invocation (cg, g) = (lid / G, lid % G) owns columns CT cg .. CT cg + CT - 1 and words g,
- * g + G, ... of each one's slab, G = 4 CT k-groups in all; each A quad it reads from workgroup
- * memory feeds 4 CT multiply-adds.
- */
-function gemmNarrow(R, CT, { q8 }) {
-  const G = 4 * CT;
-  const KS = 4096 / R; // k per slab
-  const QS = KS / 4; // quads per A row
-  const kw = q8 ? 16 : 8;
-  const U = KS / G / kw; // words of each column per invocation per slab
-  if (!Number.isInteger(U) || U < 1) throw new Error(`gemm: no ${R}-row tiling with ${CT} columns per invocation`);
-  const SL = 64 / R; // reduction slots of 16 R vec4 in the 1024
-  const vt = `vec${CT}<f32>`;
-  const rows = Array.from({ length: R }, (_, r) => r);
-  const us = Array.from({ length: U }, (_, u) => u);
-  const js = Array.from({ length: CT }, (_, j) => j);
-  const I = [0, 1, 2, 3];
-  const load = (k) => [
-    ...I.map((i) => `ra${i} = ldA(m0 + ar${i}, ${k} + 4u * aq${i}, M);`),
-    ...us.flatMap((u) => js.flatMap((j) => [
-      `w${j}_${u} = ldW(nc${j}, ${k} + ${kw}u * (g + ${G * u}u), ph);`,
-      ...(q8 ? [`s${j}_${u} = ldS(nc${j}, ${k} + 16u * (g + ${G * u}u));`] : []),
-    ])),
-  ];
-  const quad = (u, h) => {
-    const qx = q8 ? `4u * (g + ${G * u}u) + ${h}u` : `2u * (g + ${G * u}u) + ${h}u`;
-    const wv = (j) => (q8 ? `i8q(x${j}_${u}.${XYZW[h]}) * y${j}_${u}` : `${h ? 'hhi' : 'hlo'}(x${j}_${u})`);
-    return [
-      '{',
-      `  let pq = swz(${qx});`,
-      ...js.map((j) => `  let v${j} = ${wv(j)};`),
-      ...I.map((k) => `  let t${k} = ${vt}(${js.map((j) => `v${j}.${XYZW[k]}`).join(', ')});`),
-      ...rows.flatMap((r) => [
-        `  let a${r} = sm[${r * QS}u + pq];`,
-        `  c${r} = fma(${vt}(a${r}.x), t0, fma(${vt}(a${r}.y), t1, fma(${vt}(a${r}.z), t2, fma(${vt}(a${r}.w), t3, c${r}))));`,
-      ]),
-      '}',
-    ];
-  };
-  const quads = us.flatMap((u) => Array.from({ length: q8 ? 4 : 2 }, (_, h) => quad(u, h)).flat());
-  // An invocation's sums as vec4: row r's 4 columns (CT 4), or rows 2 i and 2 i + 1's 2 (CT 2).
-  const NV = (R * CT) / 4;
-  const sums = Array.from({ length: NV }, (_, i) => (CT === 4 ? [`c${i}`] : [`c${2 * i}`, `c${2 * i + 1}`]));
-  const asVec = (i) => (CT === 4 ? sums[i][0] : `vec4<f32>(${sums[i][0]}, ${sums[i][1]})`);
-  const addVec = (i, v) => (CT === 4 ? `${sums[i][0]} + ${v}` : `vec4<f32>(${sums[i][0]} + ${v}.xy, ${sums[i][1]} + ${v}.zw)`);
-  // The k-groups' sums: the batch of SL groups at the top writes its slots, each lower batch
-  // adds its own and writes back, then every invocation sums the SL slots for its outputs.
-  const red = [];
-  for (let top = G; top > 0; top -= SL) {
-    const lo = top - SL;
-    red.push('workgroupBarrier();');
-    const body = [];
-    for (let i = 0; i < NV; i++) {
-      const at = `${16 * R}u * (g - ${lo}u) + ${NV}u * cg + ${i}u`;
-      if (top === G) body.push(`sm[${at}] = ${asVec(i)};`);
-      else body.push(`{ let v = sm[${at}]; sm[${at}] = ${addVec(i, 'v')}; }`);
-    }
-    red.push(`if (g >= ${lo}u && g < ${top}u) {\n    ${body.join('\n    ')}\n  }`);
-  }
-  red.push('workgroupBarrier();');
-  const outs = [];
-  for (let i = 0; i < R / 16; i++) {
-    const slot = (s) => (CT === 4
-      ? `v += sm[${16 * R * s}u + ${R}u * cq + r];`
-      : `{ let x = sm[${16 * R * s}u + ${R}u * cq + (r >> 1u)]; let y = sm[${16 * R * s}u + ${R}u * cq + ${R / 2}u + (r >> 1u)]; v += select(vec4<f32>(x.xy, y.xy), vec4<f32>(x.zw, y.zw), (r & 1u) == 1u); }`);
-    outs.push(`{
-    let r = (lid >> 4u) + ${16 * i}u;
-    var v = vec4<f32>(0.0);
-    ${Array.from({ length: SL }, (_, s) => slot(s)).join('\n    ')}
-    if (r < mt) { put(m0 + r, ph, n0 + 4u * cq, v); }
-  }`);
-  }
-  return `fn nar${R}(lid: u32, m0: u32, n0: u32, ph: u32, mt: u32) {
-  let M = m0 + mt;
-  let g = lid & ${G - 1}u;
-  let cg = lid / ${G}u;
-  let cq = lid & 15u;
-  ${js.map((j) => `let nc${j} = n0 + ${CT}u * cg + ${j}u;`).join('\n  ')}
-  ${I.map((i) => `let ar${i} = ${(256 * i) / QS}u + lid / ${QS}u;\n  let aq${i} = lid % ${QS}u;\n  let as${i} = ${QS}u * ar${i} + swz(aq${i});`).join('\n  ')}
-  ${rows.map((r) => `var c${r} = ${vt}(0.0);`).join('\n  ')}
-  ${I.map((i) => `var ra${i} = vec4<f32>(0.0);`).join('\n  ')}
-  ${us.flatMap((u) => js.map((j) => `var w${j}_${u} = vec4<u32>(0u);${q8 ? ` var s${j}_${u} = 0.0;` : ''}`)).join('\n  ')}
-  ${load('0u').join('\n  ')}
-  for (var k0 = 0u; k0 < K; k0 += ${KS}u) {
-    workgroupBarrier();
-    ${I.map((i) => `sm[as${i}] = ra${i};`).join('\n    ')}
-    workgroupBarrier();
-    ${us.flatMap((u) => js.map((j) => `let x${j}_${u} = w${j}_${u};${q8 ? ` let y${j}_${u} = s${j}_${u};` : ''}`)).join('\n    ')}
-    if (k0 + ${KS}u < K) {
-      ${load(`k0 + ${KS}u`).join('\n      ')}
-    }
-    ${quads.join('\n    ')}
-  }
-  ${red.join('\n  ')}
-  ${outs.join('\n  ')}
+  }`}
+  ${Cs.map((i) => `if (ty + ${tRows * i}u < M - m0) { put(m0 + ty + ${tRows * i}u, ph, n0 + 4u * tx, c${i}); }`).join('\n  ')}
 }`;
 }
