@@ -20,7 +20,7 @@ docker run -p 8880:8880 -v "$MODEL_DIR:/models:ro" \
   ghcr.io/gradium-ai/ptts-openai-server
 ```
 
-The image contains the server and no model weights. It is built for `linux/amd64` and `linux/arm64`. On an x86 CPU without AVX2 it runs a slower build made for such CPUs, and says so when it starts. Every model supplies its own `config.json` and `tokenizer.json`.
+The image contains the server and no model weights. It is built for `linux/amd64` and `linux/arm64`, and runs on the CPU; for a GPU, see [Vulkan](#vulkan). On an x86 CPU without AVX2 it runs a slower build made for such CPUs, and says so when it starts. Every model supplies its own `config.json` and `tokenizer.json`.
 
 To serve another model from HF, set `PTTS_MODEL=hf://OWNER/MODEL@COMMIT_SHA`, for example `PTTS_MODEL=hf://gradium/phonon-40m-fr` with `PTTS_LANG=fr`. In a YAML file, quote Norwegian's code (`PTTS_LANG: "no"`) or write `nb`, since a bare `no` is YAML for false. Set `HF_TOKEN` for a gated or private repo. The Phonon 40m models are gated: accept the terms on the model's Hugging Face page first. The image uses `/home/phonon/.cache/huggingface` as its writable `HF_HOME`. The Hub Compose file mounts a named volume there, so downloads survive container replacement.
 
@@ -45,6 +45,22 @@ docker compose -f ptts-openai-server/compose.yaml up
 With `-e PTTS_ASR_MODEL=hf://OWNER/MODEL` (or a mounted export folder) the image also transcribes, with q8_0 weights (`PTTS_ASR_QUANT`); `-e PTTS_MODEL=none` serves speech-to-text alone, and needs no `PTTS_LANG`.
 
 To build the image yourself, from the repository root: `docker build -f ptts-openai-server/Dockerfile -t ptts-openai-server .`
+
+### Vulkan
+
+The `-vulkan` tags (`latest-vulkan`, `<version>-vulkan`, `main-vulkan`) are the same server built with the Vulkan backend, for a host whose GPU is stronger than its CPU. It runs text-to-speech on the GPU with f32 weights, so leave `PTTS_QUANT` unset: with q8 weights `PTTS_DEVICE=auto` runs on the CPU. Speech-to-text stays on the CPU. Pass the GPU into the container. On AMD or Intel, pass `/dev/dri`:
+
+```bash
+docker run -p 8880:8880 --device /dev/dri -e PTTS_LANG=en ghcr.io/gradium-ai/ptts-openai-server:latest-vulkan
+```
+
+On NVIDIA, with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) installed:
+
+```bash
+docker run -p 8880:8880 --gpus all -e PTTS_LANG=en ghcr.io/gradium-ai/ptts-openai-server:latest-vulkan
+```
+
+If no GPU starts, the server logs `vulkan failed to start, running on the CPU instead` and runs there, slower than the CPU image would, since that one uses q8. Set `PTTS_DEVICE=vulkan` to stop at startup instead. To build it yourself: `docker build -f ptts-openai-server/Dockerfile --target vulkan -t ptts-openai-server:vulkan .`. In the Compose files, set `PTTS_IMAGE` to a `-vulkan` tag and `PTTS_QUANT=f32`, and add the GPU to the service (`devices: [/dev/dri]`, or a `deploy.resources.reservations.devices` entry for NVIDIA).
 
 ## Build and run
 
