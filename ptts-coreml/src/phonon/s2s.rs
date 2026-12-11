@@ -174,6 +174,7 @@ impl Session<'_> {
             for j in 0..drop {
                 self.ring.valid[v + (oldest + j) % context] = false;
             }
+            self.ring.bump_epoch();
             rotate_back(&dm, self.ring, v, drop);
             self.in_view -= drop;
         }
