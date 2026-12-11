@@ -148,7 +148,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         with:
-          targets: aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-ios-macabi
+          targets: aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-ios-macabi aarch64-apple-visionos aarch64-apple-visionos-sim
           cache-key: swift-release
           audio-deps: 'false'
       - uses: actions/setup-python@v7
