@@ -51,14 +51,15 @@ EXPOSE 8880 10200
 ENTRYPOINT ["ptts-openai-server"]
 
 # The Vulkan image. `xn` loads libvulkan at run time, which finds the GPU's driver: Mesa's for
-# AMD and Intel (with /dev/dri passed in), NVIDIA's from the NVIDIA Container Toolkit, which
-# mounts it only when the graphics capability is asked for. Mesa's lavapipe, a Vulkan driver
-# that runs on the CPU, is removed: with no GPU passed in, `xn` would pick it, and it is slower
-# than the CPU build. `PTTS_DEVICE` stays `auto`, which then takes the CPU. f32 weights, since
-# `auto` runs quantized ones on the CPU.
+# AMD and Intel (with /dev/dri passed in), NVIDIA's from the NVIDIA Container Toolkit through
+# CDI (`--device nvidia.com/gpu=all`); `--gpus all` leaves out the files NVIDIA's Vulkan driver
+# needs. That driver also needs libEGL and libXext from the image, which it does not bring.
+# Mesa's lavapipe, a Vulkan driver that runs on the CPU, is removed: with no GPU passed in, `xn`
+# would pick it, and it is slower than the CPU build. `PTTS_DEVICE` stays `auto`, which then
+# takes the CPU. f32 weights, since `auto` runs quantized ones on the CPU.
 FROM runtime AS vulkan
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers \
+    && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libegl1 libxext6 \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /usr/share/vulkan/icd.d/lvp_icd.*.json
 COPY --from=build-vulkan /out/ /usr/local/
