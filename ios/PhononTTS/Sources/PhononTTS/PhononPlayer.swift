@@ -8,15 +8,15 @@ import AVFoundation
 /// try await player.play(phonon.stream("Hello there."))
 /// ```
 ///
-/// On iOS it sets the shared audio session to `.playback` unless told not to; an app that
-/// manages its own session should pass `configureSession: false`.
+/// On iOS and visionOS it sets the shared audio session to `.playback` unless told not to; an
+/// app that manages its own session should pass `configureSession: false`.
 public final class PhononPlayer: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let node = AVAudioPlayerNode()
     private let format = AVAudioFormat(standardFormatWithSampleRate: Phonon.sampleRate, channels: 1)!
 
     public init(configureSession: Bool = true) throws {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if configureSession {
             try AVAudioSession.sharedInstance().setCategory(.playback)
             try AVAudioSession.sharedInstance().setActive(true)

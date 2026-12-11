@@ -22,7 +22,7 @@ export RUSTFLAGS=""
 unset CARGO_ENCODED_RUSTFLAGS
 # The oldest systems the Swift package supports (Package.swift). KleidiAI's C objects, which the
 # `kai` feature compiles, otherwise target the SDK's own version and warn at every app's link.
-export IPHONEOS_DEPLOYMENT_TARGET=18.0 MACOSX_DEPLOYMENT_TARGET=15.0
+export IPHONEOS_DEPLOYMENT_TARGET=18.0 MACOSX_DEPLOYMENT_TARGET=15.0 XROS_DEPLOYMENT_TARGET=2.0
 # Speech to text runs on the CPU: Accelerate's matmuls, and SME2 kernels where the chip has them.
 FEATURES=accelerate,kai
 

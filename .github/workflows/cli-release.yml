@@ -143,7 +143,6 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
       IPHONEOS_DEPLOYMENT_TARGET: '18.0'
-      XROS_DEPLOYMENT_TARGET: '2.0'
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
