@@ -212,11 +212,22 @@ test('every kernel generates for both reduction styles', () => {
       assert.equal(/subgroup(Add|Max)\(/.test(s), sg);
     }
   }
-  for (const s of [K.gemm({ K: 512, N: 1536, wmode: 'q8', rowsFromState: true }), K.gemm({ K: 1024, N: 256, phases: 6, eluA: true, bias: true, gate: true }), K.inproj(), K.codecIn(), K.ringRope(), K.promptRope(), K.promptAdvance()]) {
+  for (const s of [
+    K.gemm({ K: 512, N: 1536, wmode: 'q8', tile: '32x32', rowsFromState: true }),
+    K.gemm({ K: 2048, N: 512, wmode: 'q8', tile: '32x16', res: 'addy', rowsFromState: true }),
+    K.gemm({ K: 512, N: 512, tile: '16x16', gate: true }),
+    K.gemm({ K: 32, N: 64, tile: '32x32', eluY: true, bias: true, res: 'add', gate: true }),
+    K.gemm({ K: 1024, N: 256, tile: '64x64', phases: 6, eluA: true, bias: true, gate: true }),
+    K.gemm({ K: 192, N: 1, tile: 'thin', bias: true, gate: true }),
+    K.inproj(), K.codecIn(), K.ringRope(), K.promptRope(), K.promptAdvance(),
+  ]) {
     assert.ok(!s.includes('subgroup'));
-    // No language extension is required: the int8 unpack uses shifts.
+    // No language extension is required: the int8 unpack uses shifts unless dp4a is opted into.
     assert.ok(!s.includes('requires'));
+    assert.ok(!s.includes('unpack4xI8'));
   }
+  assert.ok(K.gemv({ sg: true, dp4a: true, K: 512, N: 1536, wmode: 'q8' }).includes('unpack4xI8('));
+  assert.ok(K.gemm({ K: 512, N: 1536, wmode: 'q8', dp4a: true, tile: '32x32' }).includes('unpack4xI8('));
   assert.throws(() => K.gemv({ sg: true, K: 48, N: 8, wmode: 'q8' }), /multiple of 32 words/);
 });
 

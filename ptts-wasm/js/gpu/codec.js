@@ -74,12 +74,28 @@ export class GpuCodec {
     };
     const { W, st } = lm;
     const dummy = lm.DR;
+    const pickTile = (M, N, K, phases = 1) => {
+      if (N <= 4) return 'thin';
+      if (N <= 32 || K === 32) return '32x32';
+      if (M <= 16) return '16x16';
+      if (M >= 256 && N >= 64 && phases > 1) return '64x64';
+      return '32x32';
+    };
     const g = (o) => b.pipe(`codec-gemm-${JSON.stringify(o)}`, L.gemm, K.gemm({ gate: true, ...o }));
     const pLN = b.pipe('codec-ln', L.ln, K.layerNorm({ sg, gate: true }));
     const pIN = b.pipe('codec-in', L.cin, K.codecIn());
     const pROPE = b.pipe('codec-rope', L.rope, K.ringRope());
     const pATT = b.pipe('codec-attn', L.attn, K.ringAttention({ sg }));
-    const tiles = (M, N) => [Math.ceil(N / 64), Math.ceil(M / 64)];
+    const tiles = (M, N, tile) => {
+      const [bm, bn] = K.gemmTileDims(tile);
+      return [Math.ceil(N / bn), Math.ceil(M / bm)];
+    };
+    const addGemm = (list, M, o, params, bind) => {
+      const tile = pickTile(M, o.N, o.K, o.phases ?? 1);
+      const grid = tiles(M, o.N, tile);
+      if (o.phases > 1) grid.push(o.phases);
+      b.add(list, g({ ...o, tile }), grid, params, bind);
+    };
     for (const C of CHUNKS) {
       const T = 16 * C;
       const list = `codec${C}`;
@@ -88,39 +104,42 @@ export class GpuCodec {
       cw.layers.forEach((Ly, l) => {
         const ko = l * RING * D;
         b.add(list, pLN, [T], { ab: trX, lg: Ly.n1w, lb: Ly.n1b }, [this.tr.buf, W, this.H, st]);
-        b.add(list, g({ K: 512, N: 1536 }), tiles(T, 1536), { M: T, arow: 512, wo: Ly.qkv.wo }, [this.H, W, this.QKV, dummy, st]);
+        addGemm(list, T, { K: 512, N: 1536 }, { M: T, arow: 512, wo: Ly.qkv.wo }, [this.H, W, this.QKV, dummy, st]);
         b.add(list, pROPE, [T], { M: T, ko }, [this.QKV, this.Q, this.KR, this.VR, st]);
         b.add(list, pATT, [T, 8], { ko }, [this.Q, this.KR, this.VR, this.ATT, st]);
-        b.add(list, g({ K: 512, N: 512, res: 'ls' }), tiles(T, 512), { M: T, arow: 512, wo: Ly.out.wo, yb: trX, lso: Ly.ls1 }, [this.ATT, W, this.tr.buf, dummy, st]);
+        addGemm(list, T, { K: 512, N: 512, res: 'ls' }, { M: T, arow: 512, wo: Ly.out.wo, yb: trX, lso: Ly.ls1 }, [this.ATT, W, this.tr.buf, dummy, st]);
         b.add(list, pLN, [T], { ab: trX, lg: Ly.n2w, lb: Ly.n2b }, [this.tr.buf, W, this.H, st]);
-        b.add(list, g({ K: 512, N: 2048, act: 'gelu' }), tiles(T, 2048), { M: T, arow: 512, wo: Ly.fc1.wo }, [this.H, W, this.FF, dummy, st]);
-        b.add(list, g({ K: 2048, N: 512, res: 'ls' }), tiles(T, 512), { M: T, arow: 2048, wo: Ly.fc2.wo, yb: trX, lso: Ly.ls2 }, [this.FF, W, this.tr.buf, dummy, st]);
+        addGemm(list, T, { K: 512, N: 2048, act: 'gelu' }, { M: T, arow: 512, wo: Ly.fc1.wo }, [this.H, W, this.FF, dummy, st]);
+        addGemm(list, T, { K: 2048, N: 512, res: 'ls' }, { M: T, arow: 2048, wo: Ly.fc2.wo, yb: trX, lso: Ly.ls2 }, [this.FF, W, this.tr.buf, dummy, st]);
       });
       const audio = { buf: this.audio, ctx: 0 };
-      const conv = (src, dst, cv, { cin, cout, k, elu, res }) => {
+      const conv = (src, dst, cv, { cin, cout, k, elu, eluY = false, res }) => {
         const M = (dst === audio ? src.rate : dst.rate) * T;
-        b.add(list, g({ K: k * cin, N: cout, eluA: elu, bias: true, res: res ? 'add' : 'none' }), tiles(M, cout),
+        addGemm(list, M, { K: k * cin, N: cout, eluA: elu, eluY, bias: true, res: res ? 'add' : 'none' },
           { M, ab: (src.ctx - (k - 1)) * cin, arow: cin, wo: cv.wo, bo: cv.bo, yb: dst.ctx * cout, rb: res ? res.ctx * cout : 0 },
           [src.buf, W, dst.buf, res ? res.buf : dummy, st]);
       };
-      const convT = (src, dst, cv, { cin, cout, s }) => {
+      const convT = (src, dst, cv, { cin, cout, s, elu = false }) => {
         const M = src.rate * T;
-        b.add(list, g({ K: 2 * cin, N: cout, phases: s, eluA: true, bias: true }), [...tiles(M, cout), s],
+        addGemm(list, M, { K: 2 * cin, N: cout, phases: s, eluA: elu, bias: true },
           { M, ab: (src.ctx - 1) * cin, arow: cin, wo: cv.wo, wph: cv.wph, bo: cv.bo, yb: dst.ctx * cout },
           [src.buf, W, dst.buf, dummy, st]);
       };
       const S = cw.seanet;
-      conv(this.tr, this.s0, S.init, { cin: 512, cout: 512, k: 7, elu: false });
-      convT(this.s0, this.s1, S.up[0], { cin: 512, cout: 256, s: 6 });
-      conv(this.s1, this.s1h, S.res[0][0], { cin: 256, cout: 128, k: 3, elu: true });
-      conv(this.s1h, this.s1r, S.res[0][1], { cin: 128, cout: 256, k: 1, elu: true, res: this.s1 });
-      convT(this.s1r, this.s2, S.up[1], { cin: 256, cout: 128, s: 5 });
-      conv(this.s2, this.s2h, S.res[1][0], { cin: 128, cout: 64, k: 3, elu: true });
-      conv(this.s2h, this.s2r, S.res[1][1], { cin: 64, cout: 128, k: 1, elu: true, res: this.s2 });
-      convT(this.s2r, this.s3, S.up[2], { cin: 128, cout: 64, s: 4 });
-      conv(this.s3, this.s3h, S.res[2][0], { cin: 64, cout: 32, k: 3, elu: true });
-      conv(this.s3h, this.s3r, S.res[2][1], { cin: 32, cout: 64, k: 1, elu: true, res: this.s3 });
-      conv(this.s3r, audio, S.final, { cin: 64, cout: 1, k: 3, elu: true });
+      // Stages not used as residual skips (s0, s*h, s*r) store post-ELU values directly: since
+      // elu(0) == 0, cleared left context stays exact, and downstream k-tap / s-phase convs skip
+      // redundant exp() calls (up to 12x fewer ELUs per element).
+      conv(this.tr, this.s0, S.init, { cin: 512, cout: 512, k: 7, elu: false, eluY: true });
+      convT(this.s0, this.s1, S.up[0], { cin: 512, cout: 256, s: 6, elu: false });
+      conv(this.s1, this.s1h, S.res[0][0], { cin: 256, cout: 128, k: 3, elu: true, eluY: true });
+      conv(this.s1h, this.s1r, S.res[0][1], { cin: 128, cout: 256, k: 1, elu: false, eluY: true, res: this.s1 });
+      convT(this.s1r, this.s2, S.up[1], { cin: 256, cout: 128, s: 5, elu: false });
+      conv(this.s2, this.s2h, S.res[1][0], { cin: 128, cout: 64, k: 3, elu: true, eluY: true });
+      conv(this.s2h, this.s2r, S.res[1][1], { cin: 64, cout: 128, k: 1, elu: false, eluY: true, res: this.s2 });
+      convT(this.s2r, this.s3, S.up[2], { cin: 128, cout: 64, s: 4, elu: false });
+      conv(this.s3, this.s3h, S.res[2][0], { cin: 64, cout: 32, k: 3, elu: true, eluY: true });
+      conv(this.s3h, this.s3r, S.res[2][1], { cin: 32, cout: 64, k: 1, elu: false, eluY: true, res: this.s3 });
+      conv(this.s3r, audio, S.final, { cin: 64, cout: 1, k: 3, elu: false });
       const pSH = b.pipe(`codec-shift${C}`, L.shift, K.shift(this.ctxStages, T));
       b.add(list, pSH, [Math.ceil(Math.max(...this.ctxStages.map((s) => s.ctx * s.ch)) / 256)], {}, this.ctxStages.map((s) => s.buf));
     }
