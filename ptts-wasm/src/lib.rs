@@ -252,9 +252,8 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
             return Ok(None);
         };
         let transformer_state = gen_state.base.clone();
-        let mut tts_state =
-            TTSState { flow_lm_state: FlowLMState { transformer_state, conditions: None } };
-        self.model.prompt_text(&mut tts_state, &chunk.tokens)?;
+        let mut tts_state = TTSState { flow_lm_state: FlowLMState::new(transformer_state, None) };
+        self.model.prompt_text_and_bos(&mut tts_state, &chunk.tokens)?;
         let mimi_state = self.model.init_mimi_state(1)?;
         gen_state.current = Some(ChunkState {
             tts_state,

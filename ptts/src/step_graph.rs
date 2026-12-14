@@ -174,10 +174,10 @@ mod cuda {
             let neg_inf = Q::T::from_f32(f32::NEG_INFINITY);
             let fl = &base.flow_lm_state;
             let state = TTSState {
-                flow_lm_state: crate::flow_lm::FlowLMState {
-                    transformer_state: fl.transformer_state.with_seq_budget(kv)?,
-                    conditions: fl.conditions.as_ref().map(|c| c.copy()).transpose()?,
-                },
+                flow_lm_state: crate::flow_lm::FlowLMState::new(
+                    fl.transformer_state.with_seq_budget(kv)?,
+                    fl.conditions.as_ref().map(|c| c.copy()).transpose()?,
+                ),
             };
             let mut step = Self {
                 state,
