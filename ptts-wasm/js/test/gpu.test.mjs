@@ -37,13 +37,23 @@ test('the published Phonon checkpoints run on WebGPU', () => {
   assert.equal(unsupportedConfig(PHONON_31M), null);
   // The 40M models differ only in depth.
   assert.equal(unsupportedConfig(with_((c) => { c.flow_lm.num_layers = 9; })), null);
+  // The smaller ones: a narrower flow LM and a 192-wide drifting flow head of depth 4.
+  for (const d of [256, 384, 512]) {
+    const small = with_((c) => {
+      Object.assign(c.flow_lm, { d_model: d, num_heads: d / 64, dim_feedforward: 4 * d, lut_dim: d, flow_dim: 192, flow_depth: 4, flow_type: 'drifting' });
+    });
+    assert.equal(unsupportedConfig(small), null, `d_model ${d}`);
+  }
 });
 
 test('configs the kernels do not cover are refused, naming what is missing', () => {
   const cases = [
     [(c) => { c.lsd_decode_steps = 2; }, /lsd_decode_steps 2/],
-    [(c) => { c.flow_lm.flow_type = 'drifting'; }, /drifting flow head/],
     [(c) => { c.flow_lm.flow_type = 'pointwise'; }, /pointwise flow head/],
+    [(c) => { c.flow_lm.num_heads = 4; }, /4 attention heads/],
+    [(c) => { c.flow_lm.dim_feedforward = 1000; }, /feed-forward width of 1000/],
+    [(c) => { c.flow_lm.flow_dim = 200; }, /flow net of width 200/],
+    [(c) => { c.flow_lm.flow_dim = 768; }, /flow net of width 768/],
     [(c) => { c.flow_lm.num_kv_heads = 2; }, /grouped-query attention/],
     [(c) => { c.flow_lm.gelu = 'tanh'; }, /flow LM's tanh GELU/],
     // A pocket-tts export: no model_id, so tanh by default, as TTSConfig::default_gelu says.
@@ -201,9 +211,17 @@ test('every kernel generates for both reduction styles', () => {
       K.gemv({ sg, K: 512, N: 512, wmode: 'q8', pro: 'combine', res: 'add' }),
       K.gemv({ sg, K: 2048, N: 512, wmode: 'q8', res: 'add' }),
       K.gemv({ sg, K: 512, N: 512, wmode: 'f16', pro: 'ln', modulate: true, bias: true, res: 'gate' }),
+      // Rows shorter than a lane round: the narrower LMs and flow nets.
+      K.gemv({ sg, K: 256, N: 768, wmode: 'q8', pro: 'ln', affine: true }),
+      K.gemv({ sg, K: 384, N: 384, wmode: 'q8', pro: 'combine', res: 'add' }),
+      K.gemv({ sg, K: 384, N: 192, wmode: 'f16', pro: 'ln', affine: true, store: true, bias: true, actv: 'silu' }),
+      K.gemv({ sg, K: 192, N: 192, wmode: 'f16', pro: 'ln', modulate: true, bias: true, res: 'gate' }),
       K.attention({ sg }),
+      K.attention({ sg, D: 384 }),
       K.finish({ sg }),
+      K.finish({ sg, D: 384, F: 192, noise: false }),
       K.layerNorm({ sg }),
+      K.layerNorm({ sg, D: 256 }),
       K.promptAttention({ sg }),
       K.ringAttention({ sg }),
     ];
@@ -219,7 +237,7 @@ test('every kernel generates for both reduction styles', () => {
     K.gemm({ K: 32, N: 64, tile: '32x32', eluY: true, bias: true, res: 'add', gate: true }),
     K.gemm({ K: 1024, N: 256, tile: '64x64', phases: 6, eluA: true, bias: true, gate: true }),
     K.gemm({ K: 192, N: 1, tile: 'thin', bias: true, gate: true }),
-    K.inproj(), K.codecIn(), K.ringRope(), K.promptRope(), K.promptAdvance(),
+    K.inproj(), K.inproj({ F: 192 }), K.codecIn(), K.ringRope(), K.promptRope(), K.promptRope({ D: 384 }), K.promptAdvance(),
   ]) {
     assert.ok(!s.includes('subgroup'));
     // No language extension is required: the int8 unpack uses shifts unless dp4a is opted into.
@@ -228,7 +246,7 @@ test('every kernel generates for both reduction styles', () => {
   }
   assert.ok(K.gemv({ sg: true, dp4a: true, K: 512, N: 1536, wmode: 'q8' }).includes('unpack4xI8('));
   assert.ok(K.gemm({ K: 512, N: 1536, wmode: 'q8', dp4a: true, tile: '32x32' }).includes('unpack4xI8('));
-  assert.throws(() => K.gemv({ sg: true, K: 48, N: 8, wmode: 'q8' }), /multiple of 32 words/);
+  assert.throws(() => K.gemv({ sg: true, K: 48, N: 8, wmode: 'q8' }), /whole number/);
 });
 
 test('each chunk fades in over its first 20 ms, in any number of pieces, and no further', () => {

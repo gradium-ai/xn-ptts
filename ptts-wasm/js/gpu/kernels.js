@@ -267,14 +267,18 @@ export function gemv({ sg, dp4a = false, K, N, wmode, pro = 'none', affine = fal
   const q8 = wmode === 'q8';
   if (!q8 && wmode !== 'f16') throw new Error(`gemv: unknown weight format ${wmode}`);
   const kw = q8 ? 16 : 8; // weights per 16-byte word
-  if (!(K > 0) || K % (32 * kw) !== 0) throw new Error(`gemv: a row of ${K} ${wmode} weights is not a multiple of 32 words of 16 bytes`);
-  if (pro !== 'none' && K !== 512) throw new Error(`gemv: the '${pro}' prologue is for K = 512, not ${K}`);
+  if (!(K > 0) || K % (2 * kw) !== 0) throw new Error(`gemv: a row of ${K} ${wmode} weights is not a whole number of 32-byte pairs of words`);
   if (!['none', 'ln', 'combine'].includes(pro)) throw new Error(`gemv: unknown prologue ${pro}`);
   const { rw: RW, groups } = gemvShape(N);
   const WG = 32 * groups;
   const WPR = K / kw; // words per row
-  const WL = WPR / 32; // words per lane
+  const WL = Math.ceil(WPR / 32); // words per lane
   const QW = kw / 4; // input quads per word
+  // A row of fewer than 32 words per lane round (WPR not a multiple of 32): in the last round
+  // the lanes past the row read its last word again (a valid weight) against zero inputs.
+  const part = (i) => WPR % 32 !== 0 && i === WL - 1;
+  const word = (i) => (part(i) ? `min(lane + ${32 * i}u, ${WPR - 1}u)` : `lane + ${32 * i}u`);
+  const ok = (i) => `lane + ${32 * i}u < ${WPR}u`;
   const md = modulate || res === 'gate';
   const head = header(sg, [
     ['ro', pro === 'combine' ? null : 'xin', 'vec4<f32>'],
@@ -292,17 +296,19 @@ export function gemv({ sg, dp4a = false, K, N, wmode, pro = 'none', affine = fal
   // 64+ input floats and all weight words live in registers simultaneously.
   const streamK = pro === 'none' && WL >= 4;
   if (!streamK) {
-    for (const r of rows) for (let i = 0; i < WL; i++) b.push(`let w${r}_${i} = W[p.wo + n${r} * ${WPR}u + lane + ${32 * i}u];`);
-    if (q8) for (const r of rows) for (let i = 0; i < WL; i++) b.push(`let s${r}_${i} = bh(2u * p.so + n${r} * ${K / 32}u + ((lane + ${32 * i}u) >> 1u));`);
+    for (const r of rows) for (let i = 0; i < WL; i++) b.push(`let w${r}_${i} = W[p.wo + n${r} * ${WPR}u + ${word(i)}];`);
+    if (q8) for (const r of rows) for (let i = 0; i < WL; i++) b.push(`let s${r}_${i} = bh(2u * p.so + n${r} * ${K / 32}u + ((${word(i)}) >> 1u));`);
   }
   for (const r of rows) {
     if (bias) b.push(`let bv${r} = bf(p.bo + n${r});`);
     if (res !== 'none') b.push(`let yv${r} = y[p.yo + n${r}];`);
     if (res === 'gate') b.push(`let gv${r} = md[(p.ga + n${r}) >> 2u][(p.ga + n${r}) & 3u];`);
   }
-  // The input quads, x<i>_<h>: quad (lane + 32 i) * QW + h of x^.
+  // The input quads, x<i>_<h>: quad (lane + 32 i) * QW + h of x^, zero past the row.
   const X = [];
-  for (let i = 0; i < WL; i++) for (let h = 0; h < QW; h++) X.push({ v: `x${i}_${h}`, q: `q${i}_${h}` });
+  for (let i = 0; i < WL; i++) for (let h = 0; h < QW; h++) X.push({ v: `x${i}_${h}`, q: `q${i}_${h}`, i });
+  const live = (i, e) => (part(i) ? `select(vec4<f32>(0.0), ${e}, ok${i})` : e);
+  for (let i = 0; i < WL; i++) if (part(i)) b.push(`let ok${i} = ${ok(i)};`);
   if (!streamK) {
     for (const { q } of X) {
       const [i, h] = q.slice(1).split('_').map(Number);
@@ -311,9 +317,9 @@ export function gemv({ sg, dp4a = false, K, N, wmode, pro = 'none', affine = fal
   }
   // When sg = false and groups > 1 with pro === 'ln', compute LayerNorm once across the whole
   // workgroup (128 threads x 1 vec4 each) into shared memory instead of 4x redundantly.
-  const wgLn = !sg && pro === 'ln' && groups === 4;
+  const wgLn = !sg && pro === 'ln' && groups === 4 && K === 4 * WG;
   if (pro === 'none') {
-    if (!streamK) for (const { v, q } of X) b.push(`let ${v} = xin[(p.xo >> 2u) + ${q}];`);
+    if (!streamK) for (const { v, q, i } of X) b.push(`let ${v} = ${live(i, `xin[(p.xo >> 2u) + ${q}]`)};`);
   } else if (wgLn) {
     b.push(`let rxh = xin[(p.xo >> 2u) + lid];`);
     b.push(`let mean = lnSum(dot(rxh, vec4<f32>(1.0)), lid) / 512.0;`);
@@ -328,20 +334,20 @@ export function gemv({ sg, dp4a = false, K, N, wmode, pro = 'none', affine = fal
     b.push('workgroupBarrier();');
     for (const { v, q } of X) b.push(`let ${v} = xs[${q}];`);
   } else if (pro === 'ln') {
-    for (const { v, q } of X) b.push(`let r${v} = xin[(p.xo >> 2u) + ${q}];`);
-    b.push(`let mean = gsum(${X.map(({ v }) => `dot(r${v}, vec4<f32>(1.0))`).join(' + ')}, lid) / 512.0;`);
-    for (const { v } of X) b.push(`let d${v} = r${v} - mean;`);
-    b.push(`let inv = inverseSqrt(gsum(${X.map(({ v }) => `dot(d${v}, d${v})`).join(' + ')}, lid) / 512.0 + ${eps});`);
-    for (const { v, q } of X) {
+    for (const { v, q, i } of X) b.push(`let r${v} = ${live(i, `xin[(p.xo >> 2u) + ${q}]`)};`);
+    b.push(`let mean = gsum(${X.map(({ v }) => `dot(r${v}, vec4<f32>(1.0))`).join(' + ')}, lid) / ${K}.0;`);
+    for (const { v, i } of X) b.push(`let d${v} = ${live(i, `r${v} - mean`)};`);
+    b.push(`let inv = inverseSqrt(gsum(${X.map(({ v }) => `dot(d${v}, d${v})`).join(' + ')}, lid) / ${K}.0 + ${eps});`);
+    for (const { v, q, i } of X) {
       let e = `d${v} * inv`;
       if (affine) e = `${e} * bf4(p.lg + 4u * ${q}) + bf4(p.lb + 4u * ${q})`;
       if (modulate) e = `(${e}) * (1.0 + md[(p.sc >> 2u) + ${q}]) + md[(p.sh >> 2u) + ${q}]`;
-      b.push(`let ${v} = ${e};`);
+      b.push(`let ${v} = ${live(i, e)};`);
     }
-    if (store) b.push(`if (wg.x == 0u && lid < 32u) {\n    ${X.map(({ v, q }) => `aux[${q}] = ${v};`).join('\n    ')}\n  }`);
+    if (store) b.push(`if (wg.x == 0u && lid < 32u) {\n    ${X.map(({ v, q, i }) => (part(i) ? `if (ok${i}) { aux[${q}] = ${v}; }` : `aux[${q}] = ${v};`)).join('\n    ')}\n  }`);
   } else {
     // The split-KV merge, once per workgroup: quad e is channels 4e .. 4e + 3, head e / 16.
-    b.push(`for (var e = lid; e < 128u; e += ${WG}u) {
+    b.push(`for (var e = lid; e < ${K / 4}u; e += ${WG}u) {
     let h = e >> 4u;
     var mx = SENT;
     for (var s = 0u; s < ${SPLITS}u; s++) { mx = max(mx, part[(h * ${SPLITS}u + s) * ${PART_STRIDE / 4}u + 16u].x); }
@@ -357,17 +363,17 @@ export function gemv({ sg, dp4a = false, K, N, wmode, pro = 'none', affine = fal
     xs[e] = num / den;
   }
   workgroupBarrier();`);
-    for (const { v, q } of X) b.push(`let ${v} = xs[${q}];`);
+    for (const { v, q, i } of X) b.push(`let ${v} = ${part(i) ? live(i, `xs[min(${q}, ${K / 4 - 1}u)]`) : `xs[${q}]`};`);
   }
   if (streamK) {
     for (const r of rows) b.push(`var acc${r} = 0.0;`);
     for (let i = 0; i < WL; i++) {
       b.push('{');
-      for (let h = 0; h < QW; h++) b.push(`  let xi${h} = xin[(p.xo >> 2u) + (lane + ${32 * i}u) * ${QW}u + ${h}u];`);
+      for (let h = 0; h < QW; h++) b.push(`  let xi${h} = ${live(i, `xin[(p.xo >> 2u) + (lane + ${32 * i}u) * ${QW}u + ${h}u]`)};`);
       for (const r of rows) {
-        b.push(`  let wi${r} = W[p.wo + n${r} * ${WPR}u + lane + ${32 * i}u];`);
+        b.push(`  let wi${r} = W[p.wo + n${r} * ${WPR}u + ${word(i)}];`);
         if (q8) {
-          b.push(`  let si${r} = bh(2u * p.so + n${r} * ${K / 32}u + ((lane + ${32 * i}u) >> 1u));`);
+          b.push(`  let si${r} = bh(2u * p.so + n${r} * ${K / 32}u + ((${word(i)}) >> 1u));`);
           b.push(`  acc${r} += si${r} * (${XYZW.map((c, h) => `dot(i8q(wi${r}.${c}), xi${h})`).join(' + ')});`);
         } else {
           b.push(`  acc${r} += dot(hlo(wi${r}), xi0) + dot(hhi(wi${r}), xi1);`);
@@ -414,7 +420,7 @@ ${actv === 'gelu' ? GELU : ''}${actv === 'silu' ? SILU : ''}
 ${needsGsum ? groupSum(sg, WG) : ''}
 ${wgLn ? workgroupReduce(false, WG, 'Add', 'lnSum') : ''}
 ${extraRedDecl}
-${needsXs ? 'var<workgroup> xs: array<vec4<f32>, 128>;' : ''}
+${needsXs ? `var<workgroup> xs: array<vec4<f32>, ${K / 4}>;` : ''}
 @compute @workgroup_size(${WG})
 fn main(${MAIN}) {
   ${b.join('\n  ')}
@@ -629,7 +635,7 @@ var<workgroup> lsum: array<f32, 32>;`;
  * score reads keys as the cache rounds them, then the partial (unnormalized sums, max, sum of
  * weights) goes to PART for the out-projection's `combine` prologue.
  */
-export function attention({ sg, theta = '10000.0' }) {
+export function attention({ sg, theta = '10000.0', D = 512 }) {
   const WG = 64;
   const head = header(sg, [
     ['ro', 'qkv', 'vec4<f32>'],
@@ -667,14 +673,14 @@ fn main(${MAIN}) {
     qs[2u * lid] = rot4(qa, pos, 4u * lid) * 0.125;
     qs[2u * lid + 1u] = rot4(qb, pos, 4u * lid + 2u) * 0.125;
     if (j0 <= P && P < j1) {
-      let at = (p.ko >> 2u) + 64u * P + 8u * h + lid;
-      K[at] = pk(rot4(qkv[128u + 16u * h + 2u * lid], pos, 4u * lid), rot4(qkv[128u + 16u * h + 2u * lid + 1u], pos, 4u * lid + 2u));
-      V[at] = pk(qkv[256u + 16u * h + 2u * lid], qkv[256u + 16u * h + 2u * lid + 1u]);
+      let at = (p.ko >> 2u) + ${D / 8}u * P + 8u * h + lid;
+      K[at] = pk(rot4(qkv[${D / 4}u + 16u * h + 2u * lid], pos, 4u * lid), rot4(qkv[${D / 4}u + 16u * h + 2u * lid + 1u], pos, 4u * lid + 2u));
+      V[at] = pk(qkv[${D / 2}u + 16u * h + 2u * lid], qkv[${D / 2}u + 16u * h + 2u * lid + 1u]);
     }
   }
   workgroupBarrier();
   storageBarrier();
-  ${attentionByKey({ row: (j) => `(p.ko >> 2u) + 64u * ${j} + 8u * h`, q: (i) => `qs[${i}]`, wg: WG, denOnly0: true })}
+  ${attentionByKey({ row: (j) => `(p.ko >> 2u) + ${D / 8}u * ${j} + 8u * h`, q: (i) => `qs[${i}]`, wg: WG, denOnly0: true })}
   let at = (h * ${SPLITS}u + wg.x) * ${PART_STRIDE}u;
   if (lid < 64u) { part[at + lid] = o; }
   if (lid == 0u) {
@@ -686,7 +692,7 @@ fn main(${MAIN}) {
 }
 
 /** Causal attention of prompt row `wg.x`, head `wg.y`, over the f16 cache: keys 0 .. pos + m. */
-export function promptAttention({ sg }) {
+export function promptAttention({ sg, D = 512 }) {
   const WG = 64;
   const head = header(sg, [
     ['ro', 'pq', 'vec4<f32>'],
@@ -706,9 +712,9 @@ fn main(${MAIN}) {
   let h = wg.y;
   let j0 = 0u;
   let j1 = st[ST_POS] + m + 1u;
-  ${Array.from({ length: 16 }, (_, i) => `let q${i} = pq[128u * m + 16u * h + ${i}u];`).join('\n  ')}
-  ${attentionByKey({ row: (j) => `(p.ko >> 2u) + 64u * ${j} + 8u * h`, q: (i) => `q${i}`, wg: WG })}
-  if (lid < 64u) { att[512u * m + 64u * h + lid] = o / den; }
+  ${Array.from({ length: 16 }, (_, i) => `let q${i} = pq[${D / 4}u * m + 16u * h + ${i}u];`).join('\n  ')}
+  ${attentionByKey({ row: (j) => `(p.ko >> 2u) + ${D / 8}u * ${j} + 8u * h`, q: (i) => `q${i}`, wg: WG })}
+  if (lid < 64u) { att[${D}u * m + 64u * h + lid] = o / den; }
 }
 `;
 }
@@ -762,8 +768,10 @@ fn gauss(seed: u32, f: u32, i: u32) -> f32 {
   return sqrt(-2.0 * log(u1)) * -cos(r);
 }`;
 
-/** The frame's noise (into CUR) and the flow net's input projection of it (into HF). */
-export function inproj() {
+/** The frame's noise (into CUR) and the flow net's input projection of it (into HF), F rows
+ *  of 256 per workgroup. */
+export function inproj({ F = 512 } = {}) {
+  const tail = F % 256 !== 0;
   const head = header(false, [
     ['rw', 'cur', 'vec4<f32>'],
     ['ro', 'W', 'vec4<u32>'],
@@ -786,14 +794,14 @@ fn main(${MAIN}) {
     zs[lid] = z;
     if (wg.x == 0u) { cur[lid] = z; }
   }
-  let n = 256u * wg.x + lid;
+  let n = ${tail ? `min(256u * wg.x + lid, ${F - 1}u)` : '256u * wg.x + lid'};
   let w0 = W[p.wo + 4u * n];
   let w1 = W[p.wo + 4u * n + 1u];
   let w2 = W[p.wo + 4u * n + 2u];
   let w3 = W[p.wo + 4u * n + 3u];
   let b = bf(p.bo + n);
   workgroupBarrier();
-  hf[n] = b + dot(hlo(w0), zs[0]) + dot(hhi(w0), zs[1]) + dot(hlo(w1), zs[2]) + dot(hhi(w1), zs[3])
+  ${tail ? `if (256u * wg.x + lid >= ${F}u) { return; }\n  ` : ''}hf[n] = b + dot(hlo(w0), zs[0]) + dot(hhi(w0), zs[1]) + dot(hlo(w1), zs[2]) + dot(hhi(w1), zs[3])
     + dot(hlo(w2), zs[4]) + dot(hhi(w2), zs[5]) + dot(hlo(w3), zs[6]) + dot(hhi(w3), zs[7]);
 }
 `;
@@ -801,11 +809,22 @@ fn main(${MAIN}) {
 
 /**
  * The step's end, in one workgroup (256 invocations): fuses the flow net's final layer
- * (`cur += W_fin * mod(LN(hf)) + b_fin`, [32][512] f16) with the step finish (latent into
- * LATS, next step's input row `input_linear(latent) + cond`, EOS logit, and state update).
- * Saves one dispatch barrier and the `CUR` global write/read roundtrip every LM step.
+ * (`cur += W_fin * mod(LN(hf)) + b_fin`, [32][F] f16, or without `cur +` for a head that
+ * outputs the latent itself, `noise` false) with the step finish (latent into LATS, next step's
+ * input row `input_linear(latent) + cond` of D, EOS logit, and state update). Saves one dispatch
+ * barrier and the `CUR` global write/read roundtrip every LM step.
  */
-export function finish({ sg }) {
+export function finish({ sg, D = 512, F = 512, noise = true }) {
+  if (F % 32 !== 0 || F > 512) throw new Error(`finish: a flow net of ${F} is not a multiple of 32 up to 512`);
+  if (D % 64 !== 0 || D > 512) throw new Error(`finish: a model of ${D} is not a multiple of 64 up to 512`);
+  const FQ = F / 4; // quads of HF
+  const FW = F / 8; // 16-byte words per row of the final layer
+  const FL = Math.ceil(FW / 32); // of them per lane
+  const fpart = (i) => FW % 32 !== 0 && i === FL - 1;
+  const fword = (i) => (fpart(i) ? `min(lane + ${32 * i}u, ${FW - 1}u)` : `lane + ${32 * i}u`);
+  const hq = (i, o) => (fpart(i)
+    ? `select(vec4<f32>(0.0), hfn[min((lane + ${32 * i}u) * 2u${o}, ${FQ - 1}u)], lane + ${32 * i}u < ${FW}u)`
+    : `hfn[(lane + ${32 * i}u) * 2u${o}]`);
   const head = header(sg, [
     ['ro', 'cur', 'f32'],
     ['ro', 'tout', 'vec2<f32>'],
@@ -816,9 +835,12 @@ export function finish({ sg }) {
     ['rw', 'lats', 'vec4<f32>'],
     ['rw', 'st', 'u32'],
   ]);
-  const finTerms = (r) => [0, 1].map((i) =>
-    `dot(hlo(w${r}_${i}), hfn[(lane + ${32 * i}u) * 2u]) + dot(hhi(w${r}_${i}), hfn[(lane + ${32 * i}u) * 2u + 1u])`
+  const LI = Array.from({ length: FL }, (_, i) => i);
+  const finTerms = (r) => LI.map((i) =>
+    `dot(hlo(w${r}_${i}), ${hq(i, '')}) + dot(hhi(w${r}_${i}), ${hq(i, ' + 1u')})`
   ).join(' + ');
+  // The next input row: rows lid + 256 k of D.
+  const xrows = Array.from({ length: Math.ceil(D / 256) }, (_, k) => k);
   const row = (n) => `bf(p.ga + ${n}) + ${[0, 1, 2, 3].map((j) => `dot(hlo(W[p.wo + 4u * ${n} + ${j}u]), c${2 * j}) + dot(hhi(W[p.wo + 4u * ${n} + ${j}u]), c${2 * j + 1})`).join('\n    + ')}`;
   const finRedObj = sg ? null : groupVecSum(256, 4, 'fa', 'ft');
   const finRed = sg
@@ -829,7 +851,7 @@ ${BLOB}
 ${UNPACK}
 ${workgroupReduce(sg, 256, 'Add', 'wsum')}
 ${finRedObj ? finRedObj.decl : ''}
-var<workgroup> hfn: array<vec4<f32>, 128>;
+var<workgroup> hfn: array<vec4<f32>, ${FQ}>;
 var<workgroup> curs: array<f32, 32>;
 var<workgroup> flag: u32;
 @compute @workgroup_size(256)
@@ -838,34 +860,36 @@ fn main(${MAIN}) {
   let f = st[ST_FRAME];
   if (lid == 0u) { flag = st[ST_STOP]; }
   if (workgroupUniformLoad(&flag) != 0u) { return; }
-  // 1. LayerNorm + adaLN modulation of HF[0..511] once across invocations 0..127.
+  // 1. LayerNorm + adaLN modulation of HF[0..${F - 1}] once across invocations 0..${FQ - 1}.
   var hx = vec4<f32>(0.0);
-  if (lid < 128u) { hx = hf[lid]; }
-  let mean = wsum(select(0.0, dot(hx, vec4<f32>(1.0)), lid < 128u), lid) / 512.0;
+  if (lid < ${FQ}u) { hx = hf[lid]; }
+  let mean = wsum(select(0.0, dot(hx, vec4<f32>(1.0)), lid < ${FQ}u), lid) / ${F}.0;
   ${sg ? 'workgroupBarrier();' : ''}
   let hd = hx - mean;
-  let inv = inverseSqrt(wsum(select(0.0, dot(hd, hd), lid < 128u), lid) / 512.0 + 1e-6);
-  if (lid < 128u) {
+  let inv = inverseSqrt(wsum(select(0.0, dot(hd, hd), lid < ${FQ}u), lid) / ${F}.0 + 1e-6);
+  if (lid < ${FQ}u) {
     hfn[lid] = (hd * inv) * (1.0 + md[(p.sc >> 2u) + lid]) + md[(p.sh >> 2u) + lid];
   }
   workgroupBarrier();
-  // 2. Final [32][512] f16 GEMV across 8 groups of 32 invocations (4 rows per group), + noise.
+  // 2. Final [32][${F}] f16 GEMV across 8 groups of 32 invocations (4 rows per group)${noise ? ', + noise' : ''}.
   let lane = lid & 31u;
   let fr0 = (lid >> 5u) * 4u;
-  ${[0, 1, 2, 3].flatMap((r) => [0, 1].map((i) => `let w${r}_${i} = W[p.so + (fr0 + ${r}u) * 64u + lane + ${32 * i}u];`)).join('\n  ')}
+  ${[0, 1, 2, 3].flatMap((r) => LI.map((i) => `let w${r}_${i} = W[p.so + (fr0 + ${r}u) * ${FW}u + ${fword(i)}];`)).join('\n  ')}
   ${[0, 1, 2, 3].map((r) => `let fa${r} = ${finTerms(r)};`).join('\n  ')}
   ${finRed}
-  ${[0, 1, 2, 3].map((r) => `if (lane == ${r}u) { curs[fr0 + ${r}u] = cur[fr0 + ${r}u] + ft${r} + bf(p.bo + fr0 + ${r}u); }`).join('\n  ')}
+  ${[0, 1, 2, 3].map((r) => `if (lane == ${r}u) { curs[fr0 + ${r}u] = ${noise ? `cur[fr0 + ${r}u] + ` : ''}ft${r} + bf(p.bo + fr0 + ${r}u); }`).join('\n  ')}
   workgroupBarrier();
   // 3. Store latent, compute next input row X = input_linear(latent) + cond, EOS logit, state.
   ${Array.from({ length: 8 }, (_, i) => `let c${i} = vec4<f32>(curs[${4 * i}u], curs[${4 * i + 1}u], curs[${4 * i + 2}u], curs[${4 * i + 3}u]);`).join('\n  ')}
   if (lid < 8u) { lats[8u * f + lid] = vec4<f32>(curs[4u * lid], curs[4u * lid + 1u], curs[4u * lid + 2u], curs[4u * lid + 3u]); }
-  let n0 = lid;
-  let n1 = lid + 256u;
-  x[n0] = ${row('n0')};
-  x[n1] = ${row('n1')};
-  let t = tout[lid];
-  let logit = wsum(t.x * bf(p.lg + 2u * lid) + t.y * bf(p.lg + 2u * lid + 1u), lid) + bf(p.lb);
+  ${xrows.map((k) => `let n${k} = ${k ? `lid + ${256 * k}u` : 'lid'};`).join('\n  ')}
+  ${xrows.map((k) => (256 * (k + 1) <= D ? `x[n${k}] = ${row(`n${k}`)};` : `if (n${k} < ${D}u) { x[n${k}] = ${row(`n${k}`)}; }`)).join('\n  ')}
+  ${D === 512
+    ? `let t = tout[lid];
+  let logit = wsum(t.x * bf(p.lg + 2u * lid) + t.y * bf(p.lg + 2u * lid + 1u), lid) + bf(p.lb);`
+    : `let t = tout[min(lid, ${D / 2 - 1}u)];
+  let le = select(0.0, t.x * bf(p.lg + 2u * lid) + t.y * bf(p.lg + 2u * lid + 1u), lid < ${D / 2}u);
+  let logit = wsum(le, lid) + bf(p.lb);`}
   if (lid == 0u) {
     let nf = f + 1u;
     var ne = st[ST_END];
@@ -884,16 +908,17 @@ fn main(${MAIN}) {
 // ---------------------------------------------------------------------------------------------
 // Row-wise kernels
 
-/** LayerNorm (eps 1e-5, affine) of row `wg.x`, from float `ab` of the input to row m of the
- *  output; one 32-invocation group per row, four quads each. */
-export function layerNorm({ sg, gate = false }) {
+/** LayerNorm (eps 1e-5, affine) of row `wg.x`, D wide (a multiple of 128), from float `ab` of
+ *  the input to row m of the output; one 32-invocation group per row, D / 128 quads each. */
+export function layerNorm({ sg, gate = false, D = 512 }) {
+  if (D % 128 !== 0) throw new Error(`layerNorm: a row of ${D} is not a multiple of 128`);
   const head = header(sg, [
     ['ro', 'xin', 'vec4<f32>'],
     ['ro', 'W', 'vec4<u32>'],
     ['rw', 'dst', 'vec4<f32>'],
     ['ro', 'st', 'u32'],
   ]);
-  const I = [0, 1, 2, 3];
+  const I = Array.from({ length: D / 128 }, (_, i) => i);
   return `${head}
 ${BLOB}
 ${groupSum(sg, 32)}
@@ -901,19 +926,20 @@ ${groupSum(sg, 32)}
 fn main(${MAIN}) {
   ${gate ? PAST_END : ''}
   let m = wg.x;
-  let b = (p.ab >> 2u) + 128u * m;
+  let b = (p.ab >> 2u) + ${D / 4}u * m;
   ${I.map((i) => `let x${i} = xin[b + lid + ${32 * i}u];`).join('\n  ')}
-  let mean = gsum(${I.map((i) => `dot(x${i}, vec4<f32>(1.0))`).join(' + ')}, lid) / 512.0;
+  let mean = gsum(${I.map((i) => `dot(x${i}, vec4<f32>(1.0))`).join(' + ')}, lid) / ${D}.0;
   ${I.map((i) => `let d${i} = x${i} - mean;`).join('\n  ')}
-  let inv = inverseSqrt(gsum(${I.map((i) => `dot(d${i}, d${i})`).join(' + ')}, lid) / 512.0 + 1e-5);
-  ${I.map((i) => `dst[128u * m + lid + ${32 * i}u] = d${i} * inv * bf4(p.lg + 4u * (lid + ${32 * i}u)) + bf4(p.lb + 4u * (lid + ${32 * i}u));`).join('\n  ')}
+  let inv = inverseSqrt(gsum(${I.map((i) => `dot(d${i}, d${i})`).join(' + ')}, lid) / ${D}.0 + 1e-5);
+  ${I.map((i) => `dst[${D / 4}u * m + lid + ${32 * i}u] = d${i} * inv * bf4(p.lg + 4u * (lid + ${32 * i}u)) + bf4(p.lb + 4u * (lid + ${32 * i}u));`).join('\n  ')}
 }
 `;
 }
 
 /** The prompt's RoPE: row `wg.x`'s q (rotated, scaled by 1 / 8) into PQ, and its k (rotated) and
- *  v into the f16 cache at position pos + m. Invocation (h, t) owns pair t of head h. */
-export function promptRope({ theta = '10000.0' } = {}) {
+ *  v into the f16 cache at position pos + m. Invocation (h, t) owns pair t of head h, so a
+ *  workgroup is D / 2 invocations. */
+export function promptRope({ theta = '10000.0', D = 512 } = {}) {
   const head = header(false, [
     ['ro', 'qkv', 'vec2<f32>'],
     ['rw', 'pq', 'vec2<f32>'],
@@ -923,17 +949,17 @@ export function promptRope({ theta = '10000.0' } = {}) {
   ]);
   return `${head}
 ${rope(theta)}
-@compute @workgroup_size(256)
+@compute @workgroup_size(${D / 2})
 fn main(${MAIN}) {
   let m = wg.x;
   if (m >= st[ST_ROWS]) { return; }
   let P = st[ST_POS] + m;
   let a = f32(P) * OMEGA[lid & 31u];
-  let i = 768u * m + lid;
-  pq[256u * m + lid] = rot(qkv[i], a) * 0.125;
-  let at = p.ko + 256u * P + lid;
-  kc[at] = pack2x16float(rot(qkv[i + 256u], a));
-  vc[at] = pack2x16float(qkv[i + 512u]);
+  let i = ${3 * D / 2}u * m + lid;
+  pq[${D / 2}u * m + lid] = rot(qkv[i], a) * 0.125;
+  let at = p.ko + ${D / 2}u * P + lid;
+  kc[at] = pack2x16float(rot(qkv[i + ${D / 2}u], a));
+  vc[at] = pack2x16float(qkv[i + ${D}u]);
 }
 `;
 }

@@ -166,9 +166,12 @@ export function buildWeights(g, cfg) {
     });
   }
   const fn = 'flow_lm.flow_net';
-  const temb = timeEmbedding(g, fl.time_rms_norm ?? 'rms_var');
+  // An LSD head is conditioned on its step's times as well; a drifting head on the LM alone.
+  const lsd = (fl.flow_type ?? 'lsd') === 'lsd';
+  const temb = lsd ? timeEmbedding(g, fl.time_rms_norm ?? 'rms_var') : null;
+  const condBias = T(`${fn}.cond_embed.bias`);
   const flow = {
-    cond: { ...b.f16(T(`${fn}.cond_embed.weight`)), bo: b.f32(T(`${fn}.cond_embed.bias`).map((v, i) => v + temb[i])) },
+    cond: { ...b.f16(T(`${fn}.cond_embed.weight`)), bo: b.f32(temb ? condBias.map((v, i) => v + temb[i]) : condBias) },
     inproj: { ...b.f16(T(`${fn}.input_proj.weight`)), bo: b.f32(T(`${fn}.input_proj.bias`)) },
     blocks: [],
   };
@@ -183,7 +186,7 @@ export function buildWeights(g, cfg) {
     });
   }
   adaW.push(T(`${fn}.final_layer.adaLN_modulation.1.weight`)); adaB.push(T(`${fn}.final_layer.adaLN_modulation.1.bias`));
-  // The six blocks' modulations and the final layer's in one [10240][512] GEMV.
+  // Every block's modulations and the final layer's in one GEMV, [(3 depth + 2) F][F].
   flow.ada = { ...b.f16(cat(...adaW)), bo: b.f32(cat(...adaB)), rows: adaB.reduce((n, a) => n + a.length, 0) };
   flow.final = { ...b.f16(T(`${fn}.final_layer.linear.weight`)), bo: b.f32(T(`${fn}.final_layer.linear.bias`)) };
   const top = {
