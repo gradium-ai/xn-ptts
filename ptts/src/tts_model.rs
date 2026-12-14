@@ -448,8 +448,9 @@ impl<Q: BackendQ> TTSModel<Q> {
         Ok((latent, is_eos))
     }
 
-    /// Decode latent to audio using mimi (streaming).
-    pub fn decode_latent(
+    /// Denormalize, project, and upsample a latent `[B, T, ldim]` into Mimi decoder steps
+    /// `[B, C, S]` ready for [`Self::decode_upsampled`].
+    pub(crate) fn upsample_latent(
         &self,
         latent: &Tensor<Q::T, Q::B>,
         mimi_state: &mut MimiDecoderState<f32, Q::B>,
@@ -465,7 +466,26 @@ impl<Q: BackendQ> TTSModel<Q> {
         // Convert from Q::T to f32 for mimi
         let f32_transposed = transposed.to()?;
         let quantized = self.mimi.quantizer.forward(&f32_transposed)?;
-        self.mimi.decode_from_latent_step(&quantized, mimi_state)
+        self.mimi.upsample_latent(&quantized, mimi_state)
+    }
+
+    /// Decode an upsampled Mimi step slice `[B, C, S]` to PCM audio.
+    pub(crate) fn decode_upsampled(
+        &self,
+        emb: &Tensor<f32, Q::B>,
+        mimi_state: &mut MimiDecoderState<f32, Q::B>,
+    ) -> Result<Tensor<f32, Q::B>> {
+        self.mimi.decode_upsampled(emb, mimi_state)
+    }
+
+    /// Decode latent to audio using mimi (streaming).
+    pub fn decode_latent(
+        &self,
+        latent: &Tensor<Q::T, Q::B>,
+        mimi_state: &mut MimiDecoderState<f32, Q::B>,
+    ) -> Result<Tensor<f32, Q::B>> {
+        let emb = self.upsample_latent(latent, mimi_state)?;
+        self.decode_upsampled(&emb, mimi_state)
     }
 
     /// Initialize mimi streaming state.

@@ -1072,17 +1072,83 @@ impl<Q: BackendQ> SessionOf<Q> {
                             }
                         },
                     };
-                    let pcm = decode_model
-                        .decode_latent(&latent, &mut state)
-                        .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())
-                        .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
-                        .map_err(Error::from);
-                    let failed = pcm.is_err();
-                    if decode_tx.send(pcm).is_err() || failed {
-                        return;
-                    }
-                    if let Some(first_tx) = first_tx.take() {
-                        let _ = first_tx.send(());
+                    let split_first =
+                        std::any::TypeId::of::<Q::B>() == std::any::TypeId::of::<xn::CpuDevice>();
+                    if split_first && let Some(first_tx) = first_tx.take() {
+                        // On CPU, split the first Mimi frame (16 upsampled steps = 80 ms) into a
+                        // short opening sub-frame (20 ms) followed by its remaining 60 ms so the
+                        // first audio chunk reaches the caller without waiting for a full frame.
+                        // `decode_upsampled` is causal and stateful, so the concatenated PCM
+                        // matches whole-frame decoding.
+                        let emb = match decode_model.upsample_latent(&latent, &mut state) {
+                            Ok(emb) => emb,
+                            Err(e) => {
+                                let _ = decode_tx.send(Err(e.into()));
+                                return;
+                            }
+                        };
+                        let steps = emb.dim(2usize).unwrap_or(0);
+                        let (head, tail) = if steps >= 2 * FIRST_SUBFRAME_STEPS {
+                            match (
+                                emb.narrow(2, ..FIRST_SUBFRAME_STEPS).and_then(|t| t.contiguous()),
+                                emb.narrow(2, FIRST_SUBFRAME_STEPS..).and_then(|t| t.contiguous()),
+                            ) {
+                                (Ok(h), Ok(t)) => (h, Some(t)),
+                                (Err(e), _) | (_, Err(e)) => {
+                                    let _ = decode_tx.send(Err(e.into()));
+                                    return;
+                                }
+                            }
+                        } else {
+                            (emb, None)
+                        };
+                        let head_pcm = decode_model
+                            .decode_upsampled(&head, &mut state)
+                            .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())
+                            .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
+                            .map_err(Error::from);
+                        let mut emitted = false;
+                        match head_pcm {
+                            Ok(pcm) if !pcm.is_empty() => {
+                                if decode_tx.send(Ok(pcm)).is_err() {
+                                    return;
+                                }
+                                let _ = first_tx.send(());
+                                emitted = true;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                let _ = decode_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                        if let Some(tail) = tail {
+                            let tail_pcm = decode_model
+                                .decode_upsampled(&tail, &mut state)
+                                .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())
+                                .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
+                                .map_err(Error::from);
+                            let failed = tail_pcm.is_err();
+                            if decode_tx.send(tail_pcm).is_err() || failed {
+                                return;
+                            }
+                        }
+                        if !emitted {
+                            let _ = first_tx.send(());
+                        }
+                    } else {
+                        let pcm = decode_model
+                            .decode_latent(&latent, &mut state)
+                            .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())
+                            .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
+                            .map_err(Error::from);
+                        let failed = pcm.is_err();
+                        if decode_tx.send(pcm).is_err() || failed {
+                            return;
+                        }
+                        if let Some(first_tx) = first_tx.take() {
+                            let _ = first_tx.send(());
+                        }
                     }
                     if reset_after {
                         state = mimi_init.clone();
@@ -1217,6 +1283,9 @@ impl Drop for InFlight {
 const PCM_QUEUE: usize = 4;
 const LATENT_QUEUE: usize = 16;
 const DECODE_BATCH: usize = LATENT_QUEUE;
+// Upsampled Mimi steps (each 5 ms = 120 samples at 24 kHz) decoded as the opening sub-frame on
+// CPU so time to first audio only waits on 20 ms of SEANet convs instead of a full 80 ms frame.
+const FIRST_SUBFRAME_STEPS: usize = 4;
 
 /// Fade, post-process and drop the chain's primed samples from one decoded block.
 fn finish_pcm(
@@ -1445,8 +1514,9 @@ fn run_inline<Q: BackendQ>(
 ///
 /// Each item is mono `f32` samples at [`Self::sample_rate`] — one Mimi frame's
 /// worth, or several when the decoder finds more than one frame already queued
-/// and decodes them together. The iterator ends when generation finishes; an
-/// `Err` item is terminal.
+/// and decodes them together (on CPU the very first frame is split into a short
+/// opening sub-frame followed by its remainder to minimize time to first audio).
+/// The iterator ends when generation finishes; an `Err` item is terminal.
 ///
 /// Generation runs ahead only while its fixed audio and latent buffers have room.
 /// Leaving the stream unread pauses generation once they fill; consuming audio
