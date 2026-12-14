@@ -19,6 +19,10 @@ ptts = { path = "../../ptts", features = ["hf"] }
 # For the independent cross-check in tests/parity.rs; same version and features ptts uses.
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 
+# Until the xn release that has `InterleavedLinear` (gradium-ai/xn#145), as in the root manifest.
+[patch.crates-io]
+xn = { git = "https://github.com/gradium-ai/xn", rev = "5ea7fdb070a8fdf903ea1657cd2aaa35963c1c21" }
+
 [profile.release]
 opt-level = 3
 lto = true

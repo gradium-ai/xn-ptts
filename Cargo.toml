@@ -60,3 +60,7 @@ xn = "0.2.15"
 [profile.profiling]
 inherits = "release"
 debug = true
+
+# Until the xn release that has `InterleavedLinear` (gradium-ai/xn#145).
+[patch.crates-io]
+xn = { git = "https://github.com/gradium-ai/xn", rev = "5ea7fdb070a8fdf903ea1657cd2aaa35963c1c21" }

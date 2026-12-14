@@ -5666,8 +5666,7 @@ checksum = "3ae8337f8a065cfc972643663ea4279e04e7256de865aa66fe25cec5fb912d3f"
 [[package]]
 name = "xn"
 version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01354edeeb5f30afc9afd1c0b2a5593b59368c33565aca4577500195da86ec67"
+source = "git+https://github.com/gradium-ai/xn?rev=5ea7fdb070a8fdf903ea1657cd2aaa35963c1c21#5ea7fdb070a8fdf903ea1657cd2aaa35963c1c21"
 dependencies = [
  "ash",
  "bindgen_cuda",
