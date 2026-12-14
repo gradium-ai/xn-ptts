@@ -83,7 +83,6 @@ import { GpuCodec, CHUNKS, FRAME, fadeIn } from './codec.js';
 import { ST, ST_WORDS } from './kernels.js';
 import { DispatchBuilder } from './dispatch.js';
 import { unsupportedConfig, unsupportedWeights } from './support.js';
-const D = 512;
 /** Submits a chunk keeps on the queue at once. */
 const IN_FLIGHT = 2;
 /** A readback holds the state words, then the PCM of up to the largest codec chunk. */
@@ -113,7 +112,7 @@ export class GpuEngine {
     device.queue.writeBuffer(W, 0, words);
     device.queue.writeBuffer(W, w.top.cond * 4, conditions);
     const dp4a = globalThis.navigator?.gpu?.wgslLanguageFeatures?.has('packed_4x8_integer_dot_product') ?? false;
-    const lm = new GpuLM(device, w, W, { subgroups, dp4a, eosThreshold: config.eos_threshold ?? 4, layers: config.flow_lm.num_layers });
+    const lm = new GpuLM(device, w, W, { subgroups, dp4a, eosThreshold: config.eos_threshold ?? 4, flowLm: config.flow_lm });
     const codec = new GpuCodec(lm, w.codec, { subgroups });
     const b = new DispatchBuilder(device);
     lm.addLists(b);
@@ -163,6 +162,7 @@ export class GpuEngine {
 
   async #addVoice(prompt) {
     const { lm, device } = this;
+    const D = lm.D;
     const frames = prompt.frames;
     if (frames > ROWS_MAX) throw new Error(`the voice prompt has ${frames} frames, more than the ${ROWS_MAX} the WebGPU engine takes`);
     if (prompt.kind === 'kv') {
@@ -189,7 +189,7 @@ export class GpuEngine {
       const pass = enc.beginComputePass();
       lm.encodePrompt(pass, frames);
       pass.end();
-      const layer = GpuLM.layerBytes();
+      const layer = lm.layerBytes();
       for (let l = 0; l < lm.layers; l++) {
         enc.copyBufferToBuffer(lm.KC, l * layer, kv, 2 * l * bytesV, bytesV);
         enc.copyBufferToBuffer(lm.VC, l * layer, kv, (2 * l + 1) * bytesV, bytesV);
@@ -222,6 +222,7 @@ export class GpuEngine {
     if (n > ROWS_MAX) throw new Error(`a chunk of ${n} tokens is more than the ${ROWS_MAX} the WebGPU engine prompts at once`);
     const maxFrames = Math.min(chunk.frameBudget, F_MAX, S_MAX - v.frames - n - 1);
     const table = this.w.host.embed;
+    const D = lm.D;
     const rows = new Float32Array(Math.max(1, n) * D);
     chunk.tokens.forEach((id, r) => rows.set(table.subarray(id * D, id * D + D), r * D));
     device.queue.writeBuffer(lm.ROWS, 0, rows);
@@ -324,8 +325,8 @@ class ChunkRun {
   #start(enc) {
     const { lm, codec } = this.engine;
     const { kv, frames } = this.voice;
-    const bytes = frames * D * 2;
-    const layer = GpuLM.layerBytes();
+    const bytes = frames * lm.D * 2;
+    const layer = lm.layerBytes();
     // Text prompt and decode steps only write at positions >= v.frames, so the voice's KV prefix
     // stays intact in lm.KC/lm.VC across chunks using the same voice.
     if (bytes > 0 && this.engine.cachedVoice !== this.voiceIndex) {

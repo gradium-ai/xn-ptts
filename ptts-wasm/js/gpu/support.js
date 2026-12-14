@@ -1,10 +1,11 @@
 // What the WebGPU engine can run, decided before anything is loaded onto the device. Kept free
 // of browser globals so the node tests cover it.
 //
-// The kernels are written for the Phonon checkpoints Gradium publishes (`gradium/phonon-31m-en`
-// and the `gradium/phonon-40m-*` models): a 512-wide flow LM of any depth with an LSD flow head
-// taking one step, and the 24 kHz Mimi decoder they share. A config outside that is refused
-// with the first reason found, and the CPU path, which runs every config, takes it instead.
+// The kernels are written for the Phonon checkpoints Gradium publishes: a flow LM 256, 384
+// or 512 wide (heads of 64 channels) of any depth, with an LSD flow head taking one step or a
+// drifting one, a flow net up to 512 wide of any depth, and the 24 kHz Mimi decoder they share.
+// A config outside that is refused with the first reason found, and the CPU path, which runs
+// every config, takes it instead.
 
 /** The `mimi` config every supported checkpoint has (`decoder_dimension` must be absent). */
 const MIMI = {
@@ -26,18 +27,19 @@ export function unsupportedConfig(config) {
   // `TTSConfig::default_gelu`: an audiocraft export (with a model_id) uses the exact GELU, a
   // pocket-tts one the tanh form, unless the config says.
   const defaultGelu = config.model_id ? 'erf' : 'tanh';
+  const flowType = fl.flow_type ?? 'lsd';
   const checks = [
     [(fl.gelu ?? defaultGelu) !== 'erf', `the flow LM's ${fl.gelu ?? defaultGelu} GELU (only the exact, erf, GELU is written)`],
     [(m.gelu ?? defaultGelu) !== 'erf', `the Mimi decoder's ${m.gelu ?? defaultGelu} GELU (only the exact, erf, GELU is written)`],
-    [(fl.flow_type ?? 'lsd') !== 'lsd', `the ${fl.flow_type} flow head (only LSD is written)`],
-    [(config.lsd_decode_steps ?? 1) !== 1, `lsd_decode_steps ${config.lsd_decode_steps} (only one solver step is written)`],
-    [fl.d_model !== 512, `a flow LM of width ${fl.d_model} (512 is written)`],
-    [fl.num_heads !== 8, `${fl.num_heads} attention heads (8 are written)`],
+    [flowType !== 'lsd' && flowType !== 'drifting', `the ${fl.flow_type} flow head (only LSD and drifting are written)`],
+    [flowType === 'lsd' && (config.lsd_decode_steps ?? 1) !== 1, `lsd_decode_steps ${config.lsd_decode_steps} (only one solver step is written)`],
+    [![256, 384, 512].includes(fl.d_model), `a flow LM of width ${fl.d_model} (256, 384 and 512 are written)`],
+    [fl.num_heads * 64 !== fl.d_model, `${fl.num_heads} attention heads of a ${fl.d_model}-wide flow LM (heads of 64 channels are written)`],
     [fl.num_kv_heads !== undefined && fl.num_kv_heads !== fl.num_heads, `grouped-query attention (num_kv_heads ${fl.num_kv_heads})`],
     [fl.attn_dim !== undefined && fl.attn_dim !== fl.d_model, `attn_dim ${fl.attn_dim}`],
     [fl.z_dim !== undefined, `a z_proj (z_dim ${fl.z_dim})`],
-    [fl.dim_feedforward !== 2048, `a feed-forward width of ${fl.dim_feedforward} (2048 is written)`],
-    [fl.flow_dim !== 512, `a flow net of width ${fl.flow_dim} (512 is written)`],
+    [!(fl.dim_feedforward > 0 && fl.dim_feedforward % 32 === 0), `a feed-forward width of ${fl.dim_feedforward} (multiples of 32 are written)`],
+    [!(fl.flow_dim > 0 && fl.flow_dim % 32 === 0 && fl.flow_dim <= 512), `a flow net of width ${fl.flow_dim} (multiples of 32 up to 512 are written)`],
     [fl.ldim !== 32, `${fl.ldim}-wide latents (32 are written)`],
     [fl.lut_dim !== fl.d_model, `a low-rank text table (lut_dim ${fl.lut_dim})`],
     [fl.max_period !== 10000, `a RoPE period of ${fl.max_period} (10000 is written)`],
