@@ -75,11 +75,12 @@ def voice_cache(phonon, emb: torch.Tensor, dtype=torch.float16) -> tuple[torch.T
     """
     d = phonon.dims
     n = emb.shape[1]
-    zeros = torch.zeros(2 * d.layers, d.heads, CACHE, d.head_dim)
-    cos, sin, mask = phonon.tables.flow(int32(0), n)
-    _, kv_new = phonon.backbone(emb.float(), zeros, cos, sin, mask)
     kv = torch.zeros(2 * d.layers, d.heads, CACHE, d.head_dim, dtype=dtype)
-    kv[:, :, :n] = kv_new.to(dtype)
+    if n:  # an empty prompt (a checkpoint without one) leaves the cache empty
+        zeros = torch.zeros(2 * d.layers, d.heads, CACHE, d.head_dim)
+        cos, sin, mask = phonon.tables.flow(int32(0), n)
+        _, kv_new = phonon.backbone(emb.float(), zeros, cos, sin, mask)
+        kv[:, :, :n] = kv_new.to(dtype)
     return kv, n
 
 
