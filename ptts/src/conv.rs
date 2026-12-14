@@ -291,8 +291,44 @@ impl<T: WithDTypeF, B: Backend> StreamingConvTranspose1d<T, B> {
         x: &Tensor<T, B>,
         state: &mut StreamingConvTr1dState<T, B>,
     ) -> Result<Tensor<T, B>> {
-        let mut y = self.convtr.forward(x)?;
         let pt = state.partial.dim(2usize)?;
+        if pt > 0 && self.convtr.q8.is_none() {
+            // Compute without bias first so `state.partial` doesn't need bias added and then
+            // subtracted back out, and fuse overlap-add + crop + bias finalize when supported.
+            let y = x.conv_transpose1d(
+                &self.convtr.weight,
+                None,
+                self.convtr.stride,
+                0,
+                0,
+                self.convtr.groups,
+            )?;
+            if let Some((out, new_partial)) =
+                y.conv_transpose1d_overlap_add(&state.partial, self.convtr.bias.as_ref())?
+            {
+                state.partial = new_partial;
+                return Ok(out);
+            }
+            let y_len = y.dim(2usize)?;
+            let new_partial = y.narrow(2, y_len - pt..y_len)?.contiguous()?;
+            let out_len = y_len - pt;
+            let mut out = y.narrow(2, 0..out_len)?.contiguous()?;
+            if out_len == pt {
+                out.inplace_add(&state.partial)?;
+            } else {
+                let y_start = out.narrow(2, 0..pt)?.contiguous()?;
+                y_start.inplace_add(&state.partial)?;
+                out.slice_set(&y_start, 2usize, 0)?;
+            }
+            state.partial = new_partial;
+            if let Some(bias) = &self.convtr.bias {
+                let bias = bias.reshape((1, bias.elem_count(), 1))?;
+                out = out.broadcast_add(&bias)?;
+            }
+            return Ok(out);
+        }
+
+        let mut y = self.convtr.forward(x)?;
 
         if pt > 0 {
             // Add overlap from previous
