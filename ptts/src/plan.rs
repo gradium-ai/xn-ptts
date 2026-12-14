@@ -92,6 +92,16 @@ impl EosPolicy {
     pub fn saw_eos(&self) -> bool {
         self.countdown.is_some()
     }
+
+    /// True if the next `should_stop` call is guaranteed to return `false` regardless of the
+    /// upcoming frame's EOS flag (so an async GPU backend can overlap recording the following
+    /// frame before blocking on this frame's readback with zero wasted work or RNG drift).
+    pub fn has_guaranteed_next(&self) -> bool {
+        match self.countdown {
+            None => self.frames_after_eos > 0,
+            Some(c) => c > 0,
+        }
+    }
 }
 
 /// Length of the fade-in at the start of each chunk's audio, in milliseconds.

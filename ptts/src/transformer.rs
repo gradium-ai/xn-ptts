@@ -193,38 +193,62 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
         let (h, kvh) = (self.num_heads, self.num_kv_heads);
         let d = self.attn_dim / h;
         let projected = self.in_proj.forward(query)?;
-        // Split into q, k, v by narrowing on the last dimension
-        let (ad, kd) = (self.attn_dim, kvh * d);
-        let q = projected.narrow(2, 0..ad)?.contiguous()?.reshape((b, t, h, d))?;
-        // Each k/v head serves h / kvh consecutive query heads (torch's `repeat_interleave`). The
-        // cache holds them repeated, so attention below sees as many k/v heads as query heads.
-        let heads = |x: Tensor<Q::T, Q::B>| {
-            if kvh == h {
-                return x.reshape((b, t, h, d));
-            }
-            x.reshape((b, t, kvh, 1, d))?
-                .broadcast_as((b, t, kvh, h / kvh, d))?
-                .contiguous()?
-                .reshape((b, t, h, d))
-        };
-        let k = heads(projected.narrow(2, ad..ad + kd)?.contiguous()?)?;
-        let v = heads(projected.narrow(2, ad + kd..ad + 2 * kd)?.contiguous()?)?;
-
-        // Apply RoPE: q, k are [b, t, h, d]
-        let (q, k) = rope.forward(&q, &k)?;
         let inv_sqrt_d = 1.0 / (d as f32).sqrt();
-        if let Some(step) = step {
-            state.k_cache.scatter_set(&step.kv_idx, &k, 1)?;
-            state.v_cache.scatter_set(&step.kv_idx, &v, 1)?;
-            // The whole cache, as the views `sdpa_decode` takes; the mask hides what is unfilled.
-            let kv = state.k_cache.dim(1usize)?;
-            let keys = state.k_cache.narrow(1, 0..kv)?;
-            let values = state.v_cache.narrow(1, 0..kv)?;
-            let x = q.sdpa_decode(&keys, &values, Some(&step.mask), inv_sqrt_d)?;
-            return self.out_proj.forward(&x);
-        }
+        // Fast fused path for standard MHA (no GQA, no CUDA-graph scatter, no ring buffer):
+        // splits packed QKV, applies interleaved RoPE to Q and K, and writes K/V directly
+        // into the cache in one pass.
+        let (q, k, v) = if kvh == h
+            && step.is_none()
+            && state.ring.is_none()
+            && let Some(q) = projected.qkv_rope_cache(
+                &state.k_cache,
+                &state.v_cache,
+                rope.cos(),
+                rope.sin(),
+                h,
+                d,
+                state.current_end,
+                false,
+            )? {
+            state.current_end += t;
+            let new_end = state.current_end;
+            let keys = state.k_cache.narrow(1, 0..new_end)?;
+            let values = state.v_cache.narrow(1, 0..new_end)?;
+            (q, keys, values)
+        } else {
+            // Split into q, k, v by narrowing on the last dimension
+            let (ad, kd) = (self.attn_dim, kvh * d);
+            let q = projected.narrow(2, 0..ad)?.contiguous()?.reshape((b, t, h, d))?;
+            // Each k/v head serves h / kvh consecutive query heads (torch's `repeat_interleave`). The
+            // cache holds them repeated, so attention below sees as many k/v heads as query heads.
+            let heads = |x: Tensor<Q::T, Q::B>| {
+                if kvh == h {
+                    return x.reshape((b, t, h, d));
+                }
+                x.reshape((b, t, kvh, 1, d))?
+                    .broadcast_as((b, t, kvh, h / kvh, d))?
+                    .contiguous()?
+                    .reshape((b, t, h, d))
+            };
+            let k = heads(projected.narrow(2, ad..ad + kd)?.contiguous()?)?;
+            let v = heads(projected.narrow(2, ad + kd..ad + 2 * kd)?.contiguous()?)?;
 
-        let (k, v) = state.complete_kv(&k, &v)?;
+            // Apply RoPE: q, k are [b, t, h, d]
+            let (q, k) = rope.forward(&q, &k)?;
+            if let Some(step) = step {
+                state.k_cache.scatter_set(&step.kv_idx, &k, 1)?;
+                state.v_cache.scatter_set(&step.kv_idx, &v, 1)?;
+                // The whole cache, as the views `sdpa_decode` takes; the mask hides what is unfilled.
+                let kv = state.k_cache.dim(1usize)?;
+                let keys = state.k_cache.narrow(1, 0..kv)?;
+                let values = state.v_cache.narrow(1, 0..kv)?;
+                let x = q.sdpa_decode(&keys, &values, Some(&step.mask), inv_sqrt_d)?;
+                return self.out_proj.forward(&x);
+            }
+
+            let (k, v) = state.complete_kv(&k, &v)?;
+            (q, k, v)
+        };
 
         let x = if t == 1 {
             q.sdpa_decode(&k, &v, mask, inv_sqrt_d)?
@@ -299,20 +323,21 @@ impl<T: WithDTypeF, B: Backend> KvCache<T, B> {
         Ok(self.end - self.start)
     }
 
-    /// Append new k, v (shape `[b, h, t, d]`) and return views of the active window `(k, v)`.
-    #[allow(clippy::type_complexity)]
-    pub fn append(
+    /// Ensure space for `t` new positions (allocating or compacting if needed) and return the
+    /// write offset into `self.k` / `self.v`.
+    pub(crate) fn prepare_append(
         &mut self,
-        new_k: &Tensor<T, B>,
-        new_v: &Tensor<T, B>,
-    ) -> Result<(TensorView<T, B>, TensorView<T, B>)> {
-        let (b, h, t, d) = new_k.dims4()?;
+        b: usize,
+        h: usize,
+        t: usize,
+        d: usize,
+        dev: &B,
+    ) -> Result<usize> {
         let active = self.end - self.start;
         let needed_after_compact = active + t;
 
         if self.k.is_none() || needed_after_compact > self.capacity {
             let new_cap = (self.context + Self::SLACK).max(needed_after_compact);
-            let dev = new_k.device();
             let k_buf = Tensor::zeros((b, h, new_cap, d), dev)?;
             let v_buf = Tensor::zeros((b, h, new_cap, d), dev)?;
             if active > 0
@@ -341,17 +366,39 @@ impl<T: WithDTypeF, B: Backend> KvCache<T, B> {
             self.start = 0;
             self.end = active;
         }
+        Ok(self.end)
+    }
 
-        let k_buf = self.k.as_ref().unwrap();
-        let v_buf = self.v.as_ref().unwrap();
-        k_buf.slice_set(new_k, 2usize, self.end)?;
-        v_buf.slice_set(new_v, 2usize, self.end)?;
+    /// Advance the cursor by `t` after writing directly at the offset returned by
+    /// [`Self::prepare_append`], returning views of the active window `(k, v)`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn finish_append(
+        &mut self,
+        t: usize,
+    ) -> Result<(TensorView<T, B>, TensorView<T, B>)> {
         self.end += t;
         self.absolute_offset += t;
-
+        let k_buf = self.k.as_ref().unwrap();
+        let v_buf = self.v.as_ref().unwrap();
         let k_view = k_buf.narrow(2, self.start..self.end)?;
         let v_view = v_buf.narrow(2, self.start..self.end)?;
         Ok((k_view, v_view))
+    }
+
+    /// Append new k, v (shape `[b, h, t, d]`) and return views of the active window `(k, v)`.
+    #[allow(clippy::type_complexity)]
+    pub fn append(
+        &mut self,
+        new_k: &Tensor<T, B>,
+        new_v: &Tensor<T, B>,
+    ) -> Result<(TensorView<T, B>, TensorView<T, B>)> {
+        let (b, h, t, d) = new_k.dims4()?;
+        let pos = self.prepare_append(b, h, t, d, new_k.device())?;
+        let k_buf = self.k.as_ref().unwrap();
+        let v_buf = self.v.as_ref().unwrap();
+        k_buf.slice_set(new_k, 2usize, pos)?;
+        v_buf.slice_set(new_v, 2usize, pos)?;
+        self.finish_append(t)
     }
 
     pub fn trim(&mut self) -> Result<()> {
@@ -485,30 +532,46 @@ impl<T: WithDTypeF, B: Backend> MimiStreamingMultiheadAttention<T, B> {
             Some((in_proj, _)) => in_proj.forward(query)?,
             None => self.in_proj.forward(query)?,
         };
-        let packed = projected.reshape((b, t, 3, self.num_heads, d))?;
-        // Split and move directly into [b, h, t, d] once, so RoPE and attention avoid the
-        // [b, t, h, d] -> [b, h, t, d] -> [b, t, h, d] -> [b, h, t, d] round-trip.
-        let q = packed
-            .narrow(2, 0..1)?
-            .reshape((b, t, self.num_heads, d))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = packed
-            .narrow(2, 1..2)?
-            .reshape((b, t, self.num_heads, d))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = packed
-            .narrow(2, 2..3)?
-            .reshape((b, t, self.num_heads, d))?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let write_pos = state.prepare_append(b, self.num_heads, t, d, projected.device())?;
+        let (q, k, v) = if let Some(q) = projected.qkv_rope_cache(
+            state.k.as_ref().unwrap(),
+            state.v.as_ref().unwrap(),
+            rope.cos(),
+            rope.sin(),
+            self.num_heads,
+            d,
+            write_pos,
+            true,
+        )? {
+            let (k, v) = state.finish_append(t)?;
+            (q, k, v)
+        } else {
+            let packed = projected.reshape((b, t, 3, self.num_heads, d))?;
+            // Split and move directly into [b, h, t, d] once, so RoPE and attention avoid the
+            // [b, t, h, d] -> [b, h, t, d] -> [b, t, h, d] -> [b, h, t, d] round-trip.
+            let q = packed
+                .narrow(2, 0..1)?
+                .reshape((b, t, self.num_heads, d))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let k = packed
+                .narrow(2, 1..2)?
+                .reshape((b, t, self.num_heads, d))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let v = packed
+                .narrow(2, 2..3)?
+                .reshape((b, t, self.num_heads, d))?
+                .transpose(1, 2)?
+                .contiguous()?;
 
-        // RoPE directly on [b, h, t, d]
-        let (q, k) = rope.forward_bhtd(&q, &k)?;
+            // RoPE directly on [b, h, t, d]
+            let (q, k) = rope.forward_bhtd(&q, &k)?;
 
-        // KV cache with context trimming (returns strided views; matmul consumes them directly)
-        let (k, v) = state.append(&k, &v)?;
+            // KV cache with context trimming (returns strided views; matmul consumes them directly)
+            let (k, v) = state.append(&k, &v)?;
+            (q, k, v)
+        };
 
         // Attention with causal mask
         let scale = T::from_f32(1.0 / (d as f32).sqrt());

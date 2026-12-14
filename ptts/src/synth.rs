@@ -1074,7 +1074,7 @@ impl<Q: BackendQ> SessionOf<Q> {
                     };
                     let pcm = decode_model
                         .decode_latent(&latent, &mut state)
-                        .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())
+                        .and_then(first_batch_pcm)
                         .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
                         .map_err(Error::from);
                     let failed = pcm.is_err();
@@ -1381,6 +1381,16 @@ fn run_backbone<Q: BackendQ>(
     Ok(())
 }
 
+/// Read back the first batch entry's PCM, skipping the redundant `narrow(0, ..1).contiguous()`
+/// copy (and Metal blit encoder switch) in the common `batch == 1` case.
+fn first_batch_pcm<B: Backend>(audio: Tensor<f32, B>) -> xn::Result<Vec<f32>> {
+    if audio.dim(0usize)? == 1 {
+        audio.to_vec()
+    } else {
+        audio.narrow(0, ..1)?.contiguous()?.to_vec()
+    }
+}
+
 /// Like [`run_backbone`], but decodes each frame immediately on the same thread instead of
 /// handing it to a second one over a channel -- see [`SynthOf::inline_decode`]. With nothing
 /// running concurrently there is no second thread to rendezvous with before the second step,
@@ -1408,11 +1418,49 @@ fn run_inline<Q: BackendQ>(
         let mut prev: Option<Tensor<Q::T, Q::B>> = None;
         let mut eos = EosPolicy::new(chunk.frames_after_eos);
 
-        for _ in 0..chunk.frame_budget {
+        let async_dev = model.device().is_async();
+        let mut pending: Option<(_, FrameEos<Q>)> = None;
+
+        for step in 0..chunk.frame_budget {
             let (next, frame_eos) = flow.step(model, prev.as_ref(), &mut rng)?;
-            let pcm = model
-                .decode_latent(&next, &mut mimi_state)
-                .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())
+            let audio_res = model.decode_latent(&next, &mut mimi_state);
+            if async_dev {
+                model.device().flush_async();
+            }
+
+            // If the previous frame was deferred so this frame could be queued ahead of its
+            // readback, drain and emit that previous frame now while this frame runs on the GPU.
+            if let Some((prev_audio, prev_eos)) = pending.take() {
+                let pcm = first_batch_pcm(prev_audio)
+                    .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
+                    .map_err(Error::from);
+                let failed = pcm.is_err();
+                if pcm_tx.send(pcm).is_err() || failed {
+                    return Ok(());
+                }
+                if eos.should_stop(prev_eos.resolve(model)?) {
+                    break;
+                }
+            }
+
+            let audio = match audio_res {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = pcm_tx.send(Err(Error::from(e)));
+                    return Ok(());
+                }
+            };
+            prev = Some(next);
+
+            // Emit frame 0 immediately to keep TTFA minimal; on subsequent frames, overlap
+            // recording the guaranteed next frame before blocking on this frame's readback.
+            if async_dev && step >= 1 && step + 1 < chunk.frame_budget && eos.has_guaranteed_next()
+            {
+                pending = Some((audio, frame_eos));
+                continue;
+            }
+
+            let pcm = first_batch_pcm(audio)
                 .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
                 .map_err(Error::from);
             let failed = pcm.is_err();
@@ -1426,7 +1474,15 @@ fn run_inline<Q: BackendQ>(
             if eos.should_stop(frame_eos.resolve(model)?) {
                 break;
             }
-            prev = Some(next);
+        }
+        if let Some((prev_audio, _)) = pending.take() {
+            let pcm = first_batch_pcm(prev_audio)
+                .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
+                .map_err(Error::from);
+            let failed = pcm.is_err();
+            if pcm_tx.send(pcm).is_err() || failed {
+                return Ok(());
+            }
         }
         mimi_state = mimi_init.clone();
         fade.restart();
