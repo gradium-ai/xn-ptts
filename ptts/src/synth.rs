@@ -2012,9 +2012,14 @@ impl SynthBuilder {
         };
 
         for (name, emb) in baked_voices {
-            synth
-                .voices
-                .insert(name, Voice { emb: emb.to::<Q::T>()?, null_emb: None, conditions: None });
+            // A voice without a prompt has no frames, and some backends cannot convert an empty
+            // tensor.
+            let emb = if emb.elem_count() == 0 {
+                Tensor::zeros(emb.dims().to_vec(), emb.device())?
+            } else {
+                emb.to::<Q::T>()?
+            };
+            synth.voices.insert(name, Voice { emb, null_emb: None, conditions: None });
         }
         synth.set_conditions(self.conditions.clone())?;
         for (name, path) in self.voices.iter() {
