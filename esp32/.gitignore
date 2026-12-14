@@ -1,0 +1,8 @@
+app/build/
+app/managed_components/
+app/dependencies.lock
+app/sdkconfig
+app/sdkconfig.old
+app/main/prompts.h
+*.bin
+phonon_host

@@ -18,6 +18,8 @@ Cargo workspace (resolver "3", edition 2024) with eight members:
 
 Outside the workspace, `qnn/` runs Phonon on Qualcomm NPUs through QNN: `runner/` is the C++ engine and a `phonon` CLI, `text-ffi/` is a crate with its own `[workspace]` and `Cargo.lock` that gives the runner ptts's text preparation over C, and `android/` is the `ai.gradium:ptts` Android library over the runner. Building the engine needs Qualcomm's QAIRT SDK; `.github/workflows/android-qnn.yml` checks the parts that build without it, outside the `CI` gate.
 
+`esp32/` is an experimental C port of Phonon for the ESP32-P4 (`README.md` there): `export.py` writes a checkpoint of the one shape it supports as an int8 blob, `phonon.c` runs it on the board's two cores and on a computer (`host.c`), and `app/` is the ESP-IDF app that speaks the `prompts.h` ptts's `esp32_prompts` example writes. Nothing in CI builds it.
+
 Shared dependency versions (notably `xn`) and the workspace version live in the top-level `Cargo.toml`. Bumping the release version means editing `workspace.package.version` and the `ptts` workspace dep, then refreshing `Cargo.lock` and `qnn/text-ffi/Cargo.lock` (CI builds the latter with `--locked`).
 
 ## Build / test / lint

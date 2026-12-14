@@ -103,6 +103,10 @@ required-features = ["hf"]
 name = "quantize"
 
 [[example]]
+name = "esp32_prompts"
+required-features = ["hf"]
+
+[[example]]
 name = "create_voice"
 required-features = ["audio"]
 
