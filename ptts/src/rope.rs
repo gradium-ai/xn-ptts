@@ -83,14 +83,6 @@ impl<T: WithDTypeF, B: Backend> RotaryEmbedding<T, B> {
         Ok(Self { cos, sin })
     }
 
-    pub(crate) fn cos(&self) -> &Tensor<T, B> {
-        &self.cos
-    }
-
-    pub(crate) fn sin(&self) -> &Tensor<T, B> {
-        &self.sin
-    }
-
     /// Apply RoPE to one tensor in [B, T, H, D] layout.
     pub fn rotate(&self, x: &Tensor<T, B>) -> Result<Tensor<T, B>> {
         let (b, t, h, d) = x.dims4()?;

@@ -5666,7 +5666,7 @@ checksum = "3ae8337f8a065cfc972643663ea4279e04e7256de865aa66fe25cec5fb912d3f"
 [[package]]
 name = "xn"
 version = "0.2.15"
-source = "git+https://github.com/gradium-ai/xn?branch=perf%2Ffused-ops-async-flush#a90b22ba5a82161129c3668d2b1febd484b277a9"
+source = "git+https://github.com/gradium-ai/xn?branch=main#4442b7c117e59da5d144ca97db20fbaaaa213731"
 dependencies = [
  "ash",
  "bindgen_cuda",

@@ -42,6 +42,15 @@ impl<T: WithDTypeF, B: Backend> FlowLinear<T, B> {
     }
 }
 
+fn modulate<T: WithDTypeF, B: Backend>(
+    x: &Tensor<T, B>,
+    shift: &Tensor<T, B>,
+    scale: &Tensor<T, B>,
+) -> Result<Tensor<T, B>> {
+    let one_plus_scale = scale.add_scalar(T::from_f32(1.0))?;
+    x.broadcast_mul(&one_plus_scale)?.broadcast_add(shift)
+}
+
 // ---- TimestepEmbedder ----
 
 /// The RMS norm closing each time embedder, which has to match the training code.
@@ -139,18 +148,18 @@ impl<T: WithDTypeF, B: Backend> ResBlock<T, B> {
     pub fn forward(&self, x: &Tensor<T, B>, y_act: &Tensor<T, B>) -> Result<Tensor<T, B>> {
         let ada = self.ada_ln_silu_linear.forward(y_act)?;
         let channels = x.dim(xn::D::Minus1)?;
+        let shift_mlp = ada.narrow(ada.rank() - 1, 0..channels)?.contiguous()?;
+        let scale_mlp = ada.narrow(ada.rank() - 1, channels..2 * channels)?.contiguous()?;
+        let gate_mlp = ada.narrow(ada.rank() - 1, 2 * channels..3 * channels)?.contiguous()?;
 
-        // h = modulate(ln(x), shift, scale) without splitting `ada`
-        let h = self.in_ln.forward_modulate(x, &ada)?;
+        // h = modulate(ln(x), shift, scale)
+        let h = self.in_ln.forward(x)?;
+        let h = modulate(&h, &shift_mlp, &scale_mlp)?;
 
         // MLP
         let h = self.mlp_linear1.forward(&h)?;
         let h = h.silu()?;
         let h = self.mlp_linear2.forward(&h)?;
-        if let Some(out) = x.gated_residual(&h, &ada, 2 * channels)? {
-            return Ok(out);
-        }
-        let gate_mlp = ada.narrow(ada.rank() - 1, 2 * channels..3 * channels)?.contiguous()?;
         x.add(&gate_mlp.broadcast_mul(&h)?)
     }
 }
@@ -178,7 +187,11 @@ impl<T: WithDTypeF, B: Backend> FinalLayer<T, B> {
     /// `c_act` is the conditioning after its SiLU, as for [`ResBlock::forward`].
     pub fn forward(&self, x: &Tensor<T, B>, c_act: &Tensor<T, B>) -> Result<Tensor<T, B>> {
         let ada = self.ada_ln_silu_linear.forward(c_act)?;
-        let x = self.norm_final.forward_modulate(x, &ada)?;
+        let model_channels = x.dim(D::Minus1)?;
+        let shift = ada.narrow(D::Minus1, 0..model_channels)?.contiguous()?;
+        let scale = ada.narrow(D::Minus1, model_channels..2 * model_channels)?.contiguous()?;
+        let x = self.norm_final.forward(x)?;
+        let x = modulate(&x, &shift, &scale)?;
         self.linear.forward(&x)
     }
 }
