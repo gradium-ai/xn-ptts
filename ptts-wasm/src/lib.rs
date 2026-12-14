@@ -208,9 +208,17 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
         Ok(state.flow_lm_state.transformer_state)
     }
 
+    /// The state before any text with no voice prompt: empty, but for the voice sink's dropped
+    /// token on a checkpoint that has one, as `TTSModel::prompt_no_voice` leaves it.
+    fn unprompted_state(&self) -> Result<RawState<Q::B>> {
+        let mut state = self.model.init_flow_lm_state(1, self.model.voice_prompt_len(0).max(1))?;
+        self.model.prompt_no_voice(&mut state)?;
+        Ok(state.flow_lm_state.transformer_state)
+    }
+
     fn start_generation(
         &mut self,
-        voice_index: usize,
+        voice_index: Option<usize>,
         text: &str,
         temperature: f32,
         seed: u64,
@@ -223,8 +231,16 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
         // Built here rather than after planning: a temperature that cannot produce a
         // distribution should be refused before any work is done.
         let rng = NormalRng::new(temperature, seed)?;
-        let Some(voice) = self.voice_states.get(voice_index) else {
-            xn::bail!("invalid voice index: {voice_index}")
+        let unprompted;
+        let voice = match voice_index {
+            Some(i) => match self.voice_states.get(i) {
+                Some(voice) => voice,
+                None => xn::bail!("invalid voice index: {i}"),
+            },
+            None => {
+                unprompted = self.unprompted_state()?;
+                &unprompted
+            }
         };
         let Some(tokenizer) = self.model.flow_lm.conditioner.tokenizer.as_deref() else {
             xn::bail!("this model was loaded without a tokenizer")
@@ -506,9 +522,11 @@ impl Model {
 
     /// Normalizes `text`, splits it into sentence-aligned chunks and tokenizes them. Returns
     /// the number of chunks. Runs no model: call `next_chunk` to start the first one.
+    /// `voice_index` is from `add_voice`; left out, the text is spoken with no voice prompt,
+    /// which is how a checkpoint whose voice is a condition (`voice_name`) speaks.
     pub fn start_generation(
         &self,
-        voice_index: usize,
+        voice_index: Option<usize>,
         text: &str,
         temperature: f32,
         seed: u64,

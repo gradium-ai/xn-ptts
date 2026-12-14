@@ -720,8 +720,8 @@ fn main(${MAIN}) {
 }
 
 /** Mimi's windowed causal attention of row `wg.x`, head `wg.y`: the 250 positions up to
- *  16 cpos + m, from the f32 rings. */
-export function ringAttention({ sg }) {
+ *  16 cpos + m, from the f32 rings of D-wide rows. */
+export function ringAttention({ sg, D = 512 }) {
   const head = header(sg, [
     ['ro', 'q', 'vec4<f32>'],
     ['ro', 'K', 'vec4<f32>'],
@@ -729,7 +729,7 @@ export function ringAttention({ sg }) {
     ['rw', 'att', 'f32'],
     ['ro', 'st', 'u32'],
   ]);
-  const slot = (j) => `(p.ko >> 2u) + 128u * (${j} & ${CODEC_RING - 1}u) + 16u * h`;
+  const slot = (j) => `(p.ko >> 2u) + ${D / 4}u * (${j} & ${CODEC_RING - 1}u) + 16u * h`;
   return `${head}
 ${workgroupReduce(sg, 256, 'Max', 'bmax')}
 ${sg ? ATTN_BY_SLICE_SG : ATTN_BY_SLICE_SH}
@@ -741,8 +741,8 @@ fn main(${MAIN}) {
   let P = 16u * st[ST_CPOS] + m;
   let j0 = max(P, 249u) - 249u;
   let j1 = P + 1u;
-  ${attentionBySliceOnce({ sg, row: slot, ql: 'q[128u * m + 16u * h + 2u * (lid & 7u)]', qh: 'q[128u * m + 16u * h + 2u * (lid & 7u) + 1u]' })}
-  if (lid < 64u) { att[512u * m + 64u * h + lid] = o / den; }
+  ${attentionBySliceOnce({ sg, row: slot, ql: `q[${D / 4}u * m + 16u * h + 2u * (lid & 7u)]`, qh: `q[${D / 4}u * m + 16u * h + 2u * (lid & 7u) + 1u]` })}
+  if (lid < 64u) { att[${D}u * m + 64u * h + lid] = o / den; }
 }
 `;
 }
@@ -964,8 +964,9 @@ fn main(${MAIN}) {
 `;
 }
 
-/** Mimi's RoPE at the 200 Hz position 16 cpos + m: q into Q, k and v into the rings. */
-export function ringRope() {
+/** Mimi's RoPE at the 200 Hz position 16 cpos + m: q into Q, k and v into the rings. Invocation
+ *  (h, t) owns pair t of head h of a D-wide row. */
+export function ringRope({ D = 512 } = {}) {
   const head = header(false, [
     ['ro', 'qkv', 'vec2<f32>'],
     ['rw', 'q', 'vec2<f32>'],
@@ -975,18 +976,18 @@ export function ringRope() {
   ]);
   return `${head}
 ${rope('10000.0')}
-@compute @workgroup_size(256)
+@compute @workgroup_size(${D / 2})
 fn main(${MAIN}) {
   ${PAST_END}
   let m = wg.x;
   if (m >= p.M) { return; }
   let P = 16u * st[ST_CPOS] + m;
   let a = f32(P) * OMEGA[lid & 31u];
-  let i = 768u * m + lid;
-  q[256u * m + lid] = rot(qkv[i], a) * 0.125;
-  let at = (p.ko >> 1u) + 256u * (P & ${CODEC_RING - 1}u) + lid;
-  kr[at] = rot(qkv[i + 256u], a);
-  vr[at] = qkv[i + 512u];
+  let i = ${3 * D / 2}u * m + lid;
+  q[${D / 2}u * m + lid] = rot(qkv[i], a) * 0.125;
+  let at = (p.ko >> 1u) + ${D / 2}u * (P & ${CODEC_RING - 1}u) + lid;
+  kr[at] = rot(qkv[i + ${D / 2}u], a);
+  vr[at] = qkv[i + ${D}u];
 }
 `;
 }
@@ -1085,8 +1086,11 @@ const gemmCache = new Map();
  * invocation (gemmNarrow). At most 4 columns (the final convolution): gemmThin.
  */
 export function gemm({ K, N, wmode = 'f16', dp4a = false, tile = 'auto', phases = 1, eluA = false, eluY = false, bias = false, act = 'none', res = 'none', rowsFromState = false, gate = false }) {
-  if (!(K > 0) || K % 32 !== 0) throw new Error(`gemm: K = ${K} is not a multiple of 32`);
   if (wmode !== 'q8' && wmode !== 'f16') throw new Error(`gemm: unknown weight format ${wmode}`);
+  // q8 scales come in groups of 32; an f16 row only has to fill whole 16-byte words, in pairs
+  // (a slab's loads past K read zeros).
+  const kStep = wmode === 'q8' ? 32 : 16;
+  if (!(K > 0) || K % kStep !== 0) throw new Error(`gemm: K = ${K} is not a multiple of ${kStep}`);
   if (!['none', 'gelu'].includes(act)) throw new Error(`gemm: unknown activation ${act}`);
   if (!['none', 'add', 'addy', 'ls'].includes(res)) throw new Error(`gemm: unknown residual ${res}`);
   const t = tile === 'auto' ? (N <= 4 ? 'thin' : N <= 32 ? '32x32' : '64x64') : tile;

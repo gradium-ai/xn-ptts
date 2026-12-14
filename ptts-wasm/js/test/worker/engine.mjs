@@ -13,4 +13,10 @@ export class GpuEngine {
     globalThis.phononFake.log.push('GpuEngine.addVoice');
     return this.voices++;
   }
+  /** One frame of silence per chunk. */
+  async speakChunk(chunk, { voice, onAudio }) {
+    globalThis.phononFake.log.push(`GpuEngine.speakChunk ${voice}`);
+    onAudio(new Float32Array(1920));
+    return { frames: 1, cancelled: false };
+  }
 }
