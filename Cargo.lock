@@ -5665,8 +5665,9 @@ checksum = "3ae8337f8a065cfc972643663ea4279e04e7256de865aa66fe25cec5fb912d3f"
 
 [[package]]
 name = "xn"
-version = "0.2.15"
-source = "git+https://github.com/gradium-ai/xn?branch=perf%2Ffused-ops-async-flush#a90b22ba5a82161129c3668d2b1febd484b277a9"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25332be49bbb515c77ceedc1958c921aae733b2d4a4a8893c6387cf68518fe61"
 dependencies = [
  "ash",
  "bindgen_cuda",
