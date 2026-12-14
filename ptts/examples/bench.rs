@@ -167,7 +167,7 @@ fn one<Q: BackendQ>(
 
     for chunk in chunks {
         let mut state = base_state.clone();
-        model.prompt_text(&mut state, &chunk.tokens)?;
+        model.prompt_text_and_bos(&mut state, &chunk.tokens)?;
         let mut mimi_state = model.init_mimi_state(1)?;
 
         let mut prev_latent: Option<Tensor<Q::T, Q::B>> = None;

@@ -173,7 +173,7 @@ impl<Q: BackendQ> SpeechToSpeech<Q> {
             .transformer_state
             .with_seq_budget(voice.len + opts.context)?;
         self.model.flow_lm.transformer.start_ring(&mut transformer_state)?;
-        let flow_lm_state = crate::flow_lm::FlowLMState { transformer_state, conditions: None };
+        let flow_lm_state = crate::flow_lm::FlowLMState::new(transformer_state, None);
         let d_model = self.model.flow_lm.conditioner.output_dim;
         Ok(Session {
             s2s: self,

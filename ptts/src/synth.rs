@@ -853,7 +853,7 @@ fn record_step_graphs<Q: BackendQ>(synth: &SynthOf<Q>, extra: usize) -> Vec<Step
 fn grow<Q: BackendQ>(prefix: &TTSState<Q>, seq_budget: usize) -> Result<TTSState<Q>> {
     let transformer_state = prefix.flow_lm_state.transformer_state.with_seq_budget(seq_budget)?;
     let conditions = prefix.flow_lm_state.conditions.clone();
-    Ok(TTSState { flow_lm_state: crate::flow_lm::FlowLMState { transformer_state, conditions } })
+    Ok(TTSState { flow_lm_state: crate::flow_lm::FlowLMState::new(transformer_state, conditions) })
 }
 
 /// Split `text` into chunks and work out the budgets for each, cutting any chunk of more than
@@ -1262,9 +1262,9 @@ impl<'a, Q: BackendQ> Flow<'a, Q> {
         }
         let mut state = base.clone();
         let mut cfg_state = cfg_base.clone();
-        model.prompt_text(&mut state, tokens)?;
+        model.prompt_text_and_bos(&mut state, tokens)?;
         if let Some((_, null_state)) = cfg_state.as_mut() {
-            model.prompt_text_null(null_state)?;
+            model.prompt_text_null_and_bos(null_state)?;
         }
         Ok(Self::Own(state, cfg_state))
     }
