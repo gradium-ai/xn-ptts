@@ -64,7 +64,9 @@ use crate::loader;
 use crate::plan::{self, Chunk, EosPolicy, FadeIn};
 use crate::preprocess::Normalize;
 use crate::step_graph::{GRAPH_SIZES, GraphPool, StepGraph};
-use crate::tts_model::{MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState};
+use crate::tts_model::{
+    MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState, VOICE_CONDITIONER,
+};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path as FsPath, PathBuf};
@@ -318,11 +320,19 @@ fn resolve(defaults: &Defaults, opts: &SpeechOptions) -> Result<Defaults> {
 }
 
 /// A registered voice: the conditioning embedding, plus the encoding of
-/// equal-length silence when the model needs one for CFG.
+/// equal-length silence when the model needs one for CFG. A built-in voice with no prompt has an
+/// empty embedding and is its `conditions` alone.
 struct Voice<Q: BackendQ> {
     emb: Tensor<Q::T, Q::B>,
     null_emb: Option<Tensor<Q::T, Q::B>>,
     conditions: Option<Tensor<Q::T, Q::B>>,
+}
+
+/// The built-in voice a [`VOICE_CONDITIONER`] value given as a condition names, which a request
+/// that names no voice then speaks in: a built-in voice's own conditions win over those given.
+fn conditioned_voice(cfg: &TTSConfig, given: &HashMap<String, String>) -> Option<String> {
+    let value = given.get(VOICE_CONDITIONER)?;
+    cfg.voices.iter().any(|v| v.name == *value).then(|| value.clone())
 }
 
 /// A loaded model, with the weight format fixed at compile time. Always reached through
@@ -334,6 +344,9 @@ struct SynthOf<Q: BackendQ> {
     mimi_enc: Option<MimiEnc<Q>>,
     cfg: TTSConfig,
     voices: BTreeMap<String, Voice<Q>>,
+    /// Other names of registered voices, see [`SynthApi::add_voice_alias`]. A voice registered
+    /// under the same name wins.
+    aliases: BTreeMap<String, String>,
     defaults: Defaults,
     /// How every request's text is normalized. See [`SynthBuilder::new`].
     normalize: Normalize,
@@ -438,7 +451,9 @@ impl<Q: BackendQ> SynthOf<Q> {
     fn voice_for(&self, name: Option<&str>) -> Result<Option<(&str, &Voice<Q>)>> {
         let default = if name.is_none() { self.default_voice() } else { None };
         let Some(name) = name.or(default.as_deref()) else { return Ok(None) };
-        match self.voices.get_key_value(name) {
+        let found = self.voices.get_key_value(name);
+        let found = found.or_else(|| self.voices.get_key_value(self.aliases.get(name)?));
+        match found {
             Some((name, voice)) => Ok(Some((name.as_str(), voice))),
             None => Err(Error::UnknownVoice { name: name.to_string(), known: self.voices() }),
         }
@@ -456,18 +471,24 @@ impl<Q: BackendQ> SynthOf<Q> {
         seq_budget: usize,
         cfg_coef: Option<f32>,
     ) -> Result<(TTSState<Q>, Option<(f32, TTSState<Q>)>)> {
-        let Some((name, voice)) = self.voice_for(voice)? else {
-            let mut state = self.unprompted_state(seq_budget)?;
-            state.flow_lm_state.conditions = self.conditions.clone();
-            let cfg_state = match cfg_coef {
-                None => None,
-                Some(coef) => {
-                    let mut null_state = self.unprompted_state(seq_budget)?;
-                    null_state.flow_lm_state.conditions = self.conditions.clone();
-                    Some((coef, null_state))
-                }
-            };
-            return Ok((state, cfg_state));
+        let (name, voice) = match self.voice_for(voice)? {
+            Some((name, voice)) if voice.emb.dim(1usize)? > 0 => (name, voice),
+            // No voice, or one with no prompt: nothing to prime, only conditions to set.
+            voice => {
+                let conditions = voice.and_then(|(_, v)| v.conditions.clone());
+                let conditions = conditions.or_else(|| self.conditions.clone());
+                let mut state = self.unprompted_state(seq_budget)?;
+                state.flow_lm_state.conditions = conditions.clone();
+                let cfg_state = match cfg_coef {
+                    None => None,
+                    Some(coef) => {
+                        let mut null_state = self.unprompted_state(seq_budget)?;
+                        null_state.flow_lm_state.conditions = conditions;
+                        Some((coef, null_state))
+                    }
+                };
+                return Ok((state, cfg_state));
+            }
         };
 
         let frames = self.model.voice_prompt_len(voice.emb.dim(1usize)?);
@@ -513,7 +534,7 @@ impl<Q: BackendQ> SynthOf<Q> {
     }
 
     fn closed_voices(&self) -> bool {
-        self.cfg.voices.iter().any(|v| !v.conditions.is_empty())
+        self.cfg.closed_voices()
     }
 
     fn check_no_baked_voices(&self) -> Result<()> {
@@ -602,12 +623,27 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn voices(&self) -> Vec<String> {
-        self.voices.keys().cloned().collect()
+        let mut voices: Vec<String> =
+            self.voices.keys().chain(self.aliases.keys()).cloned().collect();
+        voices.sort();
+        voices.dedup();
+        voices
     }
 
     fn default_voice(&self) -> Option<String> {
-        let found = self.voices.get_key_value("default").or_else(|| self.voices.iter().next());
+        let built_in = self.cfg.voices.first().map(|v| v.name.as_str());
+        let found = (self.voices.get_key_value("default"))
+            .or_else(|| built_in.and_then(|name| self.voices.get_key_value(name)))
+            .or_else(|| self.voices.iter().next());
         self.defaults.voice.clone().or_else(|| found.map(|(name, _)| name.clone()))
+    }
+
+    fn add_voice_alias(&mut self, alias: &str, voice: &str) -> Result<()> {
+        if !self.voices.contains_key(voice) {
+            return Err(Error::UnknownVoice { name: voice.to_string(), known: self.voices() });
+        }
+        self.aliases.insert(alias.to_string(), voice.to_string());
+        Ok(())
     }
 
     fn supports_voice_cloning(&self) -> bool {
@@ -1645,7 +1681,7 @@ impl SynthBuilder {
         normalize: impl Into<Normalize>,
     ) -> Self {
         Self {
-            config,
+            config: config.with_table_voices(),
             weights: weights.into(),
             normalize: normalize.into(),
             tokenizer_file: None,
@@ -1955,9 +1991,13 @@ impl SynthBuilder {
             mimi_enc,
             cfg: config,
             voices: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             primed: Mutex::new(Recent::new()),
             defaults: Defaults {
-                voice: self.voice.clone(),
+                voice: self
+                    .voice
+                    .clone()
+                    .or_else(|| conditioned_voice(&self.config, &self.conditions)),
                 temperature: self.temperature,
                 seed: self.seed,
                 cfg_coef: self.cfg_coef,
@@ -2053,10 +2093,16 @@ pub trait SynthApi: sealed::Sealed + Send + Sync {
     fn languages(&self) -> &[String];
 
     /// The voice a request that names none speaks in: the builder's [`SynthBuilder::voice`],
-    /// else `default` (a checkpoint's own `default-voice.safetensors`), else the first by name.
-    /// Decided per request, so a voice registered after the build counts. `None` when there
-    /// are no voices, and generation is then unconditioned.
+    /// else `default` (a checkpoint's own `default-voice.safetensors`), else the first voice
+    /// the config lists (see [`TTSConfig::table_voices`]), else the first by name. Decided per
+    /// request, so a voice registered after the build counts. `None` when there are no voices,
+    /// and generation is then unconditioned.
     fn default_voice(&self) -> Option<String>;
+
+    /// Speak `voice`, a registered voice, under the name `alias` as well, such as a built-in
+    /// voice under its name in a voice catalog. [`Self::voices`] lists it; a voice registered
+    /// under the same name wins.
+    fn add_voice_alias(&mut self, alias: &str, voice: &str) -> Result<()>;
 
     /// True if this checkpoint carries a speaker encoder, which voice cloning
     /// from raw audio requires.

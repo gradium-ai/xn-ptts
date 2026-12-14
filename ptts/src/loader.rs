@@ -315,21 +315,25 @@ pub fn load_config_voices<B: Backend>(
     let mut voices = Vec::with_capacity(cfg.voices.len());
     for voice in cfg.voices.iter() {
         let label = format!("baked-in voice {:?}", voice.name);
-        let Some(shape) = vb.shape(&voice.prefix).cloned() else {
+        // A voice with no prompt is an empty one, `[1, 0, D]`: its conditions are all it has.
+        let Some(prefix) = voice.prefix.as_deref() else {
+            let empty = Tensor::zeros((1, 0, cfg.flow_lm.d_model), vb.device())?;
+            voices.push((voice.name.clone(), empty));
+            continue;
+        };
+        let Some(shape) = vb.shape(prefix).cloned() else {
             return Err(Error::invalid_data(format!(
-                "{label}: tensor `{}` not found in the weights",
-                voice.prefix
+                "{label}: tensor `{prefix}` not found in the weights"
             )));
         };
         let dims = shape.dims().to_vec();
-        let tensor: Tensor<f32, B> = vb.tensor(&voice.prefix, shape)?;
+        let tensor: Tensor<f32, B> = vb.tensor(prefix, shape)?;
         let tensor = match dims.as_slice() {
             [a, b] => tensor.reshape((1, *a, *b))?,
             [1, _, _] => tensor,
             _ => {
                 return Err(Error::invalid_data(format!(
-                    "{label}: tensor `{}` has shape {dims:?}, expected [C, T] or [1, C, T]",
-                    voice.prefix
+                    "{label}: tensor `{prefix}` has shape {dims:?}, expected [C, T] or [1, C, T]"
                 )));
             }
         };

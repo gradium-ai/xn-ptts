@@ -30,6 +30,9 @@ pub struct LutConditionerConfig {
     pub tokenizer: String,
     #[serde(default)]
     pub possible_values: Option<Vec<String>>,
+    /// The value training used when none was given. Empty in most configs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -44,6 +47,10 @@ pub struct ContinuousConditionerConfig {
 pub struct FuserConfig {
     #[serde(default)]
     pub sum: Vec<String>,
+    /// The conditionings that go in front of the frames, such as `speaker_wavs`, the voice
+    /// prompt. Older configs leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepend: Option<Vec<String>>,
 }
 
 fn default_condition(name: &str) -> Option<&'static str> {

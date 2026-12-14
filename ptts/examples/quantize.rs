@@ -136,6 +136,11 @@ fn main() -> Result<()> {
             continue;
         }
         let tensor = &tensors[name];
+        // An integer is training bookkeeping, such as a step count, and GGUF cannot store it.
+        if matches!(tensor, TypedTensor::I64(_)) {
+            println!("skipping {name}: not a weight");
+            continue;
+        }
         let qtensor = match quant_dtype {
             Some(dtype) if should_quantize(name) => {
                 let data = tensor_to_f32(tensor)?;

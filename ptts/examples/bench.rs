@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use ptts::checkpoint::read_config;
 use ptts::flow_lm::{NormalRng, StepInput};
 use ptts::plan::{Chunk, EosPolicy};
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, SpeechOptions, Synth, SynthBuilder};
 use ptts::tok::Tok;
-use ptts::tts_model::{MAX_TOKENS_PER_CHUNK, TTSConfig, TTSModel, TTSState};
+use ptts::tts_model::{MAX_TOKENS_PER_CHUNK, TTSModel, TTSState};
 use xn::{BackendQ, Tensor};
 
 #[derive(Parser, Debug)]
@@ -40,9 +41,10 @@ struct Args {
     #[arg(long)]
     tokenizer: Option<std::path::PathBuf>,
 
-    /// Precomputed voice embedding safetensors, or the name of a baked-in voice.
+    /// Precomputed voice embedding safetensors, or the name of a baked-in voice. Required unless
+    /// the checkpoint has built-in voices, whose default it then speaks in.
     #[arg(long)]
-    voice: std::path::PathBuf,
+    voice: Option<std::path::PathBuf>,
 
     /// Weight quantization, e.g. `q8`. Required for GGUF weights; safetensors load as f32.
     #[arg(long)]
@@ -256,8 +258,7 @@ impl xn::WithQ for Bench<'_> {
 impl Bench<'_> {
     fn bench<Q: BackendQ>(&self, dev: Q::B) -> Result<()> {
         let args = self.0;
-        let cfg: TTSConfig = serde_json::from_str(&std::fs::read_to_string(&args.config)?)
-            .with_context(|| format!("failed to read config {}", args.config.display()))?;
+        let cfg = read_config(&args.config)?;
         let tokenizer_path = match args.tokenizer.clone() {
             Some(path) => path,
             None => {
@@ -268,7 +269,10 @@ impl Bench<'_> {
         let t_load = Instant::now();
         let tokenizer = Tok::open(&tokenizer_path)?;
         let vb = model_helpers::load_weights::<Q>(&args.model, &dev)?;
-        let baked = cfg.voices.iter().find(|v| args.voice.as_os_str() == v.name.as_str());
+        let baked = match &args.voice {
+            Some(voice) => cfg.voices.iter().find(|v| voice.as_os_str() == v.name.as_str()),
+            None => cfg.voices.first(),
+        };
         if baked.is_none() && !cfg.voices.is_empty() {
             let known: Vec<&str> = cfg.voices.iter().map(|v| v.name.as_str()).collect();
             anyhow::bail!(
@@ -301,7 +305,7 @@ impl Bench<'_> {
                 .map(|(_, emb)| emb)
                 .context("baked-in voice not loaded")?,
             None => model_helpers::load_voice_emb(
-                &args.voice,
+                args.voice.as_ref().context("--voice is required: the model has no voices")?,
                 cfg.embeddings_ext.as_deref(),
                 model.speaker_proj(),
                 &dev,
@@ -338,7 +342,10 @@ impl Bench<'_> {
             .unwrap_or(voice_len);
         let t_voice = Instant::now();
         let mut base_state = model.init_flow_lm_state(1, seq_budget)?;
-        model.prompt_audio(&mut base_state, &voice_emb)?;
+        match voice_len {
+            0 => model.prompt_no_voice(&mut base_state)?,
+            _ => model.prompt_audio(&mut base_state, &voice_emb)?,
+        }
         let voice_ms = ms(t_voice.elapsed());
 
         let runs = measure(args, || one(&model, &base_state, &chunks, args))?;
@@ -428,14 +435,24 @@ fn report(
 
 /// Measures `Synth::stream`, loading the model the way the other frontends do.
 fn bench_synth(args: &Args, normalize: Normalize, quant: Quant) -> Result<()> {
-    let cfg: TTSConfig = serde_json::from_str(&std::fs::read_to_string(&args.config)?)
-        .with_context(|| format!("failed to read config {}", args.config.display()))?;
+    let cfg = read_config(&args.config)?;
     let tokenizer_path = match args.tokenizer.clone() {
         Some(path) => path,
         None => args.config.parent().context("config path has no parent")?.join("tokenizer.json"),
     };
-    let baked = cfg.voices.iter().any(|v| args.voice.as_os_str() == v.name.as_str());
-    let voice = if baked { args.voice.to_string_lossy().into_owned() } else { "bench".into() };
+    // A voice file is registered as `bench`; a baked-in voice is named; with neither, the
+    // checkpoint's default voice speaks.
+    let baked =
+        |v: &std::path::PathBuf| cfg.voices.iter().any(|c| v.as_os_str() == c.name.as_str());
+    let file = args.voice.clone().filter(|v| !baked(v));
+    let voice = match (&args.voice, &file) {
+        (_, Some(_)) => Some("bench".to_string()),
+        (Some(name), None) => Some(name.to_string_lossy().into_owned()),
+        (None, _) if cfg.voices.is_empty() => {
+            anyhow::bail!("--voice is required: the model has no voices")
+        }
+        (None, _) => None,
+    };
 
     let t_load = Instant::now();
     // `auto` takes quantized weights to the CPU, as `--breakdown` does, rather than to a GPU
@@ -451,14 +468,16 @@ fn bench_synth(args: &Args, normalize: Normalize, quant: Quant) -> Result<()> {
         .quant(quant)
         .quantize_mimi(args.quantize_mimi)
         .temperature(args.temperature)
-        .seed(args.seed)
-        .voice(&voice);
+        .seed(args.seed);
+    if let Some(voice) = &voice {
+        builder = builder.voice(voice);
+    }
     for condition in &args.conditions {
         let (name, value) = condition.split_once('=').context("--condition takes NAME=VALUE")?;
         builder = builder.condition(name, value);
     }
-    if !baked {
-        builder = builder.add_voice(&voice, &args.voice);
+    if let Some(file) = file {
+        builder = builder.add_voice("bench", file);
     }
     let tts = builder.build()?;
     let load_ms = ms(t_load.elapsed());

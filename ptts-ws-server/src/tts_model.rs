@@ -101,6 +101,17 @@ async fn catalog_voices(source: &str, lang: &str) -> Result<Vec<FetchedVoice>> {
     .await?
 }
 
+/// The catalog entries of a checkpoint's built-in `voices`, each with the voice it is, for
+/// serving them under the catalog's names too. Such a checkpoint takes no voice file.
+async fn catalog_names(
+    source: &str,
+    voices: Vec<String>,
+) -> Result<Vec<(ptts::voice_catalog::CatalogVoice, String)>> {
+    let source = source.to_string();
+    tokio::task::spawn_blocking(move || Ok(VoiceCatalog::new(&source)?.built_in_names(&voices)?))
+        .await?
+}
+
 /// Load the model named by `model`. The source is required.
 #[allow(clippy::too_many_arguments)]
 pub async fn load(
@@ -133,9 +144,16 @@ pub async fn load(
     } else {
         Vec::new()
     };
+    let mut catalog_aliases = Vec::new();
     if let Some(catalog) = voice_catalog {
-        match catalog_voices(catalog, normalize.as_str()).await {
-            Ok(voices) => catalog_entries = voices,
+        let read = if m.config.closed_voices() {
+            let built_in = m.config.voices.iter().map(|v| v.name.clone()).collect();
+            catalog_names(catalog, built_in).await.map(|names| catalog_aliases = names)
+        } else {
+            catalog_voices(catalog, normalize.as_str()).await.map(|v| catalog_entries = v)
+        };
+        match read {
+            Ok(()) => {}
             // Offline, a server that needs no catalog voice still starts.
             Err(e) if catalog == DEFAULT_VOICE_CATALOG => {
                 tracing::warn!(error = %e, "the default voice catalog could not be read")
@@ -169,6 +187,12 @@ pub async fn load(
             Err(e) => {
                 tracing::warn!(voice = %name, error = %e, "failed to load additional voice embedding")
             }
+        }
+    }
+    for (entry, voice) in catalog_aliases {
+        synth.add_voice_alias(&entry.name, &voice)?;
+        if let Some(id) = entry.voice_id {
+            voice_ids.insert(id, entry.name);
         }
     }
 

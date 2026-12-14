@@ -217,6 +217,13 @@ fn main() -> Result<()> {
         }
     }
     anyhow::ensure!(!voices.is_empty(), "no voices: pass --voices <dir>");
+    // Of built-in voices, the one a request that names none speaks in, as `Synth` picks it: the
+    // one a given `voice_name` condition names, else the first the config lists. A built-in
+    // voice with no prompt is written with an empty `emb`.
+    let given_voice = given.get(ptts::tts_model::VOICE_CONDITIONER);
+    let default_voice = given_voice
+        .filter(|value| cfg.voices.iter().any(|v| v.name == **value))
+        .or(cfg.voices.first().map(|v| &v.name));
     std::fs::create_dir_all(args.out.join("voices"))?;
     let mut vlen = 0;
     for (name, emb, voice_conditions) in &voices {
@@ -349,6 +356,7 @@ fn main() -> Result<()> {
             "flow_d": dims.flow_d, "flow_blocks": dims.flow_blocks,
         },
         "voices": voices.iter().map(|(n, _, _)| n).collect::<Vec<_>>(),
+        "default_voice": default_voice,
         "languages": cfg.languages,
         "conditions": given,
         "files": files,

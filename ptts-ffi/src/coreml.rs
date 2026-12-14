@@ -23,8 +23,16 @@ pub struct Engine {
     languages: Vec<String>,
 }
 
-fn voice_names(dir: &Path) -> Vec<String> {
-    ptts::loader::voices_in(&dir.join("voices")).into_iter().map(|(name, _)| name).collect()
+/// The bundle's voices, its default first: the one `bundle.json` names, else the first by name.
+fn voice_names(dir: &Path, meta: &serde_json::Value) -> Vec<String> {
+    let mut names: Vec<String> =
+        ptts::loader::voices_in(&dir.join("voices")).into_iter().map(|(name, _)| name).collect();
+    let default = meta["default_voice"].as_str();
+    if let Some(i) = default.and_then(|d| names.iter().position(|n| n == d)) {
+        let name = names.remove(i);
+        names.insert(0, name);
+    }
+    names
 }
 
 /// A voice as the exporter writes it: an `emb` tensor of `[1, T, D]` or `[T, D]`, and for a
@@ -79,7 +87,7 @@ impl Engine {
             seed: 0,
             flow_unit,
         };
-        let voices = voice_names(dir);
+        let voices = voice_names(dir, &meta);
         let languages = meta["languages"]
             .as_array()
             .map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect())
