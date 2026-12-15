@@ -54,7 +54,7 @@ setup](#model-setup) to use another model.
 
 ## What you get
 
-- **Small enough to ship:** Choose Phonon 31m or Phonon 40m. Each can ship
+- **Small enough to ship:** Choose Phonon 4.5m, 6.8m, 13m, 31m or 40m. Each can ship
   inside a mobile app or load in a browser tab.
 - **Fifteen languages:** Speak English, French, German, Spanish, Portuguese,
   Arabic, Dutch, Finnish, Hindi, Italian, Japanese, Korean, Norwegian, Polish,
@@ -116,11 +116,14 @@ The Phonon models on Hugging Face:
 
 | Model | Hugging Face repo | Languages | License |
 |---|---|---|---|
+| Phonon 4.5m | [`gradium/phonon-4.5m-en-9voices`](https://huggingface.co/gradium/phonon-4.5m-en-9voices) | English, nine built-in voices | CC BY-NC 4.0 |
+| Phonon 6.8m | [`gradium/phonon-6.8m-en`](https://huggingface.co/gradium/phonon-6.8m-en) | English | CC BY-NC 4.0 |
+| Phonon 13m | [`gradium/phonon-13.3m-en`](https://huggingface.co/gradium/phonon-13.3m-en) | English | CC BY-NC 4.0 |
 | Phonon 31m | [`gradium/phonon-31m-en`](https://huggingface.co/gradium/phonon-31m-en) | English | Apache 2.0 |
 | Phonon 40m | `gradium/phonon-40m-`[`en`](https://huggingface.co/gradium/phonon-40m-en), [`fr`](https://huggingface.co/gradium/phonon-40m-fr), [`de`](https://huggingface.co/gradium/phonon-40m-de), [`es`](https://huggingface.co/gradium/phonon-40m-es), [`pt`](https://huggingface.co/gradium/phonon-40m-pt), [`ar`](https://huggingface.co/gradium/phonon-40m-ar), [`nl`](https://huggingface.co/gradium/phonon-40m-nl), [`fi`](https://huggingface.co/gradium/phonon-40m-fi), [`hi`](https://huggingface.co/gradium/phonon-40m-hi), [`it`](https://huggingface.co/gradium/phonon-40m-it), [`ja`](https://huggingface.co/gradium/phonon-40m-ja), [`ko`](https://huggingface.co/gradium/phonon-40m-ko), [`no`](https://huggingface.co/gradium/phonon-40m-no), [`pl`](https://huggingface.co/gradium/phonon-40m-pl), [`sv`](https://huggingface.co/gradium/phonon-40m-sv) | English, French, German, Spanish, Portuguese, Arabic, Dutch, Finnish, Hindi, Italian, Japanese, Korean, Norwegian, Polish, Swedish: one model each | CC BY-NC 4.0 |
 | Phonon 40m multilingual | [`gradium/phonon-40m-multilingual`](https://huggingface.co/gradium/phonon-40m-multilingual) | English, French, German, Spanish, Portuguese, in one model | CC BY-NC 4.0 |
 
-Phonon 31m is public. The Phonon 40m models are gated. To use one, accept its terms on its Hugging Face page; approval is automatic. Then set `HF_TOKEN` or run `hf auth login`, and the command line, Python, the servers and Rust download it like any other model. The browser package has no token to send, so it loads only Phonon 31m from Hugging Face. To use a Phonon 40m model in a browser, download its files and serve them with your app, under the model's license.
+Phonon 31m is public. Phonon 4.5m, 6.8m and 13m and the Phonon 40m models are gated. To use one, accept its terms on its Hugging Face page; approval is automatic. Then set `HF_TOKEN` or run `hf auth login`, and the command line, Python, the servers and Rust download it like any other model. The browser package has no token to send, so it loads only Phonon 31m from Hugging Face. To use a gated model in a browser, download its files and serve them with your app, under the model's license.
 
 To use another model, pass a Hugging Face repo as `hf://OWNER/MODEL`, adding a commit as `hf://OWNER/MODEL@COMMIT_SHA` for a repeatable version, or a local checkpoint folder. Private repos also need `HF_TOKEN` or a saved HF login. Local folders require no Hub access.
 
@@ -274,8 +277,9 @@ const wav = await tts.synthWav('Hello from Phonon.'); // WAV Blob
 
 `model` picks another one: a public Hugging Face repo as
 `'hf://OWNER/MODEL@COMMIT_SHA'`, or the URLs of files you serve with your app.
-The browser cannot load gated repos, so the Phonon 40m models load only from
-files you serve.
+The browser cannot load gated repos, so the other Phonon models load only from
+files you serve. Phonon 4.5m takes no voice file: in the browser it speaks its default voice, or
+the one `conditions: { voice_name: '...' }` names, one of the values its model card lists.
 
 Use the returned `Blob` for a download link or your audio player.
 `tts.stream(text)` yields mono `Float32Array` chunks for streaming playback; the
@@ -475,7 +479,7 @@ To tell us how Phonon works for you (the model, your device, languages and ratin
 
 ### Can I convert the weights to another format?
 
-Yes, subject to the model's [license](#license). Converting to Core ML or GGUF does not change that license or remove the Phonon 40m models' restriction on commercial use. When you redistribute, keep the license and notices. For CC BY-NC 4.0, also credit Gradium, link to the license and say what you changed.
+Yes, subject to the model's [license](#license). Converting to Core ML or GGUF does not change that license or remove the CC BY-NC 4.0 models' restriction on commercial use. When you redistribute, keep the license and notices. For CC BY-NC 4.0, also credit Gradium, link to the license and say what you changed.
 
 ### Can I fine-tune Phonon?
 
@@ -483,7 +487,7 @@ You can fine-tune the released weights under their [licenses](#license), but the
 
 ### How much memory does Phonon need?
 
-On an iPhone, speaking takes about 95 MB, according to the [Swift guide](ios/PhononTTS/README.md). The other guides give no figure. The q8 weights file is 64.5 MB for Phonon 31m and 74.6 MB for each Phonon 40m model, as the [model card](https://huggingface.co/gradium/phonon-31m-en) lists.
+On an iPhone, speaking takes about 95 MB, according to the [Swift guide](ios/PhononTTS/README.md). The other guides give no figure. The q8 weights file is 11.5 MB for Phonon 4.5m, 14.6 MB for Phonon 6.8m, 22.1 MB for Phonon 13m, 64.5 MB for Phonon 31m and 74.6 MB for each Phonon 40m model, as the [model card](https://huggingface.co/gradium/phonon-31m-en) lists.
 
 ### How does it handle numbers, names and mixed-language text?
 
@@ -499,7 +503,7 @@ Not on a microcontroller: the runtime has no microcontroller build, and the smal
 
 ### Is Phonon distilled from a bigger model?
 
-Yes. The [launch post](https://gradium.ai/blog/release-phonon-open-weight) says every Phonon model is distilled from a larger Phonon teacher. The sizes differ in the number of transformer layers: 6 for Phonon 31m and 9 for Phonon 40m, both 512 wide.
+Yes. The [launch post](https://gradium.ai/blog/release-phonon-open-weight) says every Phonon model is distilled from a larger Phonon teacher. Phonon 31m and 40m differ in the number of transformer layers: 6 for Phonon 31m and 9 for Phonon 40m, both 512 wide. Phonon 4.5m, 6.8m and 13m have 6 layers, 256, 256 and 384 wide, and a smaller audio decoder; 6.8m and 13m also have a smaller flow head that makes each frame in one call. Phonon 4.5m speaks only its nine built-in voices. Native runtimes take them by name, like any other voice; the browser takes one through the `voice_name` condition.
 
 <img src="docs/readme/divider.svg" alt="" width="100%">
 
@@ -518,8 +522,8 @@ The code is **MIT OR Apache-2.0**, at your option: [MIT](LICENSE-MIT) ·
 [Apache-2.0](LICENSE-APACHE).
 
 Model weights and voices are distributed separately and have their own terms.
-Phonon 31m is under Apache 2.0, and Phonon 40m and Phonon 40m multilingual are
-under CC BY-NC 4.0. Check each model's page on Hugging Face before
+Phonon 31m is under Apache 2.0, and Phonon 4.5m, 6.8m, 13m, Phonon 40m and Phonon 40m
+multilingual are under CC BY-NC 4.0. Check each model's page on Hugging Face before
 redistribution.
 
 Pull requests need to accept the Contributor License Agreement in

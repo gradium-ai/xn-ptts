@@ -189,4 +189,4 @@ The first two rows differ because iOS lowers the CPU's clock while an app is idl
 
 The code is MIT or Apache-2.0, like the rest of the repository. The Phonon model weights are not
 part of this repository and have their own licenses: Phonon 31m is under Apache 2.0, and Phonon
-40M and Phonon 40m multilingual are under CC BY-NC 4.0. See each model's page on Hugging Face.
+4.5m, 6.8m, 13m, Phonon 40m and Phonon 40m multilingual are under CC BY-NC 4.0. See each model's page on Hugging Face.
