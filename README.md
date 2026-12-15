@@ -278,7 +278,8 @@ const wav = await tts.synthWav('Hello from Phonon.'); // WAV Blob
 `model` picks another one: a public Hugging Face repo as
 `'hf://OWNER/MODEL@COMMIT_SHA'`, or the URLs of files you serve with your app.
 The browser cannot load gated repos, so the other Phonon models load only from
-files you serve. WebGPU runs Phonon 31m and 40m; Phonon 7m and 14m run on the CPU. Phonon 5m does not run in the browser yet.
+files you serve. Phonon 5m takes no voice file: in the browser, choose its voice with
+`conditions: { voice_name: '...' }`, one of the values its model card lists.
 
 Use the returned `Blob` for a download link or your audio player.
 `tts.stream(text)` yields mono `Float32Array` chunks for streaming playback; the
@@ -502,7 +503,7 @@ Not on a microcontroller: the runtime has no microcontroller build, and the smal
 
 ### Is Phonon distilled from a bigger model?
 
-Yes. The [launch post](https://gradium.ai/blog/release-phonon-open-weight) says every Phonon model is distilled from a larger Phonon teacher. Phonon 31m and 40m differ in the number of transformer layers: 6 for Phonon 31m and 9 for Phonon 40m, both 512 wide. Phonon 5m, 7m and 14m have 6 layers, 256, 256 and 384 wide, and a smaller audio decoder; 7m and 14m also have a smaller flow head that makes each frame in one call. Phonon 5m speaks only its nine built-in voices, chosen with the `voice_name` condition, and for now runs only from the command line and Python.
+Yes. The [launch post](https://gradium.ai/blog/release-phonon-open-weight) says every Phonon model is distilled from a larger Phonon teacher. Phonon 31m and 40m differ in the number of transformer layers: 6 for Phonon 31m and 9 for Phonon 40m, both 512 wide. Phonon 5m, 7m and 14m have 6 layers, 256, 256 and 384 wide, and a smaller audio decoder; 7m and 14m also have a smaller flow head that makes each frame in one call. Phonon 5m speaks only its nine built-in voices. Native runtimes take them by name, like any other voice; the browser takes one through the `voice_name` condition.
 
 <img src="docs/readme/divider.svg" alt="" width="100%">
 
