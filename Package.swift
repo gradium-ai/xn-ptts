@@ -15,8 +15,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "PhononCore",
-            url: "https://github.com/gradium-ai/xn-ptts/releases/download/v0.8.5/PhononCore.xcframework.zip",
-            checksum: "9a6ef5f2f6d14ecd8d0594aeae54b5bd17bde023c8e7e404425ecff20262c8f4"
+            url: "https://github.com/gradium-ai/xn-ptts/releases/download/v0.9.0/PhononCore.xcframework.zip",
+            checksum: "fb1ef764b37834eac8b399176d7e4e51448a79057b9ced52b76ed9fda71118ab"
         ),
         .target(
             name: "PhononTTS",
