@@ -278,8 +278,8 @@ const wav = await tts.synthWav('Hello from Phonon.'); // WAV Blob
 `model` picks another one: a public Hugging Face repo as
 `'hf://OWNER/MODEL@COMMIT_SHA'`, or the URLs of files you serve with your app.
 The browser cannot load gated repos, so the other Phonon models load only from
-files you serve. Phonon 5m takes no voice file: in the browser, choose its voice with
-`conditions: { voice_name: '...' }`, one of the values its model card lists.
+files you serve. Phonon 5m takes no voice file: in the browser it speaks its default voice, or
+the one `conditions: { voice_name: '...' }` names, one of the values its model card lists.
 
 Use the returned `Blob` for a download link or your audio player.
 `tts.stream(text)` yields mono `Float32Array` chunks for streaming playback; the
