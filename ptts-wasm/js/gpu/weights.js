@@ -201,9 +201,33 @@ export function buildWeights(g, cfg) {
     bos: T('flow_lm.bos_emb'),
     inLinear: T('flow_lm.input_linear.weight'),
     // The text table, row = token id: a prompt's text rows are looked up on the host.
-    embed: T('flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight'),
+    embed: textTable(g, fl.d_model),
   };
   return { layers, flow, top, codec, host, blob: b };
+}
+
+/**
+ * The text table, `[rows][d_model]`. A table narrower than the model (`lut_dim`) is projected
+ * once here, as `LUTConditioner::load` does, so a prompt's rows are still a lookup.
+ */
+export function textTable(g, D) {
+  const p = 'flow_lm.condition_provider.conditioners.transcript_in_segment';
+  const embed = tensorF32(g, `${p}.embed.weight`);
+  if (!g.tensors.has(`${p}.output_proj.weight`)) return embed;
+  const w = tensorF32(g, `${p}.output_proj.weight`);
+  const L = w.length / D;
+  if (!Number.isInteger(L) || embed.length % L !== 0) throw new Error(`${p}: an output projection of ${w.length} values does not map rows of ${embed.length} to ${D}`);
+  const bias = g.tensors.has(`${p}.output_proj.bias`) ? tensorF32(g, `${p}.output_proj.bias`) : new Float32Array(D);
+  const rows = embed.length / L;
+  const out = new Float32Array(rows * D);
+  for (let r = 0; r < rows; r++) {
+    for (let n = 0; n < D; n++) {
+      let a = bias[n];
+      for (let k = 0; k < L; k++) a += w[n * L + k] * embed[r * L + k];
+      out[r * D + n] = a;
+    }
+  }
+  return out;
 }
 
 /**
@@ -251,8 +275,13 @@ function buildCodec(g, b, cfg) {
     });
   }
   const d = 'mimi.decoder.model';
+  // A decoder transformer narrower than the latents takes them through a projection first.
+  const inProj = 'mimi.decoder_transformer.input_proj';
   return {
     quant: b.f16(T('mimi.quantizer.output_proj.weight')),
+    inProj: m.transformer_d_model !== m.dimension
+      ? { ...b.f16(T(`${inProj}.weight`)), bo: g.tensors.has(`${inProj}.bias`) ? b.f32(T(`${inProj}.bias`)) : null }
+      : null,
     up: b.f32(T('mimi.upsample.convtr.convtr.weight')),
     embStd: b.f32(T('flow_lm.emb_std')), embMean: b.f32(T('flow_lm.emb_mean')),
     layers,

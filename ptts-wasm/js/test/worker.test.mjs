@@ -197,6 +197,22 @@ test("a voice that fails to preload is the caller's error, and starts no fallbac
   }
 });
 
+test('a request naming no voice speaks with no voice prompt, on either device', async () => {
+  // A checkpoint whose voice is a condition (`voice_name`) comes with no voice files.
+  const model = { ...MODEL, voices: {} };
+  for (const [device, call] of [[undefined, 'Model.start_generation null'], ['webgpu', 'GpuEngine.speakChunk null']]) {
+    globalThis.phononFake.log = [];
+    const worker = await startWorker();
+    const options = { lang: 'en', quant: 'q8', model, preload: [], cache: true, conditions: ['voice_name=x'], device };
+    await worker.send({ type: 'init', options });
+    const stats = await worker.send({ type: 'generate', text: 'hi', voice: undefined, temperature: 0.3, seed: 1n });
+    assert.equal(stats.frames, 1);
+    assert.ok(log().includes(call), log().join(', '));
+    // A name that is not there is still an error.
+    await assert.rejects(worker.send({ type: 'generate', text: 'hi', voice: 'nope', temperature: 0.3, seed: 1n }), /unknown voice 'nope'/);
+  }
+});
+
 test('webgpu with no adapter is an error; auto takes the CPU', async () => {
   globalThis.phononFake.adapter = null;
   await assert.rejects(init({ device: 'webgpu' }), /this browser offers no WebGPU adapter/);

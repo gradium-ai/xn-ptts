@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chooseReductions, seed32, unsupportedConfig, unsupportedWeights } from '../gpu/support.js';
 import { GGML, parseGguf, safetensorsOf, tensorBytes } from '../gpu/gguf.js';
-import { fromHalf, tensorF32, toHalf } from '../gpu/weights.js';
+import { fromHalf, tensorF32, textTable, toHalf } from '../gpu/weights.js';
 import * as K from '../gpu/kernels.js';
 import { FADE_IN, fadeIn } from '../gpu/codec.js';
 import { settleDevice } from '../device.js';
@@ -46,6 +46,30 @@ test('the published Phonon checkpoints run on WebGPU', () => {
   }
 });
 
+/** The small Mimi decoder: a 128-wide, 12-layer transformer behind an input projection, and a
+ *  SEANet of 32 filters with a first kernel of 3. */
+const smallMimi = (c) => Object.assign(c.mimi, {
+  n_filters: 32, kernel_size: 3, transformer_d_model: 128, transformer_num_heads: 2, transformer_num_layers: 12,
+  transformer_dim_feedforward: 384, decoder_dimension: 128,
+});
+
+test('the small Mimi decoder and a low-rank text table run on WebGPU', () => {
+  // The 7m and 14m: drifting heads over 256- and 384-wide LMs.
+  for (const d of [256, 384]) {
+    const c = with_((c) => {
+      Object.assign(c.flow_lm, { d_model: d, num_heads: d / 64, dim_feedforward: 4 * d, lut_dim: d, flow_dim: 192, flow_depth: 4, flow_type: 'drifting' });
+      smallMimi(c);
+    });
+    assert.equal(unsupportedConfig(c), null, `d_model ${d}`);
+  }
+  // The 5m: an LSD head, a feed-forward of 480 and a 64-wide text table.
+  const c = with_((c) => {
+    Object.assign(c.flow_lm, { d_model: 256, num_heads: 4, dim_feedforward: 480, lut_dim: 64, flow_dim: 192, flow_depth: 4 });
+    smallMimi(c);
+  });
+  assert.equal(unsupportedConfig(c), null);
+});
+
 test('configs the kernels do not cover are refused, naming what is missing', () => {
   const cases = [
     [(c) => { c.lsd_decode_steps = 2; }, /lsd_decode_steps 2/],
@@ -62,13 +86,20 @@ test('configs the kernels do not cover are refused, naming what is missing', () 
     [(c) => { c.flow_lm.z_dim = 32; }, /z_proj/],
     [(c) => { c.flow_lm.attn_dim = 256; }, /attn_dim 256/],
     [(c) => { c.flow_lm.d_model = 768; }, /width of 768|width 768/],
-    [(c) => { c.flow_lm.lut_dim = 128; }, /low-rank text table/],
+    [(c) => { c.flow_lm.lut_dim = 0; }, /text table of width 0/],
     [(c) => { c.prefix_sinks = [['speaker_wavs', {}]]; }, /prefix sinks/],
     [(c) => { c.audio_delay = 2; }, /audio delay/],
     [(c) => { c.voices = [{ name: 'a' }]; }, /baked-in voices/],
-    [(c) => { c.mimi.decoder_dimension = 256; }, /Mimi decoder of width 256/],
+    [(c) => { c.mimi.decoder_dimension = 256; }, /Mimi decoder of width 256 behind a 512-wide transformer/],
+    [(c) => { smallMimi(c); c.mimi.decoder_dimension = 512; }, /Mimi decoder of width 512 behind a 128-wide transformer/],
     [(c) => { c.mimi.ratios = [8, 6, 5, 4]; }, /Mimi ratios/],
-    [(c) => { c.mimi.transformer_num_layers = 8; }, /transformer_num_layers 8/],
+    [(c) => { c.mimi.transformer_d_model = 192; }, /Mimi transformer of width 192/],
+    [(c) => { smallMimi(c); c.mimi.transformer_num_heads = 4; }, /4 attention heads of a 128-wide Mimi transformer/],
+    [(c) => { smallMimi(c); c.mimi.transformer_dim_feedforward = 400; }, /Mimi feed-forward width of 400/],
+    [(c) => { c.mimi.n_filters = 48; }, /SEANet of 48 filters/],
+    [(c) => { c.mimi.kernel_size = 5; }, /SEANet first kernel of 5/],
+    [(c) => { c.mimi.residual_kernel_size = 5; }, /residual_kernel_size 5/],
+    [(c) => { c.mimi.transformer_context = 500; }, /transformer_context 500/],
   ];
   for (const [patch, re] of cases) {
     const why = unsupportedConfig(with_(patch));
@@ -189,6 +220,21 @@ test('safetensorsOf hands Rust only the tensors asked for, with row-major shapes
   assert.equal(st.length, 8 + n + 12);
 });
 
+test('a low-rank text table is projected to the model width once, on the host', () => {
+  const p = 'flow_lm.condition_provider.conditioners.transcript_in_segment';
+  // 3 rows of 2, projected to 4 by W [4][2] (no bias, as the checkpoints have it).
+  const embed = [1, 2, 3, 4, -1, 0.5];
+  const w = [1, 0, 0, 1, 1, 1, 2, -1];
+  const g = parseGguf(gguf([
+    [`${p}.embed.weight`, [2, 3], GGML.BF16, bf16(embed)],
+    [`${p}.output_proj.weight`, [2, 4], GGML.BF16, bf16(w)],
+  ]));
+  assert.deepEqual([...textTable(g, 4)], [1, 2, 3, 0, 3, 4, 7, 2, -1, 0.5, -0.5, -2.5]);
+  // A table as wide as the model is used as it is.
+  const full = parseGguf(gguf([[`${p}.embed.weight`, [2, 3], GGML.BF16, bf16(embed)]]));
+  assert.deepEqual([...textTable(full, 2)], embed);
+});
+
 test('f16 conversion rounds to nearest and keeps bf16 values exact', () => {
   for (const v of [0, 1, -1, 0.5, 65504, -2.5, 1e-5, 6.1e-5, 3.14159]) {
     const back = fromHalf(toHalf(v));
@@ -224,6 +270,8 @@ test('every kernel generates for both reduction styles', () => {
       K.layerNorm({ sg, D: 256 }),
       K.promptAttention({ sg }),
       K.ringAttention({ sg }),
+      K.ringAttention({ sg, D: 128 }),
+      K.layerNorm({ sg, gate: true, D: 128 }),
     ];
     for (const s of shaders) {
       assert.equal(s.includes('enable subgroups;'), sg);
@@ -237,7 +285,10 @@ test('every kernel generates for both reduction styles', () => {
     K.gemm({ K: 32, N: 64, tile: '32x32', eluY: true, bias: true, res: 'add', gate: true }),
     K.gemm({ K: 1024, N: 256, tile: '64x64', phases: 6, eluA: true, bias: true, gate: true }),
     K.gemm({ K: 192, N: 1, tile: 'thin', bias: true, gate: true }),
-    K.inproj(), K.inproj({ F: 192 }), K.codecIn(), K.ringRope(), K.promptRope(), K.promptRope({ D: 384 }), K.promptAdvance(),
+    // The small Mimi decoder: its input projection, and a 1x1 convolution from 16 channels.
+    K.gemm({ K: 512, N: 128, tile: '32x32', gate: true }),
+    K.gemm({ K: 16, N: 32, tile: '32x32', eluY: true, bias: true, res: 'add', gate: true }),
+    K.inproj(), K.inproj({ F: 192 }), K.codecIn(), K.ringRope(), K.ringRope({ D: 128 }), K.promptRope(), K.promptRope({ D: 384 }), K.promptAdvance(),
   ]) {
     assert.ok(!s.includes('subgroup'));
     // No language extension is required: the int8 unpack uses shifts unless dp4a is opted into.
@@ -247,6 +298,12 @@ test('every kernel generates for both reduction styles', () => {
   assert.ok(K.gemv({ sg: true, dp4a: true, K: 512, N: 1536, wmode: 'q8' }).includes('unpack4xI8('));
   assert.ok(K.gemm({ K: 512, N: 1536, wmode: 'q8', dp4a: true, tile: '32x32' }).includes('unpack4xI8('));
   assert.throws(() => K.gemv({ sg: true, K: 48, N: 8, wmode: 'q8' }), /whole number/);
+  // f16 rows need whole pairs of 16-byte words, q8 rows whole scale groups.
+  assert.throws(() => K.gemm({ K: 8, N: 32, tile: '32x32' }), /K = 8 is not a multiple of 16/);
+  assert.throws(() => K.gemm({ K: 16, N: 32, wmode: 'q8', tile: '32x32' }), /K = 16 is not a multiple of 32/);
+  // Mimi's RoPE runs one invocation per pair of a row; the 512-wide one is unchanged.
+  assert.match(K.ringRope({ D: 128 }), /@workgroup_size\(64\)/);
+  assert.equal(K.ringRope({ D: 512 }), K.ringRope());
 });
 
 test('each chunk fades in over its first 20 ms, in any number of pieces, and no further', () => {

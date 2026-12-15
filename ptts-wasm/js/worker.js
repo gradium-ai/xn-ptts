@@ -282,8 +282,13 @@ async function download(url, onProgress) {
   return { bytes, keep };
 }
 
-/** The index of voice `name`, fetching and registering it on first use. */
+/**
+ * The index of voice `name`, fetching and registering it on first use. With no name (a model
+ * without voices, and none added) it is null: the text is spoken with no voice prompt, as a
+ * checkpoint whose voice is a condition, such as `voice_name`, needs.
+ */
 function voiceIndex(name, onProgress) {
+  if (name === undefined || name === null) return Promise.resolve(null);
   let entry = voices.get(name);
   if (entry === undefined) {
     const url = settings.model.voices[name];

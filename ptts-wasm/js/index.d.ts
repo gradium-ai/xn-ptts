@@ -15,8 +15,9 @@ export interface ModelSpec {
   /** Required URL of this checkpoint's `config.json`. */
   config: string | URL;
   /**
-   * Voice name to voice `.safetensors` file. Fetched on first use. A model without any can
-   * still be loaded, but every request then needs a voice added with `addVoice` first.
+   * Voice name to voice `.safetensors` file. Fetched on first use. A model without any speaks
+   * with no voice prompt until a voice is added with `addVoice` and named: how a checkpoint
+   * whose voice is a condition (`conditions: { voice_name: ... }`) speaks.
    */
   voices?: Record<string, string | URL>;
   /** Voice used when a request names none. Defaults to the first of `voices`. */
@@ -98,7 +99,10 @@ export interface LoadOptions {
 }
 
 export interface SpeechOptions {
-  /** A name from {@link PhononTTS.voices}. Default: the model's default voice. */
+  /**
+   * A name from {@link PhononTTS.voices}. Default: the model's default voice, or no voice
+   * prompt for a model without voices.
+   */
   voice?: string;
   /** Sampling temperature. Default `0.3`. */
   temperature?: number;

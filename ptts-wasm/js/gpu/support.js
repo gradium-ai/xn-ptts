@@ -3,16 +3,17 @@
 //
 // The kernels are written for the Phonon checkpoints Gradium publishes: a flow LM 256, 384
 // or 512 wide (heads of 64 channels) of any depth, with an LSD flow head taking one step or a
-// drifting one, a flow net up to 512 wide of any depth, and the 24 kHz Mimi decoder they share.
-// A config outside that is refused with the first reason found, and the CPU path, which runs
-// every config, takes it instead.
+// drifting one, a flow net up to 512 wide of any depth, a text table of any width (a narrower
+// one is projected on the host), and the 24 kHz Mimi decoder, in its original shape or a
+// smaller one (a narrower decoder transformer behind an input projection, and a narrower
+// SEANet). A config outside that is refused with the first reason found, and the CPU path,
+// which runs every config, takes it instead.
 
-/** The `mimi` config every supported checkpoint has (`decoder_dimension` must be absent). */
+/** The `mimi` config every supported checkpoint shares. */
 const MIMI = {
   sample_rate: 24000, frame_rate: 12.5, dimension: 512, quantizer_dimension: 32, quantizer_output_dimension: 512,
-  n_filters: 64, n_residual_layers: 1, kernel_size: 7, last_kernel_size: 3, residual_kernel_size: 3,
-  dilation_base: 2, compress: 2, transformer_d_model: 512, transformer_num_heads: 8, transformer_num_layers: 2,
-  transformer_context: 250, transformer_max_period: 10000, transformer_dim_feedforward: 2048,
+  n_residual_layers: 1, last_kernel_size: 3, residual_kernel_size: 3, dilation_base: 2, compress: 2,
+  transformer_context: 250, transformer_max_period: 10000,
 };
 
 /**
@@ -41,16 +42,23 @@ export function unsupportedConfig(config) {
     [!(fl.dim_feedforward > 0 && fl.dim_feedforward % 32 === 0), `a feed-forward width of ${fl.dim_feedforward} (multiples of 32 are written)`],
     [!(fl.flow_dim > 0 && fl.flow_dim % 32 === 0 && fl.flow_dim <= 512), `a flow net of width ${fl.flow_dim} (multiples of 32 up to 512 are written)`],
     [fl.ldim !== 32, `${fl.ldim}-wide latents (32 are written)`],
-    [fl.lut_dim !== fl.d_model, `a low-rank text table (lut_dim ${fl.lut_dim})`],
+    [!(fl.lut_dim > 0), `a text table of width ${fl.lut_dim}`],
     [fl.max_period !== 10000, `a RoPE period of ${fl.max_period} (10000 is written)`],
     [!(fl.num_layers >= 1), `${fl.num_layers} flow-LM layers`],
     [!(fl.flow_depth >= 1), `a flow net of depth ${fl.flow_depth}`],
     [(config.prefix_sinks?.length ?? 0) > 0, 'prefix sinks'],
     [(config.audio_delay ?? 0) !== 0, `an audio delay of ${config.audio_delay} frames`],
     [(config.voices?.length ?? 0) > 0, 'baked-in voices'],
-    [m.decoder_dimension !== undefined && m.decoder_dimension !== m.dimension, `a Mimi decoder of width ${m.decoder_dimension}`],
     [JSON.stringify(m.ratios) !== '[6,5,4]', `Mimi ratios ${JSON.stringify(m.ratios)} ([6, 5, 4] are written)`],
     [!(m.transformer_layer_scale > 0), 'a Mimi transformer without layer scale'],
+    [![128, 256, 384, 512].includes(m.transformer_d_model), `a Mimi transformer of width ${m.transformer_d_model} (128, 256, 384 and 512 are written)`],
+    [m.transformer_num_heads * 64 !== m.transformer_d_model, `${m.transformer_num_heads} attention heads of a ${m.transformer_d_model}-wide Mimi transformer (heads of 64 channels are written)`],
+    // A decoder transformer as wide as the SEANet it feeds: no output projection.
+    [(m.decoder_dimension ?? m.dimension) !== m.transformer_d_model, `a Mimi decoder of width ${m.decoder_dimension ?? m.dimension} behind a ${m.transformer_d_model}-wide transformer`],
+    [!(m.transformer_num_layers >= 1), `${m.transformer_num_layers} Mimi transformer layers`],
+    [!(m.transformer_dim_feedforward > 0 && m.transformer_dim_feedforward % 32 === 0), `a Mimi feed-forward width of ${m.transformer_dim_feedforward} (multiples of 32 are written)`],
+    [!(m.n_filters > 0 && m.n_filters % 32 === 0 && m.n_filters <= 64), `a SEANet of ${m.n_filters} filters (32 and 64 are written)`],
+    [m.kernel_size !== 3 && m.kernel_size !== 7, `a SEANet first kernel of ${m.kernel_size} (3 and 7 are written)`],
   ];
   for (const [bad, what] of checks) if (bad) return `the WebGPU engine does not run ${what}`;
   for (const [k, v] of Object.entries(MIMI)) {

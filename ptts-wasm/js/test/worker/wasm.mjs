@@ -49,6 +49,20 @@ export class Model extends Meta {
     return this.voiceCount++;
   }
   async flush() {}
+  /** One chunk of one silent frame. */
+  start_generation(voice) {
+    fake().log.push(`Model.start_generation ${voice}`);
+    this.left = [[new Float32Array(1920)]];
+    return 1;
+  }
+  next_chunk() {
+    this.frames = this.left.shift();
+    return this.frames ? 1 : undefined;
+  }
+  async generation_step() {
+    return this.frames.shift();
+  }
+  stop_generation() {}
 }
 
 export class Preparer extends Meta {
@@ -60,6 +74,9 @@ export class Preparer extends Meta {
   }
   conditions() {
     return [0, 0];
+  }
+  plan() {
+    return [{ tokens: new Uint32Array(1), framesAfterEos: 1, frameBudget: 10 }];
   }
   voice(bytes) {
     if (bytesOf(bytes) === 'bad') throw new Error('bad voice file');
