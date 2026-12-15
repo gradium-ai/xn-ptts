@@ -137,8 +137,12 @@ impl Checkpoint {
         Ok(())
     }
 
-    /// Register checkpoint voices, warning if an optional voice is unreadable.
+    /// Register checkpoint voices, warning if an optional voice is unreadable. A checkpoint that
+    /// speaks only its built-in voices takes none, and any voice file beside it is left alone.
     pub fn register_voices(&self, synth: &mut Synth) {
+        if self.config.closed_voices() {
+            return;
+        }
         for (name, path) in &self.voices {
             if let Err(e) = synth.add_voice_file(name, path) {
                 tracing::warn!(voice = %name, error = %e, "skipping voice embedding");
@@ -174,7 +178,9 @@ pub fn legacy_source(config: &str, revision: Option<&str>) -> Result<String> {
     Ok(hub.to_string())
 }
 
-/// Read the checkpoint's config with consistent error classes and context.
+/// Read the checkpoint's config with consistent error classes and context. A checkpoint whose
+/// voices are values of a conditioner gets them as its `voices`, see
+/// [`TTSConfig::with_table_voices`].
 pub fn read_config(path: impl AsRef<Path>) -> Result<TTSConfig> {
     let path = path.as_ref();
     let text = std::fs::read_to_string(path).map_err(|e| match e.kind() {
@@ -183,8 +189,9 @@ pub fn read_config(path: impl AsRef<Path>) -> Result<TTSConfig> {
         }
         _ => Error::Io(e),
     })?;
-    serde_json::from_str(&text)
-        .map_err(|e| Error::InvalidData(format!("cannot parse config {path:?}: {e}")))
+    let config: TTSConfig = serde_json::from_str(&text)
+        .map_err(|e| Error::InvalidData(format!("cannot parse config {path:?}: {e}")))?;
+    Ok(config.with_table_voices())
 }
 
 pub(crate) fn validate_relative_path(path: &str) -> Result<()> {

@@ -38,13 +38,21 @@ pub struct SpeakerMimiConfig {
     pub mimi: MimiConfig,
 }
 
+/// A voice built into a checkpoint: the values of the conditioners it is spoken with and, when
+/// the checkpoint takes a voice prompt, the weights tensor holding its prompt.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VoiceConfig {
     pub name: String,
     #[serde(default)]
     pub conditions: HashMap<String, String>,
-    pub prefix: String,
+    /// The voice prompt's tensor. `None` for a voice with no prompt, see
+    /// [`TTSConfig::table_voices`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
+
+/// The conditioner whose values name the voices of a checkpoint that takes no voice prompt.
+pub const VOICE_CONDITIONER: &str = "voice_name";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TTSConfig {
@@ -107,6 +115,59 @@ impl TTSConfig {
             Some(s) => &s.mimi,
             None => &self.mimi,
         }
+    }
+
+    /// Whether the checkpoint is prompted with a voice (`speaker_wavs`). A config whose fuser
+    /// does not say what goes in front of the frames is taken to be, as every older one is.
+    pub fn takes_voice_prompt(&self) -> bool {
+        match self.fuser.as_ref().and_then(|f| f.prepend.as_ref()) {
+            Some(prepend) => prepend.iter().any(|p| p == "speaker_wavs"),
+            None => true,
+        }
+    }
+
+    /// The voices of a checkpoint that takes no voice prompt but is conditioned on a
+    /// [`VOICE_CONDITIONER`] table: one for each of the table's values, named by the value, with
+    /// no prompt. The default voice comes first: the table's `default_value` when it is one of
+    /// its values, else the first value listed. Empty for any other checkpoint.
+    pub fn table_voices(&self) -> Vec<VoiceConfig> {
+        if self.takes_voice_prompt() {
+            return vec![];
+        }
+        let lut = self.conditioners.iter().find_map(|c| match c {
+            ConditionerConfig::Lut { name, lut } if name == VOICE_CONDITIONER => Some(lut),
+            _ => None,
+        });
+        let Some(lut) = lut else { return vec![] };
+        let mut values = lut.possible_values.clone().unwrap_or_default();
+        let default = lut.default_value.as_ref().and_then(|d| values.iter().position(|v| v == d));
+        if let Some(i) = default {
+            let value = values.remove(i);
+            values.insert(0, value);
+        }
+        values
+            .into_iter()
+            .map(|value| VoiceConfig {
+                name: value.clone(),
+                conditions: HashMap::from([(VOICE_CONDITIONER.to_string(), value)]),
+                prefix: None,
+            })
+            .collect()
+    }
+
+    /// The config with [`Self::table_voices`] as its `voices`, when it lists none of its own.
+    /// [`crate::checkpoint::read_config`] and [`crate::synth::SynthBuilder::new`] apply it.
+    pub fn with_table_voices(mut self) -> Self {
+        if self.voices.is_empty() {
+            self.voices = self.table_voices();
+        }
+        self
+    }
+
+    /// Whether the checkpoint speaks only the voices its config lists, each with its own
+    /// conditioning, and takes no voice file.
+    pub fn closed_voices(&self) -> bool {
+        self.voices.iter().any(|v| !v.conditions.is_empty())
     }
 
     /// Returns the weight-name prefix used to load the speaker encoder.
@@ -816,6 +877,48 @@ mod tests {
             serde_json::from_value::<FlowType>(json!("drifting")).unwrap(),
             FlowType::Drifting
         );
+    }
+
+    #[test]
+    fn a_voice_table_without_a_voice_prompt_gives_the_voices() {
+        use serde_json::json;
+        let mut json = serde_json::to_value(crate::test_config()).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.insert(
+            "conditioners".into(),
+            serde_json::json!([{"type": "lut", "name": "voice_name", "lut": {
+                "n_bins": 3, "dim": 8, "tokenizer": "noop", "default_value": "",
+                "possible_values": ["a.x", "b.x", "c.x"],
+            }}]),
+        );
+        let fuser = |prepend: serde_json::Value| json!({"sum": ["voice_name"], "prepend": prepend});
+        let with = |json: &serde_json::Value, key: &str, value: serde_json::Value| {
+            let mut json = json.clone();
+            json[key] = value;
+            serde_json::from_value::<TTSConfig>(json).unwrap().with_table_voices()
+        };
+        let names = |cfg: &TTSConfig| cfg.voices.iter().map(|v| v.name.clone()).collect::<Vec<_>>();
+
+        // A voice prompt, or a fuser that does not say, takes voice files as before.
+        let prompted =
+            with(&json, "fuser", fuser(json!(["transcript_in_segment", "speaker_wavs"])));
+        assert!(prompted.voices.is_empty() && !prompted.closed_voices());
+        assert!(with(&json, "fuser", json!({"sum": ["voice_name"]})).voices.is_empty());
+
+        let cfg = with(&json, "fuser", fuser(json!(["transcript_in_segment"])));
+        assert_eq!(names(&cfg), ["a.x", "b.x", "c.x"], "an empty default is the first value");
+        assert!(cfg.closed_voices());
+        assert_eq!(cfg.voices[1].conditions["voice_name"], "b.x");
+        assert!(cfg.voices.iter().all(|v| v.prefix.is_none()));
+
+        json["fuser"] = fuser(json!(["transcript_in_segment"]));
+        json["conditioners"][0]["lut"]["default_value"] = json!("c.x");
+        let cfg = serde_json::from_value::<TTSConfig>(json.clone()).unwrap().with_table_voices();
+        assert_eq!(names(&cfg), ["c.x", "a.x", "b.x"], "a default it lists comes first");
+        // A config that lists its voices keeps them.
+        let listed = with(&json, "voices", json!([{"name": "v", "prefix": "voices.0"}]));
+        assert_eq!(names(&listed), ["v"]);
+        assert_eq!(listed.voices[0].prefix.as_deref(), Some("voices.0"));
     }
 
     #[test]

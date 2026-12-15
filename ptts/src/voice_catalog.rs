@@ -100,7 +100,8 @@ impl VoiceCatalog {
     }
 
     /// The voice name to pass to `synth` for `query`. A voice `synth` already has wins,
-    /// matched as [`Self::find`] matches; otherwise the catalog voice `query` names is
+    /// matched as [`Self::find`] matches; then a voice built into the checkpoint that is the
+    /// catalog voice `query` names (see [`built_in`]); otherwise that catalog voice is
     /// downloaded and registered under its name. A name neither knows comes back unchanged, for
     /// `synth` to report with the voices it has. If the catalog cannot be read, the error names
     /// the voice and the ones `synth` has.
@@ -122,12 +123,38 @@ impl VoiceCatalog {
             ))
         })?;
         let Some(voice) = found else { return Ok(query.to_string()) };
+        if let Some(name) = built_in(voice, &known) {
+            return Ok(name.clone());
+        }
         if !known.contains(&voice.name) {
             let path = self.fetch(voice)?;
             synth.add_voice_file(&voice.name, &path)?;
         }
         Ok(voice.name.clone())
     }
+
+    /// The catalog's entry for each of `known`, a checkpoint's voices, that is built into it
+    /// (see [`built_in`]), with that voice, for a frontend to register the catalog's names as
+    /// aliases. Reads the catalog, but downloads no voice.
+    pub fn built_in_names(&self, known: &[String]) -> Result<Vec<(CatalogVoice, String)>> {
+        let mut names = vec![];
+        for voice in self.voices()? {
+            if let Some(name) = built_in(voice, known)
+                && !known.contains(&voice.name)
+            {
+                names.push((voice.clone(), name.clone()));
+            }
+        }
+        Ok(names)
+    }
+}
+
+/// The voice of `known` that is `voice` built into a checkpoint: the one named after its
+/// `voice_id` and a dot, as a checkpoint names the values of its voice table
+/// (`<voice_id>.<encoder>`, see [`crate::tts_model::TTSConfig::table_voices`]).
+pub fn built_in<'a>(voice: &CatalogVoice, known: &'a [String]) -> Option<&'a String> {
+    let id = voice.voice_id.as_deref().filter(|id| !id.is_empty())?;
+    known.iter().find(|k| k.strip_prefix(id).is_some_and(|rest| rest.starts_with('.')))
 }
 
 fn parse(path: &Path) -> Result<Vec<CatalogVoice>> {
@@ -215,6 +242,18 @@ mod tests {
         let (catalog, _) = catalog(CATALOG);
         assert_eq!(catalog.find("b2").unwrap().unwrap().name, "Kauã");
         assert_eq!(catalog.find("B2").unwrap(), None);
+    }
+
+    #[test]
+    fn built_in_voices_are_found_by_their_voice_id() {
+        let (catalog, _) = catalog(CATALOG);
+        let known = ["a1.enc@1".to_string(), "b2x.enc@1".to_string(), "c3".to_string()];
+        let zoey = catalog.find("zoey").unwrap().unwrap();
+        assert_eq!(built_in(zoey, &known).map(String::as_str), Some("a1.enc@1"));
+        // `b2x` is not `b2` followed by a dot, and a voice with no id matches nothing.
+        let names = catalog.built_in_names(&known).unwrap();
+        let names: Vec<_> = names.iter().map(|(v, k)| (v.name.as_str(), k.as_str())).collect();
+        assert_eq!(names, [("Zoey", "a1.enc@1")]);
     }
 
     #[test]

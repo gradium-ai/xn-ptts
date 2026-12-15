@@ -15,6 +15,10 @@ impl Weights {
         let st = SafeTensors::deserialize(&buf).map_err(|e| format!("safetensors: {e}"))?;
         let mut tensors = HashMap::new();
         for (name, view) in st.tensors() {
+            // Integers are training bookkeeping, such as a step count, never weights.
+            if matches!(view.dtype(), safetensors::Dtype::I64 | safetensors::Dtype::I32) {
+                continue;
+            }
             let shape = view.shape().to_vec();
             let raw = view.data();
             let data: Vec<f32> = match view.dtype() {
