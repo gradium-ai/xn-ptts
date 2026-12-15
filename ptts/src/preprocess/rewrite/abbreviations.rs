@@ -1,6 +1,31 @@
 use super::split_suffix;
 use crate::preprocess::Lang;
 
+// Include forms capitalized by prepare_text_prompt at the start of the input.
+const EN_NON_TERMINAL: &[&str] =
+    &["Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Rev.", "vs.", "Vs.", "e.g.", "E.g.", "i.e.", "I.e."];
+
+/// The length in bytes of the longest abbreviation [`continues_sentence`] knows in `lang`.
+pub(crate) fn longest(lang: Lang) -> usize {
+    match lang {
+        Lang::En => EN_NON_TERMINAL.iter().map(|s| s.len()).max().unwrap_or_default(),
+        _ => 0,
+    }
+}
+
+/// Whether the period that ends `word`, an abbreviation in `lang`, is not the end of a sentence,
+/// given the text `after` it. This holds whatever rewrite rules are on: sentence splitting is
+/// not a rewrite.
+pub(crate) fn continues_sentence(lang: Lang, word: &str, after: &str) -> bool {
+    match (lang, word) {
+        (Lang::En, "a.m." | "A.m." | "p.m." | "P.m.") => {
+            after.trim_start().starts_with(char::is_lowercase)
+        }
+        (Lang::En, _) => EN_NON_TERMINAL.contains(&word),
+        _ => false,
+    }
+}
+
 const EN: &[(&str, &str)] = &[
     ("Lt", "Lieutenant"),
     ("Lt.", "Lieutenant"),
@@ -205,6 +230,17 @@ pub(super) fn ranks(words: &[&str], lang: Lang) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periods_after_abbreviations() {
+        for word in ["Dr.", "e.g.", "vs.", "a.m.", "p.m."] {
+            assert!(continues_sentence(Lang::En, word, " and"), "{word}");
+        }
+        assert!(continues_sentence(Lang::En, "Dr.", " Miller"));
+        assert!(!continues_sentence(Lang::En, "MDr.", " She"));
+        assert!(!continues_sentence(Lang::En, "p.m.", " We"));
+        assert!(!continues_sentence(Lang::Fr, "Dr.", " Miller"));
+    }
 
     #[test]
     fn abbreviations_are_expanded() {

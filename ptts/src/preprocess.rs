@@ -907,6 +907,18 @@ impl Normalize {
         }
     }
 
+    /// The length in bytes of the longest abbreviation that does not end a sentence in this
+    /// policy's language: none when off.
+    pub(crate) fn longest_abbreviation(self) -> usize {
+        self.lang.map_or(0, rewrite::longest_abbreviation)
+    }
+
+    /// Whether the period that ends `word` is an abbreviation's in this policy's language rather
+    /// than the end of a sentence, given the text `after` it. Never when off.
+    pub(crate) fn abbreviation_continues_sentence(self, word: &str, after: &str) -> bool {
+        self.lang.is_some_and(|lang| rewrite::abbreviation_continues_sentence(lang, word, after))
+    }
+
     /// Normalize `text`, or hand it back untouched when this is [`Self::OFF`].
     ///
     /// Borrows when off, so opting out costs no allocation per request.
