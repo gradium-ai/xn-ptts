@@ -116,7 +116,7 @@ The Phonon models on Hugging Face:
 
 | Model | Hugging Face repo | Languages | License |
 |---|---|---|---|
-| Phonon 4.5m | [`gradium/phonon-4.5m-en`](https://huggingface.co/gradium/phonon-4.5m-en) | English, nine built-in voices | CC BY-NC 4.0 |
+| Phonon 4.5m | [`gradium/phonon-4.5m-en-9voices`](https://huggingface.co/gradium/phonon-4.5m-en-9voices) | English, nine built-in voices | CC BY-NC 4.0 |
 | Phonon 6.8m | [`gradium/phonon-6.8m-en`](https://huggingface.co/gradium/phonon-6.8m-en) | English | CC BY-NC 4.0 |
 | Phonon 13.3m | [`gradium/phonon-13.3m-en`](https://huggingface.co/gradium/phonon-13.3m-en) | English | CC BY-NC 4.0 |
 | Phonon 31m | [`gradium/phonon-31m-en`](https://huggingface.co/gradium/phonon-31m-en) | English | Apache 2.0 |
