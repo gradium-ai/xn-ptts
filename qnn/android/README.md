@@ -10,8 +10,8 @@ Model weights are separate from the library and retain their own license.
 ## Build the package
 
 Maintainers need JDK 17 or newer, Android SDK platform 36, NDK 29.0.14206865, CMake 3.31.6,
-Rust, cargo-ndk and the QAIRT 2.50.0 SDK headers. Consumers will only need the Maven package.
-The matching Qualcomm runtime comes from `com.qualcomm.qti:qnn-runtime:2.50.0` on Maven Central;
+Rust, cargo-ndk and the QAIRT 2.51.0 SDK headers. Consumers will only need the Maven package.
+The matching Qualcomm runtime comes from `com.qualcomm.qti:qnn-runtime:2.51.0` on Maven Central;
 do not copy a different version into the app.
 CMake downloads the tested nlohmann/json 3.11.3 release and verifies its SHA-256 when configuring
 a new source build. The JSON code is compiled into the native library; AAR consumers need no separate
@@ -19,7 +19,7 @@ JSON dependency. Its MIT license is included in the AAR.
 
 ```sh
 export ANDROID_HOME=/path/to/android-sdk
-export QAIRT_ROOT=/path/to/qairt/2.50.0.260828
+export QAIRT_ROOT=/path/to/qairt/2.51.0.260929
 cargo install cargo-ndk --locked
 cd qnn/android
 ./gradlew :ptts:assembleRelease
@@ -87,8 +87,10 @@ Phonon 31m, the default model, as `phonon-31m-en-qnn.zip`. It holds context bina
 SM8650, SM8750, SM8850 and QCS8275, each checked on that SoC, and the English voices of the
 voice catalog. From 0.5.0 it also holds one for the SC8380XP (Snapdragon X Elite), for
 `qnn/runner` embedded in a Windows app. The bundle has no Windows text library, so set
-`Options.text_library` to a `ptts_text.dll` built from `qnn/text-ffi`. The context binaries
-were built with QAIRT 2.50 and do not load on an older QNN runtime. For another model, such
+`Options.text_library` to a `ptts_text.dll` built from `qnn/text-ffi`. Its context binaries
+were built with QAIRT 2.50. A context binary does not load on a QNN runtime older than the QAIRT
+that compiled it, and new bundles are compiled with 2.51, since AI Hub no longer offers 2.50.
+The library's 2.51 runtime loads both. For another model, such
 as one of the gated Phonon 40m models, build a bundle with the export tools below. They
 compile on Qualcomm AI Hub, so they need an AI Hub account.
 
@@ -119,8 +121,9 @@ Extract the complete folder and copy it into app storage before passing that dir
 together. A raw checkpoint with `config.json` and safetensors or GGUF weights must be exported
 and compiled first; this API cannot load it directly.
 
-Bundles are built for QAIRT 2.50.0. Adding another SoC to a bundle's metadata does not make a
-compiled binary compatible with that device; it needs compiling and testing for that target.
+Bundles are built with QAIRT 2.50 or 2.51, and the library's 2.51 runtime loads both. Adding
+another SoC to a bundle's metadata does not make a compiled binary compatible with that device;
+it needs compiling and testing for that target.
 The AAR supplies the Rust text library, so a bundle's copy is not used.
 
 Bundles may live in an app's private storage or be copied from application assets. The API

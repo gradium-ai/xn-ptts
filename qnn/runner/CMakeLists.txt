@@ -9,7 +9,7 @@ endif()
 
 # The QNN headers come from the QAIRT SDK; its runtime libraries are loaded at
 # run time (dlopen), as is ptts's text front end, so nothing links against them.
-set(QAIRT_ROOT "" CACHE PATH "QAIRT SDK root, e.g. .../qairt/2.50.0.260828")
+set(QAIRT_ROOT "" CACHE PATH "QAIRT SDK root, e.g. .../qairt/2.51.0.260929")
 if(NOT QAIRT_ROOT)
   message(FATAL_ERROR "set -DQAIRT_ROOT=<QAIRT SDK root>")
 endif()
