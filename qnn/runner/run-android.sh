@@ -1,7 +1,7 @@
 #!/bin/sh
 # Push the runner, a Phonon bundle and the QNN libraries to an Android phone over adb, and speak.
 #
-#   QAIRT_ROOT=.../qairt/2.50.0.260828 ./run-android.sh BUNDLE_DIR "Hello world." LANG [htp|cpu|gpu] [SOC_MODEL] [hexagon-v79]
+#   QAIRT_ROOT=.../qairt/2.51.0.260929 ./run-android.sh BUNDLE_DIR "Hello world." LANG [htp|cpu|gpu] [SOC_MODEL] [hexagon-v79]
 #
 # htp runs the context binary on the NPU (Snapdragon only; the Hexagon version must
 # match the SoC the binary was compiled for: v79 for 8 Elite, v75 for 8 Gen 3,
@@ -51,7 +51,7 @@ push "$(meta generation bos file)"
 python3 -c 'import json, sys; [print(v["file"]) for v in json.load(open(sys.argv[1]))["voices"]]' \
   "$BUNDLE/metadata.json" | while read -r f; do push "$f"; done
 
-# The QNN libraries load each other by name at run time (QAIRT 2.50 forwards the
+# The QNN libraries load each other by name at run time (QAIRT forwards the
 # libQnn* entry points to libQairt*), so both sets go along.
 adb push "$LIB/libQnnSystem.so" "$LIB/libQairtSystem.so" $DEV/lib/ >/dev/null
 if [ "$BACKEND" = htp ]; then

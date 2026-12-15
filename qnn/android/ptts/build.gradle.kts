@@ -13,7 +13,7 @@ if (unitTestsOnly) {
     }
 }
 val sdk = providers.environmentVariable("QAIRT_ROOT").orNull
-    ?: if (unitTestsOnly) "" else error("Set QAIRT_ROOT to the QAIRT 2.50.0 SDK used to compile the model")
+    ?: if (unitTestsOnly) "" else error("Set QAIRT_ROOT to the QAIRT 2.51.0 SDK used to compile the model")
 android {
     namespace = "ai.gradium.phonon"
     compileSdk = 36
@@ -47,7 +47,7 @@ val packageText by tasks.registering(Copy::class) {
 }
 if (!unitTestsOnly) tasks.named("preBuild") { dependsOn(packageText) }
 dependencies {
-    implementation("com.qualcomm.qti:qnn-runtime:2.50.0")
+    implementation("com.qualcomm.qti:qnn-runtime:2.51.0")
     testImplementation("junit:junit:4.13.2")
 }
 afterEvaluate {
