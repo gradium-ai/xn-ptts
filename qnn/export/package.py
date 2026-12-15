@@ -26,8 +26,9 @@ GRAPHS = ["prefill", "step"]
 NAME = "phonon"
 # The QAIRT the binaries are compiled and linked with, which must be the one the bundle's runtime
 # ships (bundle.py's qairt_build): a runtime rejects a binary from a newer QAIRT. AI Hub's
-# default moves on by itself (2.51 since 2026-11), so it is pinned.
-QAIRT = "2.50"
+# default moves on by itself, so it is pinned. AI Hub no longer offers 2.50.
+QAIRT = "2.51"
+QAIRT_BUILD = "2.51.0.260929"
 
 
 def example_inputs(ph, dtype=torch.float16):

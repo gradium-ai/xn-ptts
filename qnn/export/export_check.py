@@ -21,7 +21,7 @@ from load import load, voice_embedding
 def check(io_half: bool, voice: str):
     ph = load(io_half=io_half)
     dtype = torch.float16 if io_half else torch.float32
-    emb = voice_embedding(ph.weights, voice)
+    emb = voice_embedding(ph.weights, voice, ph.config)
     ph.graphs["voice_prefill"] = VoicePrefill(ph.backbone, ph.tables, emb.shape[1], io_half).eval()
     tokens, _ = tokenize("Hello world.")
     kv, pos = voice_cache(ph, emb, dtype)

@@ -16,7 +16,7 @@ import torch
 from tokenizers import Tokenizer
 
 from host import frame_budget, noise_source, prepare_text_prompt, run, voice_cache
-from load import CHECKPOINT, load, voice_embedding
+from load import CHECKPOINT, CONDITIONS, load, voice_embedding
 import reference
 
 TEXT = "Hello world. I am Phonon, running on a Snapdragon."
@@ -46,7 +46,7 @@ def graph_call(graphs):
 @torch.no_grad()
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--voice", default="Freya")
+    ap.add_argument("--voice", default="Freya", help="a voice name or file, or default: the checkpoint's own")
     ap.add_argument("--text", default=TEXT)
     ap.add_argument("--half", action="store_true", help="fp16 graph I/O (the NPU variant)")
     ap.add_argument("--overlap-add", action="store_true", help="transposed convs as overlap-add (the CPU variant)")
@@ -56,7 +56,7 @@ def main():
     args = ap.parse_args()
 
     ph = load(io_half=args.half, overlap_add=args.overlap_add)
-    emb = voice_embedding(ph.weights, args.voice)
+    emb = voice_embedding(ph.weights, args.voice, ph.config)
     tokens, frames_after_eos = tokenize(args.text)
     frames = args.frames or frame_budget(tokens.shape[1], ph.dims.frame_rate)
     nxt = noise_source(ph.dims.ldim, seed=args.seed)
@@ -64,7 +64,8 @@ def main():
     print("tokens", tokens.shape[1], "voice frames", emb.shape[1], "max frames", frames)
 
     stop = not args.frames
-    ref = reference.generate(ph.weights, ph.config, emb, tokens, noises, frames, frames_after_eos, stop_at_eos=stop)
+    ref = reference.generate(ph.weights, ph.config, emb, tokens, noises, frames, frames_after_eos, stop_at_eos=stop,
+                             conditions=CONDITIONS)
 
     dtype = torch.float16 if args.half else torch.float32
     kv, pos = voice_cache(ph, emb, dtype)

@@ -19,6 +19,8 @@ The layout qnn/runner reads:
     text_embedding.bin fp16 [vocab, d_model]: the text table; prefill's `emb` is the rows
                        of a chunk's token ids, padded with zeros to prefill_tokens
     voices/<name>.bin  fp16 [2L, H, n, D]: the voice's keys and values, for slots 0..n-1
+                       (empty, n = 0, for a checkpoint without a voice prompt, whose voice
+                       the conditions baked into step fix; PHONON_CONDITIONS sets them)
 
 Each --binary is a package.py output directory (package.json and its context binary) and
 the SoC it was compiled for. The checkpoint and voices come from PHONON_CHECKPOINT and
@@ -38,7 +40,8 @@ import qai_hub as hub
 import torch
 
 from host import CACHE, PREFILL, TEMPERATURE, voice_cache
-from load import CHECKPOINT, VOICES, load, voice_embedding
+from load import CHECKPOINT, CONDITIONS, VOICES, has_voice_prompt, load, voice_embedding
+from package import QAIRT, QAIRT_BUILD
 
 TEXT_FFI = Path(__file__).resolve().parent.parent / "text-ffi/dist"  # qnn/text-ffi/build.sh
 LANGUAGE_NAMES = {"en": "English", "fr": "French", "de": "German", "es": "Spanish", "pt": "Portuguese"}
@@ -100,25 +103,29 @@ def main():
                 row = json.loads(line)
                 catalog[row["name"]] = row
     names = {p.stem for p in VOICES.glob("*.safetensors")}
-    if (CHECKPOINT / "default-voice.safetensors").exists():
+    # A checkpoint without a voice prompt speaks in the voice its conditions fix: its one voice,
+    # "default", is an empty prompt.
+    if (CHECKPOINT / "default-voice.safetensors").exists() or not has_voice_prompt(config):
         names.add("default")
+    conditions = {c["name"]: CONDITIONS.get(c["name"], CONDITION_DEFAULTS.get(c["name"]))
+                  for c in config.get("conditioners", [])}
     voices = []
     for name in sorted(names):
-        emb = voice_embedding(phonon.weights, name)
+        emb = voice_embedding(phonon.weights, name, config)
         kv, n = voice_cache(phonon, emb, torch.float16)
         np.ascontiguousarray(kv[:, :, :n].numpy()).tofile(out / "voices" / f"{name}.bin")
         row = catalog.get(name, {})
         language = row.get("language") or languages[0]
+        fixed = " (no voice prompt: the conditions baked into step fix the voice)" if not n else ""
         voices.append({"name": name, "display_name": name if row else name.capitalize(), "language": language,
                        "language_name": LANGUAGE_NAMES.get(language, language),
                        "sample_rate": config["mimi"]["sample_rate"], "file": f"voices/{name}.bin",
-                       "length": n, "description": row.get("description") or f"Phonon voice '{name}'"})
+                       "length": n, "description": row.get("description") or f"Phonon voice '{name}'{fixed}"})
         print("voice", name, n, flush=True)
 
     fl, mc = config["flow_lm"], config["mimi"]
     frame_rate = mc["frame_rate"]
     model_id = config.get("model_id") or {}
-    conditions = {c["name"]: CONDITION_DEFAULTS.get(c["name"]) for c in config.get("conditioners", [])}
     metadata = {
         "name": args.name,
         "display_name": args.display_name,
@@ -130,8 +137,8 @@ def main():
         "voices": voices,
         "runtime": {
             "language": languages[0],
-            "qnn_version": {"major": 2, "minor": 50, "patch": 0},
-            "qairt_build": "2.50.0.260828",
+            "qnn_version": {"major": int(QAIRT.split(".")[0]), "minor": int(QAIRT.split(".")[1]), "patch": 0},
+            "qairt_build": QAIRT_BUILD,
             "arch_bit": 64,
             "precision": "fp16",
             "context_binaries": binaries,
@@ -169,7 +176,8 @@ def main():
             "lang": languages[0],
             "tokenizer": "tokenizer.json",
         },
-        "source": {"model": args.source or "Phonon", "sig": model_id.get("sig"), "epoch": model_id.get("epoch")},
+        "source": {"model": args.source or "Phonon", "sig": model_id.get("sig"), "epoch": model_id.get("epoch"),
+                   "mimi_sig": model_id.get("mimi_sig")},
     }
     (out / "metadata.json").write_text(json.dumps(metadata, indent=2))
     size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())

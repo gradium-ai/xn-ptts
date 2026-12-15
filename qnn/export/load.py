@@ -24,6 +24,9 @@ from host import CACHE, PREFILL, Dims
 # default-voice.safetensors) and the voice files, from the environment.
 CHECKPOINT = Path(os.environ.get("PHONON_CHECKPOINT", Path(__file__).resolve().parents[2] / "model/phonon-7e71a02d.200"))
 VOICES = Path(os.environ.get("PHONON_VOICES", CHECKPOINT / "voices"))
+# Values for the config's summed conditioners, as `--condition NAME=VALUE` gives them to ptts:
+# "NAME=VALUE,NAME=VALUE". Baked into the step graph; those not given take their defaults.
+CONDITIONS = dict(kv.split("=", 1) for kv in os.environ.get("PHONON_CONDITIONS", "").split(",") if kv)
 
 
 @dataclass
@@ -95,7 +98,7 @@ def load(checkpoint: Path = CHECKPOINT, io_half: bool = True, conditions: dict |
     # One backbone and one set of tables, shared by the graphs so the link step stores them once.
     backbone = Backbone(W, "flow_lm.transformer", fl["num_layers"], fl["num_heads"], gelu_approximate(config, "flow_lm")).eval()
     tables = Tables(dims, CACHE, PREFILL)
-    frame_bias = summed_conditions(W, config, conditions or {})
+    frame_bias = summed_conditions(W, config, CONDITIONS if conditions is None else conditions)
     graphs = {
         "prefill": Prefill(backbone, tables, PREFILL, io_half).eval(),
         "step": Step(W, config, backbone, tables, mimi_step, frame_bias, io_half).eval(),
@@ -107,10 +110,19 @@ def load(checkpoint: Path = CHECKPOINT, io_half: bool = True, conditions: dict |
     return Phonon(config, W, dims, graphs, bos_emb, frame_bias, backbone, tables, text_embedding(W))
 
 
-def voice_embedding(W: dict, name_or_path) -> torch.Tensor:
+def has_voice_prompt(config: dict) -> bool:
+    """Whether the checkpoint is conditioned on a voice prompt. One without (no `speaker_wavs`
+    among the fuser's prepended conditions) speaks in a voice its summed conditioners fix."""
+    return "speaker_wavs" in (config.get("fuser") or {}).get("prepend", ["speaker_wavs"])
+
+
+def voice_embedding(W: dict, name_or_path, config: dict | None = None) -> torch.Tensor:
     """A voice file as the voice prompt [1, T, d_model] (the default voice for "default"), as
     `loader::load_voice_emb`: an `emb` [T, D] or [1, T, D] (or a file's only tensor) as it is,
-    `speaker_wavs` latents [C, T] or [1, C, T] through the speaker projection."""
+    `speaker_wavs` latents [C, T] or [1, C, T] through the speaker projection. For a checkpoint
+    without a voice prompt, "default" is an empty prompt [1, 0, d_model]."""
+    if config is not None and str(name_or_path) == "default" and not has_voice_prompt(config):
+        return torch.zeros(1, 0, config["flow_lm"]["d_model"])
     p = Path(name_or_path)
     if not p.suffix:
         p = CHECKPOINT / "default-voice.safetensors" if str(name_or_path) == "default" else VOICES / f"{name_or_path}.safetensors"

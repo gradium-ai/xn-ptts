@@ -167,13 +167,13 @@ class MimiRef:
 
 
 class FlowLMRef:
-    def __init__(self, W, config):
+    def __init__(self, W, config, conditions=None):
         self.W, self.cfg = W, config
         fl = config["flow_lm"]
         self.tr = TransformerRef(W, "flow_lm.transformer", fl["num_layers"], fl["num_heads"], fl["max_period"], False,
                                  gelu=gelu_approximate(config, "flow_lm"), attn_dim=fl.get("attn_dim"),
                                  kv_heads=fl.get("num_kv_heads"))
-        self.cond = summed_conditions(W, config, {})
+        self.cond = summed_conditions(W, config, conditions or {})
         self.steps = config["lsd_decode_steps"]
         self.flow_type = fl.get("flow_type", "lsd")
         if self.flow_type == "lsd":
@@ -232,11 +232,12 @@ class FlowLMRef:
 
 
 @torch.no_grad()
-def generate(W, config, voice_emb, tokens, noises, max_frames, frames_after_eos=1, stop_at_eos=True):
+def generate(W, config, voice_emb, tokens, noises, max_frames, frames_after_eos=1, stop_at_eos=True, conditions=None):
     """`synth::run_backbone` + Mimi for one chunk. Returns the same dict as host.run."""
-    lm = FlowLMRef(W, config)
+    lm = FlowLMRef(W, config, conditions)
     mimi = MimiRef(W, config["mimi"], gelu_approximate(config, "mimi"))
-    lm.prompt(voice_emb)
+    if voice_emb.shape[1]:
+        lm.prompt(voice_emb)
     lm.prompt(lm.text_embeddings(torch.as_tensor(tokens).reshape(-1).long()))
     latents, audio, eos_logits, inputs = [], [], [], []
     prev, eos_step, countdown = None, None, None
