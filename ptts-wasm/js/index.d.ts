@@ -17,7 +17,8 @@ export interface ModelSpec {
   /**
    * Voice name to voice `.safetensors` file. Fetched on first use. A model without any speaks
    * with no voice prompt until a voice is added with `addVoice` and named: how a checkpoint
-   * whose voice is a condition (`conditions: { voice_name: ... }`) speaks.
+   * whose voice is a condition (`conditions: { voice_name: ... }`, its default voice when left
+   * out) speaks.
    */
   voices?: Record<string, string | URL>;
   /** Voice used when a request names none. Defaults to the first of `voices`. */

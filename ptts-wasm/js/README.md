@@ -114,7 +114,7 @@ await PhononTTS.load({
 });
 ```
 
-`defaultVoice` is the voice used when a request names none; it defaults to the first of `voices`. A model with no `voices` speaks with no voice prompt until one is added. That is how a checkpoint whose voice is a condition speaks: pick its voice with `conditions`, for example `conditions: { voice_name: '...' }`. Only the weights for the `quant` you load have to be listed.
+`defaultVoice` is the voice used when a request names none; it defaults to the first of `voices`. A model with no `voices` speaks with no voice prompt until one is added. That is how a checkpoint whose voice is a condition speaks: pick its voice with `conditions`, for example `conditions: { voice_name: '...' }`. Left out, it speaks with its default voice, the table's `default_value`, or else its first value, as the native runtimes do. Only the weights for the `quant` you load have to be listed.
 
 A public Hugging Face repo can be named instead, as `hf://owner/name` or `hf://owner/name@revision` (a branch, tag or commit; `main` when left out):
 
