@@ -1,6 +1,6 @@
 # ptts
 
-Phonon is Gradium's on-device text-to-speech runtime. The `ptts` crate provides its Rust API and an optional `ptts` command. The code is licensed under MIT OR Apache-2.0. The models have their own licenses: Phonon 31m is under Apache 2.0, and Phonon 5m, 7m, 14m, Phonon 40m and Phonon 40m multilingual are under CC BY-NC 4.0. Voices have their own terms.
+Phonon is Gradium's on-device text-to-speech runtime. The `ptts` crate provides its Rust API and an optional `ptts` command. The code is licensed under MIT OR Apache-2.0. The models have their own licenses: Phonon 31m is under Apache 2.0, and Phonon 4.5m, 6.8m, 13.3m, Phonon 40m and Phonon 40m multilingual are under CC BY-NC 4.0. Voices have their own terms.
 
 Each checkpoint supplies its own `config.json`, `tokenizer.json`, weights, and voice assets. The command and `Checkpoint::locate` with `ptts::checkpoint::DEFAULT_MODEL` use the default model, Phonon 31m, downloaded from Hugging Face on first use. The library downloads only with the `hub` feature, when given an `hf://` source.
 
