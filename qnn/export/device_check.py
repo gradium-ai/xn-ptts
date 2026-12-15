@@ -10,6 +10,9 @@ run would add. The device's audio chunks, joined, go to out/device.wav, next to
 out/mac.wav.
 
 Needs out/package.json from package.py. Inference job ids go to out/device_check.json.
+Exits 1 when an inference job fails, or when prefill's cache on the device is further
+from the Mac's than PREFILL_MAX_ERR: a compile that misreads the text still speaks, so
+the numbers are the only sign of it.
 """
 
 import argparse
@@ -18,6 +21,7 @@ import json
 import math
 import os
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +39,9 @@ OUTPUT_NAMES = {
     "prefill": ["kv_new"],
     "step": ["audio", "eos", "next_emb", "kv_new", "latent"],  # then the Mimi states
 }
+# Largest relative error of prefill's kv_new that passes. An fp16 compile that reads the text
+# right stays far below it; one that reads the wrong tokens lands far above it.
+PREFILL_MAX_ERR = 0.05
 
 
 def snr_db(a, b):
@@ -121,7 +128,7 @@ def main():
         status = job.wait()
         print(name, "inference", status.code, status.message or "", flush=True)
         if not status.success:
-            return
+            sys.exit(1)
         summary = job.download_profile()["execution_summary"]
         device_ms[name] = summary["estimated_inference_time"] / 1000
         print(f"{name}: {device_ms[name]:.2f} ms on device, peak memory "
@@ -129,6 +136,7 @@ def main():
         device_out[name] = job.download_output_data()
 
     # Outputs come back keyed by name; match them to the Mac's by position in the graph's output order.
+    failed = []
     print("\ngraph  output        shape              rel err median   max")
     for name, outs in device_out.items():
         keys = output_order(outs.keys())
@@ -139,6 +147,8 @@ def main():
                 pairs = [(d[:, :, :n_tokens], mm[:, :, :n_tokens]) for d, mm in pairs]
             errs = [rel(d, mm) for d, mm in pairs]
             print(f"{name:6s} {label:13s} {str(outs[k][0].shape):18s} {np.median(errs):.2e}       {max(errs):.2e}")
+            if name == "prefill" and label == "kv_new" and max(errs) > PREFILL_MAX_ERR:
+                failed.append(f"prefill kv_new rel err {max(errs):.2e} > {PREFILL_MAX_ERR}: the device misreads the text")
         if name == "step":
             eos_key = keys[1]
             diffs = [abs(float(d.reshape(-1)[0]) - float(mm[1].reshape(-1)[0])) for d, mm in zip(outs[eos_key], mac[name])]
@@ -154,6 +164,11 @@ def main():
         s = min(dev_audio.size, ref_audio.size)
         print(f"audio: device vs Mac SNR {snr_db(dev_audio, mac_audio):.1f} dB, device vs ptts {snr_db(dev_audio[:s], ref_audio[:s]):.1f} dB; "
               f"wrote {OUT / 'device.wav'} and {OUT / 'mac.wav'}")
+
+    for f in failed:
+        print("FAIL", f)
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
