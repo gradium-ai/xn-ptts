@@ -10,6 +10,7 @@ pub use crate::conditioners::{
 };
 use crate::flow_lm::{FlowLM, FlowLMConfig, FlowLMState};
 use crate::mimi::{MimiConfig, MimiDecoder, MimiDecoderState, MimiEncoder};
+use crate::preprocess::Normalize;
 use std::collections::HashMap;
 use xn::nn::{Linear, var_builder::Path};
 use xn::{BackendQ, Result, Tensor, Unquantized};
@@ -612,15 +613,32 @@ pub const MAX_TOKENS_PER_CHUNK: usize = 50;
 
 /// Split text into sentence-aligned chunks that fit within a token budget.
 ///
-/// This mirrors the Python `split_into_best_sentences` function: it prepares the text,
-/// tokenizes it, finds sentence boundaries (after the tokens of [`SENTENCE_ENDS`]), then
-/// greedily groups sentences into chunks of at most `max_tokens` tokens each.
+/// [`split_sentences`] with no language: a period ends a sentence unless it sits inside a word,
+/// a number or a run of initials, whatever abbreviation precedes it.
 pub fn split_into_best_sentences(
     tokenizer: &dyn crate::Tokenizer,
     text: &str,
     max_tokens: Option<usize>,
 ) -> Result<Vec<String>> {
-    let max_tokens = max_tokens.unwrap_or(MAX_TOKENS_PER_CHUNK);
+    split_sentences(tokenizer, text, max_tokens.unwrap_or(MAX_TOKENS_PER_CHUNK), Normalize::OFF)
+}
+
+/// Split text into sentence-aligned chunks using a token budget of `max_tokens`.
+///
+/// `text` must already be normalized by `normalize`, as [`crate::plan::chunks`] does. The text is
+/// prepared and tokenized, split after the tokens of [`SENTENCE_ENDS`], and the sentences grouped
+/// greedily; a sentence longer than `max_tokens` stays one chunk. A period does not end a
+/// sentence inside a word (`www.example.org`), a number (`3.14`) or a run of initials (`U.S.A.`),
+/// nor after an abbreviation of `normalize`'s language (`Dr.` in English).
+pub fn split_sentences(
+    tokenizer: &dyn crate::Tokenizer,
+    text: &str,
+    max_tokens: usize,
+    normalize: Normalize,
+) -> Result<Vec<String>> {
+    // Allow one token per byte plus a preceding token to distinguish a suffix from a word.
+    // Always include enough context for a digit or an initial followed by a period.
+    let lookback = normalize.longest_abbreviation().max(INITIAL_TOKENS) + 1;
     let (prepared, _) = prepare_text_prompt(text);
     let prepared = prepared.trim().to_string();
     let tokens = tokenizer.encode(&prepared)?;
@@ -628,11 +646,12 @@ pub fn split_into_best_sentences(
     // A token ends a sentence when its piece is one of the marks, which the tokenizers keep as
     // pieces of their own, and which a tokenizer without a piece for a mark never produces.
     let mut pieces = std::collections::HashMap::new();
-    let mut is_eos = |token: u32| -> Result<bool> {
+    let mut sentence_end = |token: u32| -> Result<Option<&'static str>> {
         Ok(match pieces.get(&token) {
             Some(&eos) => eos,
             None => {
-                let eos = SENTENCE_ENDS.contains(&tokenizer.decode(&[token])?.trim());
+                let piece = tokenizer.decode(&[token])?;
+                let eos = SENTENCE_ENDS.iter().copied().find(|&mark| mark == piece.trim());
                 pieces.insert(token, eos);
                 eos
             }
@@ -641,16 +660,15 @@ pub fn split_into_best_sentences(
 
     // Find sentence boundary indices: positions where a non-EOS token follows one or more EOS tokens.
     let mut sentence_boundaries = vec![0usize];
-    let mut prev_was_eos = false;
+    let mut previous_end = None;
 
     for (idx, &token) in tokens.iter().enumerate() {
-        if is_eos(token)? {
-            prev_was_eos = true;
-        } else {
-            if prev_was_eos {
-                sentence_boundaries.push(idx);
-            }
-            prev_was_eos = false;
+        if let Some(mark) = sentence_end(token)? {
+            previous_end = Some(mark);
+        } else if let Some(mark) = previous_end.take()
+            && (mark != "." || !is_inner_period(tokenizer, &tokens, idx, lookback, normalize)?)
+        {
+            sentence_boundaries.push(idx);
         }
     }
     sentence_boundaries.push(tokens.len());
@@ -681,7 +699,7 @@ pub fn split_into_best_sentences(
             current_token_count = nb_tokens;
         } else {
             current_chunk.push(' ');
-            current_chunk.push_str(&sentence);
+            current_chunk.push_str(sentence.trim_start());
             current_token_count += nb_tokens;
         }
     }
@@ -691,6 +709,64 @@ pub fn split_into_best_sentences(
     }
 
     Ok(chunks)
+}
+
+/// The most tokens an initial and its period take: one per byte, at worst.
+const INITIAL_TOKENS: usize = char::MAX.len_utf8() + 1;
+
+/// Decode a short window around the period immediately before `tokens[idx]`.
+fn is_inner_period(
+    tokenizer: &dyn crate::Tokenizer,
+    tokens: &[u32],
+    idx: usize,
+    lookback: usize,
+    normalize: Normalize,
+) -> Result<bool> {
+    // Include the period to preserve leading whitespace, which may be a token of its own, and
+    // enough after it to see a whole initial.
+    let end = (idx + INITIAL_TOKENS).min(tokens.len());
+    let around = tokenizer.decode(&tokens[idx - 1..end])?;
+    let Some(after) = around.trim_start().strip_prefix('.') else {
+        return Ok(false);
+    };
+
+    let start = idx.saturating_sub(lookback);
+    let before = tokenizer.decode(&tokens[start..idx])?;
+    Ok(continues_sentence(&before, after, normalize))
+}
+
+/// `before` includes the period. Leading whitespace in `after` is significant.
+fn continues_sentence(before: &str, after: &str, normalize: Normalize) -> bool {
+    // Keep www.example.org together but allow a missing space in Done.Next.
+    if after.starts_with(char::is_lowercase) {
+        return true;
+    }
+    if after.starts_with(|c: char| c.is_ascii_digit()) {
+        return before.strip_suffix('.').is_some_and(|s| s.ends_with(|c: char| c.is_ascii_digit()));
+    }
+    let word = before
+        .split_whitespace()
+        .next_back()
+        .unwrap_or_default()
+        .trim_start_matches(|c: char| !c.is_alphanumeric());
+    // At each internal period in U.S.A., initials come before it and another one after; after
+    // the last, a lowercase word goes on with the sentence, as in "the U.S.A. had".
+    if is_initials(word)
+        && (is_initials(after.split_once('.').map_or("", |(initial, _)| initial))
+            || after.trim_start().starts_with(char::is_lowercase))
+    {
+        return true;
+    }
+    normalize.abbreviation_continues_sentence(word, after)
+}
+
+/// Whether `word` is one or more capital letters, each followed by a period but the last.
+fn is_initials(word: &str) -> bool {
+    !word.is_empty()
+        && word.split_terminator('.').all(|part| {
+            let mut chars = part.chars();
+            chars.next().is_some_and(char::is_uppercase) && chars.next().is_none()
+        })
 }
 
 /// The marks a sentence ends with: `.`, `!`, `...` and `?`, then `。`, `！` and `？` in Japanese
@@ -741,6 +817,24 @@ pub fn prepare_text_prompt(text: &str) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periods_inside_words_and_numbers() {
+        let continues_sentence =
+            |before, after| super::continues_sentence(before, after, Normalize::OFF);
+        assert!(continues_sentence("www.", "kyutai"));
+        assert!(continues_sentence("3.", "14"));
+        assert!(continues_sentence("U.", "S."));
+        assert!(continues_sentence("U.S.", "A."));
+        assert!(continues_sentence("É.", "A."));
+        assert!(!continues_sentence("3.", " 14"));
+        assert!(!continues_sentence("Done.", "123"));
+        assert!(!continues_sentence("Done.", "Next"));
+        assert!(!continues_sentence("A.", "Next"));
+        assert!(!continues_sentence("U.S.A.", " Next"));
+        assert!(continues_sentence("U.S.A.", " had"));
+        assert!(!continues_sentence("Done.", " and"));
+    }
 
     #[test]
     fn short_text_is_not_padded() {

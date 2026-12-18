@@ -16,7 +16,7 @@
 
 use crate::Tokenizer;
 use crate::preprocess::Normalize;
-use crate::tts_model::{prepare_text_prompt, split_into_best_sentences};
+use crate::tts_model::{prepare_text_prompt, split_sentences};
 use crate::{Error, Result};
 
 /// Extra KV-cache entries reserved on top of the text tokens and the generated
@@ -178,7 +178,8 @@ impl Chunk {
 ///
 /// The whole input is normalized first, since that rewrites the characters the sentence
 /// splitter looks for. Then whole sentences are grouped into chunks of up to `max_tokens`
-/// tokens ([`split_into_best_sentences`]); a single sentence longer than that stays one chunk.
+/// tokens ([`split_sentences`], which knows `normalize`'s abbreviations); a single sentence
+/// longer than that stays one chunk.
 /// Each chunk is then prepared and tokenized on its own.
 pub fn chunks(
     tokenizer: &dyn Tokenizer,
@@ -188,7 +189,7 @@ pub fn chunks(
     frame_rate: f64,
 ) -> Result<Vec<Chunk>> {
     let text = normalize.apply(text);
-    let chunks = split_into_best_sentences(tokenizer, &text, Some(max_tokens))?
+    let chunks = split_sentences(tokenizer, &text, max_tokens, normalize)?
         .into_iter()
         .map(|text| Chunk::new(text, tokenizer, frame_rate))
         .collect::<Result<Vec<_>>>()?;
@@ -512,6 +513,78 @@ mod tests {
         fn decode(&self, tokens: &[u32]) -> xn::Result<String> {
             Ok(tokens.iter().filter_map(|&t| char::from_u32(t)).collect())
         }
+    }
+
+    #[test]
+    fn chunks_use_the_selected_language_for_abbreviations() {
+        use crate::preprocess::{Lang, Rules};
+        let text = "Ask Dr. Miller at 3 a.m. and leave.";
+        let en = Normalize::for_lang(Lang::En).with_rules(Rules::NONE);
+        let fr = Normalize::for_lang(Lang::Fr).with_rules(Rules::NONE);
+        assert_eq!(texts(&chunks(&Chars, text, en, 1, 12.5).unwrap()), [text]);
+        // The default rules leave `Dr.` and `a.m.` in place, so they reach the splitter too.
+        let default_en = Normalize::for_lang(Lang::En);
+        assert_eq!(texts(&chunks(&Chars, text, default_en, 1, 12.5).unwrap()), [text]);
+        assert_eq!(
+            crate::tts_model::split_into_best_sentences(&Chars, text, Some(1)).unwrap(),
+            ["Ask Dr.", "Miller at 3 a.m.", "and leave."]
+        );
+        for normalize in [fr, Normalize::OFF] {
+            assert_eq!(
+                texts(&chunks(&Chars, text, normalize, 1, 12.5).unwrap()),
+                ["Ask Dr.", "Miller at 3 a.m.", "and leave."]
+            );
+        }
+    }
+
+    #[test]
+    fn chunks_keep_adjacent_initials_together() {
+        // With a one-token budget, every detected sentence gets its own chunk.
+        for (text, expected) in [
+            ("U.S.A.", &["U.S.A."][..]),
+            ("A.B.C.D.E.F.", &["A.B.C.D.E.F."]),
+            ("Visit the U.S.A. Next stop.", &["Visit the U.S.A.", "Next stop."]),
+            ("The team from the U.S.A. had won.", &["The team from the U.S.A. had won."]),
+            ("Plan A.Next we go.", &["Plan A.", "Next we go."]),
+        ] {
+            assert_eq!(texts(&chunks(&Chars, text, Normalize::OFF, 1, 12.5).unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn english_abbreviations_capitalized_at_the_start_do_not_end_a_sentence() {
+        use crate::preprocess::{Lang, Rules};
+        let en = Normalize::for_lang(Lang::En).with_rules(Rules::NONE);
+        for (input, expected) in [
+            ("e.g. apples and pears", "E.g. apples and pears."),
+            ("i.e. today", "I.e. today."),
+            ("a.m. and noon", "A.m. and noon."),
+            ("p.m. today", "P.m. today."),
+        ] {
+            assert_eq!(texts(&chunks(&Chars, input, en, 1, 12.5).unwrap()), [expected]);
+        }
+    }
+
+    #[test]
+    fn chunks_keep_periods_inside_sentences() {
+        // With a one-token budget, every detected sentence gets its own chunk.
+        let text = "See www.kyutai.org. Pi is 3.14.";
+        let planned = chunks(&Chars, text, Normalize::OFF, 1, 12.5).unwrap();
+        assert_eq!(texts(&planned), ["See www.kyutai.org.", "Pi is 3.14."]);
+        let grouped =
+            chunks(&Chars, "At 3:47 a.m, the socks vote.", Normalize::OFF, 50, 12.5).unwrap();
+        assert_eq!(texts(&grouped), ["At 3:47 a.m, the socks vote."]);
+        for (text, expected) in [
+            ("Hello.World", &["Hello.", "World."][..]),
+            ("Hello.world", &["Hello.world."]),
+            ("Done.123", &["Done.", "123."]),
+        ] {
+            assert_eq!(texts(&chunks(&Chars, text, Normalize::OFF, 1, 12.5).unwrap()), expected);
+        }
+        let en = Normalize::for_lang(crate::preprocess::Lang::En)
+            .with_rules(crate::preprocess::Rules::NONE);
+        let planned = chunks(&Chars, "I saw the Dr. Then at 3 a.m. Then I left.", en, 1, 12.5);
+        assert_eq!(texts(&planned.unwrap()), ["I saw the Dr. Then at 3 a.m.", "Then I left."]);
     }
 
     #[test]

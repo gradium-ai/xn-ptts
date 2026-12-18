@@ -4,7 +4,7 @@
 //! three paths, which must agree field for field:
 //! - `ptts_text_split`, through the C ABI;
 //! - `ptts::plan::chunks`, which `Synth::say` / `Synth::stream` call, with `Synth`'s defaults;
-//! - the same steps spelled out: `Normalize::apply`, `split_into_best_sentences`,
+//! - the same steps spelled out: `Normalize::apply`, `split_sentences`,
 //!   `prepare_text_prompt`, then the raw `tokenizers` crate's `encode(.., false)`.
 //!
 //! It also writes the ptts reference in the format `examples/dump.c` prints, to
@@ -14,7 +14,7 @@
 
 use ptts::Tokenizer as _;
 use ptts::preprocess::{Lang, Normalize};
-use ptts::tts_model::{MAX_TOKENS_PER_CHUNK, prepare_text_prompt, split_into_best_sentences};
+use ptts::tts_model::{MAX_TOKENS_PER_CHUNK, prepare_text_prompt, split_sentences};
 use ptts_text::*;
 use std::ffi::{CStr, CString, c_char};
 use std::fmt::Write as _;
@@ -82,8 +82,9 @@ fn via_plan(tok: &ptts::tok::Tok, text: &str) -> Result<Vec<Row>, String> {
 }
 
 fn via_steps(tok: &ptts::tok::Tok, raw: &tokenizers::Tokenizer, text: &str) -> Vec<Row> {
-    let normalized = Normalize::for_lang(Lang::En).apply(text);
-    let pieces = split_into_best_sentences(tok, &normalized, Some(50)).unwrap();
+    let en = Normalize::for_lang(Lang::En);
+    let normalized = en.apply(text);
+    let pieces = split_sentences(tok, &normalized, 50, en).unwrap();
     pieces
         .into_iter()
         .map(|piece| {

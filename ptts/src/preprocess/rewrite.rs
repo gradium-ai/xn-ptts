@@ -20,6 +20,9 @@ mod times;
 mod tlds;
 mod urls;
 
+pub(super) use abbreviations::{
+    continues_sentence as abbreviation_continues_sentence, longest as longest_abbreviation,
+};
 pub(super) use currency::is_symbol as is_currency_symbol;
 
 /// A rule: it rewrites a whole word in a language, or declines it.
