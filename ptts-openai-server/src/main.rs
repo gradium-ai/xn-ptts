@@ -297,7 +297,8 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
     // Device and weight-format checks run before downloading: `SynthBuilder`
     // would catch them, but only after the checkpoint is on disk.
     quant.check_device(device)?;
-    let normalize = lang.parse::<Normalize>()?.with_rules(args.rewrites.parse::<Rules>()?);
+    let rewrites = args.rewrites.parse::<Rules>()?;
+    let normalize = lang.parse::<Normalize>()?.with_rules(rewrites);
     let mut conditions = Vec::new();
     // Empty entries are skipped: compose files often pass `PTTS_CONDITION=` for none, which
     // clap reads as one empty value, and a trailing comma leaves one too.
@@ -316,6 +317,7 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
         args.temperature,
         args.seed,
         normalize,
+        rewrites,
         &conditions,
         args.gain_db,
         args.max_concurrent_requests,

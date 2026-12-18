@@ -10,6 +10,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::SpeechOptions;
 
 /// OpenAI's limit on `input`.
@@ -20,6 +21,7 @@ const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The request body OpenAI specifies. `model`, `instructions` and `stream_format` are accepted
 /// and ignored: there is one model, it takes no style prompt, and the reply is always raw audio.
+/// `language` is not OpenAI's: it overrides `--lang` for this request.
 #[derive(serde::Deserialize)]
 struct SpeechRequest {
     input: String,
@@ -29,6 +31,8 @@ struct SpeechRequest {
     response_format: Option<String>,
     #[serde(default)]
     speed: Option<f64>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 /// A voice name, or OpenAI's `{"id": ...}` form for a custom voice.
@@ -54,6 +58,8 @@ struct Checked {
     voice: Option<String>,
     format: Format,
     content_type: &'static str,
+    /// `None` for the server's `--lang`.
+    normalize: Option<Normalize>,
 }
 
 /// Why a request is a 400: the field at fault, if one is, and what to say.
@@ -61,13 +67,15 @@ type Rejection = (Option<&'static str>, String);
 
 /// Check a request body against what this server can do: `voices` are the registered ones,
 /// `aliases` other names for them, and `sample_rate` is the checkpoint's. With `ignore_speed`, a
-/// `speed` in OpenAI's range is accepted and the text spoken at the normal rate.
+/// `speed` in OpenAI's range is accepted and the text spoken at the normal rate. A `language`
+/// is normalized with `rewrites`, the server's `--rewrites`.
 fn check(
     body: &[u8],
     voices: &[String],
     aliases: &Aliases,
     ignore_speed: bool,
     sample_rate: u32,
+    rewrites: Rules,
 ) -> Result<Checked, Rejection> {
     let req: SpeechRequest =
         serde_json::from_slice(body).map_err(|e| (None, format!("invalid request: {e}")))?;
@@ -128,22 +136,36 @@ fn check(
             }
         }
     };
-    Ok(Checked { input: req.input, voice, format, content_type })
+    let normalize = match req.language.as_deref() {
+        None => None,
+        Some(language) => match language.parse::<Normalize>() {
+            Ok(normalize) => Some(normalize.with_rules(rewrites)),
+            Err(e) => return Err((Some("language"), e.to_string())),
+        },
+    };
+    Ok(Checked { input: req.input, voice, format, content_type, normalize })
 }
 
 pub async fn speech(State(app): State<Option<TtsApp>>, body: Bytes) -> Response {
     let Some(app) = app else { return not_served("text-to-speech", "--model") };
-    let Checked { input, voice, format, content_type } =
-        match check(&body, &app.voices, &app.aliases, app.ignore_speed, app.sample_rate) {
-            Ok(checked) => checked,
-            Err((param, message)) => return error(StatusCode::BAD_REQUEST, param, message),
-        };
+    let checked =
+        check(&body, &app.voices, &app.aliases, app.ignore_speed, app.sample_rate, app.rewrites);
+    let Checked { input, voice, format, content_type, normalize } = match checked {
+        Ok(checked) => checked,
+        Err((param, message)) => return error(StatusCode::BAD_REQUEST, param, message),
+    };
     let permit = match app.requests.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return busy(),
     };
     let voice = voice.unwrap_or_else(|| app.default_voice.clone());
-    let opts = SpeechOptions::default().seed(next_seed(app.seed_base)).voice(voice);
+    let mut opts = SpeechOptions::default().seed(next_seed(app.seed_base)).voice(voice);
+    if let Some(normalize) = normalize {
+        if let Some(warning) = normalize.language_warning(app.synth.languages()) {
+            tracing::warn!("{warning}");
+        }
+        opts = opts.normalize(normalize);
+    }
 
     // Synthesis and encoding share one blocking thread. The response starts only once the
     // stream has, so a request the model refuses gets an error, not a 200 with no audio.
@@ -269,12 +291,14 @@ mod tests {
     }
 
     fn checked(body: &str) -> Checked {
-        check(body.as_bytes(), &voices(&["Freya", "Toby"]), &Aliases::default(), false, PCM_RATE)
+        let voices = voices(&["Freya", "Toby"]);
+        check(body.as_bytes(), &voices, &Aliases::default(), false, PCM_RATE, Rules::DEFAULT)
             .unwrap()
     }
 
     fn rejected(body: &str) -> Option<&'static str> {
-        check(body.as_bytes(), &voices(&["Freya", "Toby"]), &Aliases::default(), false, PCM_RATE)
+        let voices = voices(&["Freya", "Toby"]);
+        check(body.as_bytes(), &voices, &Aliases::default(), false, PCM_RATE, Rules::DEFAULT)
             .unwrap_err()
             .0
     }
@@ -289,7 +313,7 @@ mod tests {
             ignore_speed: true,
         };
         let aliases = Aliases::new(&compat, &voices).unwrap();
-        check(body.as_bytes(), &voices, &aliases, true, PCM_RATE)
+        check(body.as_bytes(), &voices, &aliases, true, PCM_RATE, Rules::DEFAULT)
     }
 
     #[tokio::test]
@@ -320,6 +344,7 @@ mod tests {
             0.3,
             7,
             "en".parse().unwrap(),
+            Rules::DEFAULT,
             &[],
             0.0,
             std::num::NonZeroUsize::new(1).unwrap(),
@@ -483,7 +508,7 @@ mod tests {
         );
         // OpenAI's pcm is 24 kHz, and a checkpoint at another rate is not resampled.
         let pcm = br#"{"input": "Hi.", "response_format": "pcm"}"#;
-        let at_16k = check(pcm, &[], &Aliases::default(), false, 16000);
+        let at_16k = check(pcm, &[], &Aliases::default(), false, 16000, Rules::DEFAULT);
         assert_eq!(at_16k.unwrap_err().0, Some("response_format"));
     }
 
@@ -506,6 +531,7 @@ mod tests {
             &Aliases::default(),
             false,
             PCM_RATE,
+            Rules::DEFAULT,
         );
         assert_eq!(with_default.unwrap().voice.as_deref(), Some("default"));
     }
@@ -532,6 +558,27 @@ mod tests {
         // Aliases are explicit: a name that is not one is still unknown.
         let unknown = lenient(r#"{"input": "Hi.", "voice": "someone"}"#).unwrap_err();
         assert_eq!(unknown.0, Some("voice"));
+    }
+
+    #[test]
+    fn a_request_may_name_its_language() {
+        assert_eq!(checked(r#"{"input": "Hi."}"#).normalize, None);
+        let french = Normalize::for_lang(ptts::preprocess::Lang::Fr);
+        assert_eq!(checked(r#"{"input": "Hi.", "language": "fr"}"#).normalize, Some(french));
+        assert_eq!(checked(r#"{"input": "Hi.", "language": "FR"}"#).normalize, Some(french));
+        assert_eq!(
+            checked(r#"{"input": "Hi.", "language": "none"}"#).normalize,
+            Some(Normalize::OFF)
+        );
+        assert_eq!(rejected(r#"{"input": "Hi.", "language": "xx"}"#), Some("language"));
+    }
+
+    #[test]
+    fn a_language_takes_the_servers_rewrites() {
+        let voices = voices(&["Freya"]);
+        let body = br#"{"input": "Hi.", "language": "de"}"#;
+        let checked = check(body, &voices, &Aliases::default(), false, PCM_RATE, Rules::NONE);
+        assert_eq!(checked.unwrap().normalize.unwrap().rules(), Rules::NONE);
     }
 
     #[test]
