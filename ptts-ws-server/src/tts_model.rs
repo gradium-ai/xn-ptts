@@ -8,7 +8,7 @@
 use anyhow::{Context as _, Result};
 use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::hub::HubSource;
-use ptts::preprocess::Normalize;
+use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
 use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
 use std::collections::HashMap;
@@ -28,6 +28,8 @@ pub struct Inner {
     /// can name a voice by the id the hosted API knows it by.
     pub voice_ids: HashMap<String, String>,
     pub default_voice: String,
+    /// The rewrites of a setup that names its own language.
+    pub rewrites: Rules,
     pub max_seq_len: usize,
     pub seed_base: u64,
     pub sample_rate: u32,
@@ -124,6 +126,7 @@ pub async fn load(
     seed_base: u64,
     max_seq_len: usize,
     normalize: Normalize,
+    rewrites: Rules,
     conditions: &[(String, String)],
     max_concurrent_requests: std::num::NonZeroUsize,
 ) -> Result<TtsApp> {
@@ -216,6 +219,7 @@ pub async fn load(
         voices,
         voice_ids,
         default_voice,
+        rewrites,
         max_seq_len,
         seed_base,
         sample_rate,
@@ -285,6 +289,7 @@ mod checkpoint_tests {
             7,
             1024,
             Normalize::OFF,
+            Rules::NONE,
             &[],
             std::num::NonZeroUsize::new(1).unwrap(),
         )

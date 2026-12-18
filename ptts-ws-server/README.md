@@ -39,6 +39,8 @@ Audio arrives as `{"type": "audio", "audio": "<base64>", "start_s": ..., "stop_s
 
 A setup can also name its voice with `voice_id`, which wins over `voice`: a voice's name, or the `voice_id` the voice catalog gives it, the id the hosted Gradium API knows the voice by. Clients written for that API send one.
 
+A setup can also name the language of its text with `json_config`, a string holding a JSON object: `"json_config": "{\"language\": \"fr\"}"` normalizes the session's text as French in place of `--lang`. It takes the codes `--lang` takes, or `none`, and is for a checkpoint trained on several languages, such as `phonon-40m-multilingual`. It does not change which catalog voices the server loaded, which are those of `--lang`. Other `json_config` keys are ignored.
+
 ## Speech to text: `/speech/asr`
 
 The model is a Graphon or Graphlet export (`config.json`, the weights and `tokenizer.json`, see `graphon/README.md`). Graphon runs on CUDA with f32 weights in a `cuda` build (`--device auto` or `cuda`), and on the CPU otherwise, as Graphlet always does. On the CPU, `--asr-quant q8_0` runs it with q8_0 weights, faster than the default `f32`: from the export's q8_0 GGUF files when it has them, quantized at load otherwise. A single stream runs faster on a few threads than on all of them: set `RAYON_NUM_THREADS` to the number of performance cores or fewer.
