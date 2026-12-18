@@ -4,7 +4,8 @@
 //!
 //! Text to speech: `synthesize` speaks a text, and `synthesize-start`, `-chunk` and `-stop` speak a
 //! reply a sentence at a time while it is still being written. A request names a voice but never
-//! a language, so every voice is listed in the `--lang` language.
+//! a language, so each voice is listed in one language, the voice catalog's for a catalog voice
+//! and `--lang` for any other, and its text is normalized as that language.
 //!
 //! Speech to text: `transcribe`, then the audio as `audio-start`, `audio-chunk`s and `audio-stop`.
 //! The audio runs through the model as it arrives, and the transcript so far comes back as
@@ -20,8 +21,10 @@ use crate::tts_model::TtsApp;
 use anyhow::Context as _;
 use graphon::transcriber::{Event as Heard, Session, SessionOptions, Transcriber};
 use ptts::audio::Resampler;
+use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::SpeechOptions;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,6 +79,8 @@ struct Tts<S> {
     voices: Vec<String>,
     /// The voice of a request that names none, or `default`.
     default_voice: String,
+    /// How each voice's text is normalized: as the language it is listed in.
+    normalize: HashMap<String, Normalize>,
     requests: Arc<Semaphore>,
     seed_base: u64,
     sample_rate: u32,
@@ -95,12 +100,14 @@ impl Server<TtsApp> {
         info.insert("tts".into(), json!([]));
         let tts = match tts {
             Some(app) => {
-                let program = tts_program(app)?;
-                info.insert("tts".into(), json!([program]));
+                let languages = voice_languages(app)?;
+                info.insert("tts".into(), json!([tts_program(app, &languages)]));
+                let normalize = languages.into_iter().map(|(v, (_, n))| (v, n)).collect();
                 Some(Tts {
                     speaker: app.clone(),
                     voices: app.voices.clone(),
                     default_voice: app.default_voice.clone(),
+                    normalize,
                     requests: app.requests.clone(),
                     seed_base: app.seed_base,
                     sample_rate: app.sample_rate,
@@ -120,22 +127,47 @@ impl Server<TtsApp> {
     }
 }
 
-fn tts_program(app: &TtsApp) -> anyhow::Result<Value> {
-    let lang = app.normalize.as_str();
+/// Each voice's language, and how its text is normalized: the voice catalog's language for a
+/// catalog voice, with the server's `--rewrites`, and `--lang` for any other. A catalog language
+/// the normalizer does not know is listed, and its text left as written.
+fn voice_languages(app: &TtsApp) -> anyhow::Result<HashMap<String, (String, Normalize)>> {
+    languages_of(&app.voices, &app.voice_languages, app.normalize, app.rewrites)
+}
+
+/// [`voice_languages`] for `voices`, given the catalog's language for some of them, `normalize`
+/// for the others and `rewrites` for the catalog's.
+fn languages_of(
+    voices: &[String],
+    catalog: &HashMap<String, String>,
+    normalize: Normalize,
+    rewrites: Rules,
+) -> anyhow::Result<HashMap<String, (String, Normalize)>> {
+    let lang = normalize.as_str();
     anyhow::ensure!(
         lang != "none",
         "Wyoming lists each voice with its language: set --lang to the one the checkpoint speaks"
     );
+    let language = |voice: &String| match catalog.get(voice) {
+        Some(language) => match language.parse::<Normalize>() {
+            Ok(own) => (language.clone(), own.with_rules(rewrites)),
+            Err(_) => (language.clone(), Normalize::OFF),
+        },
+        None => (lang.to_string(), normalize),
+    };
+    Ok(voices.iter().map(|v| (v.clone(), language(v))).collect())
+}
+
+fn tts_program(app: &TtsApp, languages: &HashMap<String, (String, Normalize)>) -> Value {
     let attribution = json!({ "name": app.model_name, "url": app.model_url });
     let voices: Vec<_> = (app.voices.iter())
         .map(|v| {
             json!({
                 "name": v, "description": v, "attribution": attribution, "installed": true,
-                "languages": [lang],
+                "languages": [languages[v].0],
             })
         })
         .collect();
-    Ok(json!({
+    json!({
         "name": "Phonon",
         "description": "Phonon text to speech",
         "attribution": { "name": "Gradium", "url": env!("CARGO_PKG_REPOSITORY") },
@@ -143,7 +175,7 @@ fn tts_program(app: &TtsApp) -> anyhow::Result<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "voices": voices,
         "supports_synthesize_streaming": true,
-    }))
+    })
 }
 
 fn asr_program(app: &AsrApp) -> Value {
@@ -470,7 +502,11 @@ async fn speak<W: AsyncWrite + Unpin, S: Speaker>(
         // Released once the stream below has stopped.
         let _permit = permit;
         let Some(tts) = &generator.tts else { return };
-        let opts = SpeechOptions::default().seed(next_seed(tts.seed_base)).voice(voice);
+        let mut opts = SpeechOptions::default().seed(next_seed(tts.seed_base));
+        if let Some(normalize) = tts.normalize.get(&voice) {
+            opts = opts.normalize(*normalize);
+        }
+        let opts = opts.voice(voice);
         let pcm = match tts.speaker.speak(&text, &opts) {
             Ok(pcm) => pcm,
             Err(e) => {
@@ -656,29 +692,36 @@ mod tests {
         assert!(take_sentences(&mut pending).is_some() && pending.is_empty());
     }
 
+    /// What a fake speaker was asked: the text, the voice and the language it is normalized as,
+    /// `None` for the server's.
+    type Spoken = (String, Option<String>, Option<&'static str>);
+
     /// Speaks every text as one chunk per word, refuses text without letters as normalization
     /// would, and records what it was asked.
     #[derive(Default)]
-    struct Words(Mutex<Vec<(String, Option<String>)>>);
+    struct Words(Mutex<Vec<Spoken>>);
 
     impl Speaker for Arc<Words> {
         fn speak(&self, text: &str, opts: &SpeechOptions) -> ptts::Result<Pcm> {
             if !text.chars().any(char::is_alphabetic) {
                 return Err(ptts::Error::InvalidArgument("nothing to synthesize".into()));
             }
-            self.0.lock().unwrap().push((text.to_string(), opts.voice.clone()));
+            let language = opts.normalize.map(Normalize::as_str);
+            self.0.lock().unwrap().push((text.to_string(), opts.voice.clone(), language));
             Ok(Box::new((0..text.split_whitespace().count()).map(|_| Ok(vec![0.5; 4]))))
         }
     }
 
     /// Send `events` over a fresh connection. Returns the types of the events that came back,
     /// and what was spoken in which voice.
-    async fn exchange(events: &[Vec<u8>]) -> (Vec<String>, Vec<(String, Option<String>)>) {
+    async fn exchange(events: &[Vec<u8>]) -> (Vec<String>, Vec<Spoken>) {
         let words = Arc::new(Words::default());
         let tts = Tts {
             speaker: words.clone(),
             voices: vec!["alba".into(), "marius".into()],
             default_voice: "marius".into(),
+            // A catalog voice in another language than the server's.
+            normalize: [("alba".into(), Normalize::for_lang(ptts::preprocess::Lang::Fr))].into(),
             requests: Arc::new(Semaphore::new(1)),
             seed_base: 0,
             sample_rate: 24000,
@@ -745,9 +788,9 @@ mod tests {
         ];
         assert_eq!(received, expected);
         let expected = [
-            ("Hello there everyone.".to_string(), Some("alba".to_string())),
-            ("Good morning.".to_string(), Some("marius".to_string())),
-            ("Lights on.".to_string(), Some("marius".to_string())),
+            ("Hello there everyone.".to_string(), Some("alba".to_string()), Some("fr")),
+            ("Good morning.".to_string(), Some("marius".to_string()), None),
+            ("Lights on.".to_string(), Some("marius".to_string()), None),
         ];
         assert_eq!(spoken, expected);
     }
@@ -808,6 +851,25 @@ mod tests {
         assert_eq!(kinds, ["error", "info"]);
     }
 
+    #[test]
+    fn each_voice_is_listed_and_normalized_in_its_catalog_language() {
+        use ptts::preprocess::Lang;
+        let voices = ["Zoey", "Noémie", "Mine", "default"].map(String::from);
+        let catalog =
+            [("Zoey", "en"), ("Noémie", "fr"), ("Mine", "tlh")].map(|(v, l)| (v.into(), l.into()));
+        let english = Normalize::for_lang(Lang::En);
+        let languages =
+            languages_of(&voices, &HashMap::from(catalog), english, Rules::NONE).unwrap();
+        let french = Normalize::for_lang(Lang::Fr).with_rules(Rules::NONE);
+        assert_eq!(languages["Zoey"], ("en".into(), english.with_rules(Rules::NONE)));
+        assert_eq!(languages["Noémie"], ("fr".into(), french));
+        // A language the normalizer does not know is listed, and the text left as written.
+        assert_eq!(languages["Mine"], ("tlh".into(), Normalize::OFF));
+        // A voice the catalog does not have takes the server's language.
+        assert_eq!(languages["default"], ("en".into(), english));
+        assert!(languages_of(&voices, &HashMap::new(), Normalize::OFF, Rules::NONE).is_err());
+    }
+
     #[tokio::test]
     async fn streamed_text_is_spoken_a_sentence_at_a_time() {
         // What Home Assistant sends: the chunks, then the whole text again, then the stop.
@@ -822,7 +884,7 @@ mod tests {
         ])
         .await;
         // The emoji left at the end has nothing to say, and is skipped without an error.
-        let texts: Vec<_> = spoken.iter().map(|(text, _)| text.as_str()).collect();
+        let texts: Vec<_> = spoken.iter().map(|(text, ..)| text.as_str()).collect();
         assert_eq!(texts, ["The living room lights are on.", "And now that is all done."]);
         let mut expected = vec!["audio-start"];
         expected.extend(["audio-chunk"; 12]);

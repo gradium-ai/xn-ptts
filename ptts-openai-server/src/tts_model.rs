@@ -13,6 +13,7 @@ use ptts::hub::HubSource;
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
 use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The loaded model and the request defaults, shared by every request.
@@ -31,6 +32,8 @@ pub struct Inner {
     /// The rewrites of a request that names its own language.
     pub rewrites: Rules,
     pub voices: Vec<String>,
+    /// The language the voice catalog gives each of its voices served, by voice name.
+    pub voice_languages: HashMap<String, String>,
     /// The voice of requests that name none, or name `default`: `--voice`, else the
     /// checkpoint's.
     pub default_voice: String,
@@ -89,11 +92,12 @@ fn catalog_languages(lang: &str, listed: &[String]) -> Option<Vec<String>> {
 
 /// The voices of the catalog `source` names, each downloaded on first use: those in one of
 /// `languages` and those with no language, or all of them when `languages` is `None`. A voice
-/// that cannot be fetched is logged and skipped, and counted in the second value.
+/// that cannot be fetched is logged and skipped, and counted in the second value. Each comes
+/// with its name, its file and its language, if the catalog gives one.
 async fn catalog_voices(
     source: &str,
     languages: Option<Vec<String>>,
-) -> Result<(Vec<(String, std::path::PathBuf)>, usize)> {
+) -> Result<(Vec<CatalogFile>, usize)> {
     let source = source.to_string();
     // The blocking Hub client runs its own runtime, which cannot be started inside this one.
     tokio::task::spawn_blocking(move || {
@@ -105,7 +109,7 @@ async fn catalog_voices(
                 continue;
             }
             match catalog.fetch(voice) {
-                Ok(path) => voices.push((voice.name.clone(), path)),
+                Ok(path) => voices.push((voice.name.clone(), path, voice.language.clone())),
                 Err(e) => {
                     tracing::warn!(voice = %voice.name, error = %e, "failed to fetch catalog voice");
                     failed += 1;
@@ -116,6 +120,9 @@ async fn catalog_voices(
     })
     .await?
 }
+
+/// A catalog voice's name, file and language.
+type CatalogFile = (String, std::path::PathBuf, Option<String>);
 
 /// The catalog's names for a checkpoint's built-in `voices`, each with the voice it is, for
 /// serving them under those names too. Such a checkpoint takes no voice file.
@@ -185,6 +192,7 @@ pub async fn load(
     // Whether a voice that may have been there failed to load, as it can offline.
     let mut voices_missing = false;
     let mut catalog_aliases = Vec::new();
+    let mut voice_languages = HashMap::new();
     if let Some(catalog) = voice_catalog {
         let read = if m.config.closed_voices() {
             let built_in = m.config.voices.iter().map(|v| v.name.clone()).collect();
@@ -192,7 +200,12 @@ pub async fn load(
         } else {
             let languages = catalog_languages(normalize.as_str(), &m.config.languages);
             catalog_voices(catalog, languages).await.map(|(voices, failed)| {
-                extra_voices.extend(voices);
+                for (name, path, language) in voices {
+                    if let Some(language) = language {
+                        voice_languages.insert(name.clone(), language);
+                    }
+                    extra_voices.push((name, path));
+                }
                 voices_missing |= failed > 0;
             })
         };
@@ -251,6 +264,7 @@ pub async fn load(
         model_url,
         normalize,
         rewrites,
+        voice_languages: voice_languages.into_iter().filter(|(v, _)| voices.contains(v)).collect(),
         voices,
         default_voice,
         aliases,
@@ -354,8 +368,8 @@ mod tests {
         )
         .unwrap();
         let source = dir.to_str().unwrap();
-        let names = |voices: Vec<(String, std::path::PathBuf)>| -> Vec<String> {
-            voices.into_iter().map(|(name, _)| name).collect()
+        let names = |voices: Vec<CatalogFile>| -> Vec<String> {
+            voices.into_iter().map(|(name, ..)| name).collect()
         };
         let langs = |ls: &[&str]| Some(ls.iter().map(|l| l.to_string()).collect());
         assert_eq!(
@@ -370,7 +384,8 @@ mod tests {
             names(catalog_voices(source, None).await.unwrap().0),
             ["Zoey", "Annika", "Mine"]
         );
-        let (_, path) = catalog_voices(source, langs(&["de"])).await.unwrap().0.remove(0);
+        let (_, path, language) = catalog_voices(source, langs(&["de"])).await.unwrap().0.remove(0);
+        assert_eq!(language.as_deref(), Some("de"));
         assert_eq!(path, dir.join("voices/b.safetensors"));
         let missing = dir.join("missing");
         assert!(catalog_voices(missing.to_str().unwrap(), langs(&["en"])).await.is_err());
