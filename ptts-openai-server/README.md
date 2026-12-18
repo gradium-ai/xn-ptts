@@ -173,7 +173,7 @@ docker run -p 10200:10200 -e PTTS_LANG=en -e PTTS_QUANT=q8 \
 
 Then, in Home Assistant, add the **Wyoming Protocol** integration with this machine's address and port `10200`. Phonon appears as a text-to-speech engine that you can pick in a voice assistant, and with `PTTS_ASR_MODEL` set, Graphon as a speech-to-text engine. On Home Assistant OS, the [Phonon app](https://github.com/gradium-ai/phonon-home-assistant) runs the server for you, and Home Assistant finds it on its own.
 
-- **Language.** Every voice is listed in the `--lang` language, which must not be `none`: Home Assistant names a voice in each request but never a language. For a second language, run a second server.
+- **Language.** Home Assistant names a voice in each request but never a language, so each voice is listed in one language, and its text is read as that language. A voice catalog voice is listed in the catalog's language for it, and any other voice in `--lang`, which must not be `none`. With a checkpoint trained on several languages, such as `phonon-40m-multilingual`, one server serves the catalog voices of each. With a single-language checkpoint, run a second server for a second language.
 - **Streaming.** Home Assistant sends an assistant's reply while it is still being written. The server speaks it a sentence at a time, so speech starts with the first sentence, not after the last.
 - **Speech to text.** The audio runs through the model as Home Assistant sends it, and the transcript so far comes back while the user is still speaking, so the answer at the end is the flush of the last words, not the whole recording.
 - **Busy server.** Wyoming requests share the HTTP API's `--max-concurrent-requests` slots for their direction. They wait for a free slot instead of failing.
