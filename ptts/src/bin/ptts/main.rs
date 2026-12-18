@@ -21,8 +21,12 @@ use ptts::voice_catalog::VoiceCatalog;
 #[command(name = "ptts", version, about = "Generate speech with Phonon")]
 struct Args {
     /// Text to synthesize.
-    #[arg(required_unless_present = "list_voices")]
+    #[arg(required_unless_present_any = ["list_voices", "file"], conflicts_with = "file")]
     text: Option<String>,
+
+    /// Read the text to synthesize from this UTF-8 file instead.
+    #[arg(short, long)]
+    file: Option<std::path::PathBuf>,
 
     /// Output WAV file path.
     #[arg(short, long, default_value = "out.wav")]
@@ -143,8 +147,14 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    // clap requires both unless --list-voices is given.
-    let text = args.text.as_deref().context("nothing to say")?;
+    // clap requires a text or a file, and --lang, unless --list-voices is given.
+    let text = match &args.file {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?,
+        None => args.text.clone().context("nothing to say")?,
+    };
+    // A byte order mark, as Windows editors may write, is not text to read.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     let lang = args.lang.as_deref().context("--lang is required")?;
     // Parsed before anything is downloaded, so a bad --lang fails in milliseconds.
     let normalize = lang.parse::<Normalize>()?.with_rules(args.rewrites.parse::<Rules>()?);
@@ -339,6 +349,14 @@ mod tests {
         assert_eq!(args.voice_catalog, ptts::voice_catalog::DEFAULT_VOICE_CATALOG);
         assert!(Args::try_parse_from(["ptts", "hello"]).is_err());
         assert!(Args::try_parse_from(["ptts", "--lang", "en"]).is_err());
+    }
+
+    #[test]
+    fn text_comes_from_the_command_line_or_a_file() {
+        let args = Args::try_parse_from(["ptts", "--lang", "en", "--file", "in.txt"]).unwrap();
+        assert_eq!(args.file.as_deref(), Some(std::path::Path::new("in.txt")));
+        assert!(args.text.is_none());
+        assert!(Args::try_parse_from(["ptts", "--lang", "en", "-f", "in.txt", "hi"]).is_err());
     }
 
     #[test]
