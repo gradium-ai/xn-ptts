@@ -179,7 +179,8 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
     // Device and weight-format checks run before downloading: `SynthBuilder`
     // would catch them, but only after the checkpoint is on disk.
     quant.check_device(device)?;
-    let normalize = lang.parse::<Normalize>()?.with_rules(args.rewrites.parse::<Rules>()?);
+    let rewrites = args.rewrites.parse::<Rules>()?;
+    let normalize = lang.parse::<Normalize>()?.with_rules(rewrites);
     let mut conditions = Vec::new();
     for condition in &args.conditions {
         let (name, value) = condition.split_once('=').context("--condition takes NAME=VALUE")?;
@@ -195,6 +196,7 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
         args.seed,
         args.max_seq_len,
         normalize,
+        rewrites,
         &conditions,
         args.max_concurrent_requests,
     )
