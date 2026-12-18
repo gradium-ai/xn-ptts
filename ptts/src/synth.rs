@@ -370,7 +370,8 @@ struct SynthOf<Q: BackendQ> {
     /// second execution unit for a second thread to overlap onto, so the split only adds
     /// cross-thread contention over that queue; the CPU's separate cores, and CUDA's second
     /// stream for Mimi, make it a real win there. Set once per backend in
-    /// [`SynthBuilder::build_cuda`] and friends.
+    /// [`SynthBuilder::build_cuda`] and friends, and on the CPU by
+    /// [`SynthBuilder::inline_decode`].
     inline_decode: bool,
     /// Recorded steps, kept from one generation to the next. Empty off CUDA.
     graphs: Arc<GraphPool<Q>>,
@@ -1642,6 +1643,7 @@ pub struct SynthBuilder {
     device: DeviceKind,
     quant: Quant,
     quantize_mimi: bool,
+    inline_decode: bool,
     concurrent_generations: usize,
     tokenizer: Option<Box<dyn crate::Tokenizer + Send + Sync>>,
     temperature: f32,
@@ -1697,6 +1699,7 @@ impl SynthBuilder {
             device: DeviceKind::Auto,
             quant: Quant::F32,
             quantize_mimi: false,
+            inline_decode: false,
             concurrent_generations: 1,
             tokenizer: None,
             temperature: 0.3,
@@ -1733,6 +1736,17 @@ impl SynthBuilder {
     /// [`TTSModel::quantize_mimi`]. Off by default. CPU only.
     pub fn quantize_mimi(mut self, on: bool) -> Self {
         self.quantize_mimi = on;
+        self
+    }
+
+    /// Decode each frame on the flow LM's thread as soon as it is sampled, instead of handing
+    /// the frames to a second thread that decodes all those already queued in one call. How many
+    /// have queued depends on thread timing, and one call over several frames rounds differently
+    /// from one call per frame, so a seeded generation repeats bit for bit only with this on. It
+    /// costs speed, since decoding no longer overlaps sampling. Off by default. CPU only, and
+    /// Metal always decodes inline.
+    pub fn inline_decode(mut self, on: bool) -> Self {
+        self.inline_decode = on;
         self
     }
 
@@ -1826,6 +1840,11 @@ impl SynthBuilder {
                 "Mimi quantization is CPU-only, but the selected device is {device:?}"
             )));
         }
+        if self.inline_decode && !matches!(device, DeviceKind::Cpu | DeviceKind::Metal) {
+            return Err(Error::unsupported(format!(
+                "inline decoding needs the CPU or Metal, but the selected device is {device:?}"
+            )));
+        }
         match device {
             DeviceKind::Cpu => self.build_cpu(),
             DeviceKind::Cuda => self.build_cuda(),
@@ -1836,9 +1855,10 @@ impl SynthBuilder {
     }
 
     fn build_cpu(self) -> Result<Synth> {
+        let inline_decode = self.inline_decode;
         macro_rules! cpu {
             ($q:ty) => {
-                Ok(Synth(Box::new(self.load::<$q>(xn::CPU, false)?)))
+                Ok(Synth(Box::new(self.load::<$q>(xn::CPU, inline_decode)?)))
             };
         }
         match self.quant {
