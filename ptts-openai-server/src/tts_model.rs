@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::comp::{GainConfig, LimiterConfig, ModuleConfig};
 use ptts::hub::HubSource;
-use ptts::preprocess::Normalize;
+use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
 use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
 use std::sync::Arc;
@@ -28,6 +28,8 @@ pub struct Inner {
     pub model_url: String,
     /// How text is normalized. Wyoming lists the voices in its language.
     pub normalize: Normalize,
+    /// The rewrites of a request that names its own language.
+    pub rewrites: Rules,
     pub voices: Vec<String>,
     /// The voice of requests that name none, or name `default`: `--voice`, else the
     /// checkpoint's.
@@ -143,6 +145,7 @@ pub async fn load(
     temperature: f32,
     seed_base: u64,
     normalize: Normalize,
+    rewrites: Rules,
     conditions: &[(String, String)],
     gain_db: f32,
     max_concurrent_requests: std::num::NonZeroUsize,
@@ -232,6 +235,7 @@ pub async fn load(
         model_name,
         model_url,
         normalize,
+        rewrites,
         voices,
         default_voice,
         aliases,
@@ -367,6 +371,7 @@ mod checkpoint_tests {
             0.3,
             7,
             Normalize::OFF,
+            Rules::NONE,
             &[],
             0.0,
             std::num::NonZeroUsize::new(1).unwrap(),
