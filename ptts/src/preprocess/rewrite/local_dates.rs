@@ -487,11 +487,11 @@ fn meridiem(s: &str) -> bool {
     matches!(s.to_lowercase().as_str(), "am" | "pm" | "a.m" | "p.m" | "a.m." | "p.m.")
 }
 
-/// English dates written day first with their year, read "the 14th of March 2026", and times
-/// on the hour, "10:00" read "10 o'clock" and "20:00" "20 hundred". The models read the digits
-/// of either as a code. A date with points, "15.11.2026", is always day first; one with
-/// slashes only when the day is past 12, "14/03/2026", as "04/05/2026" may be American. ISO
-/// dates and a day and month without a year stay.
+/// English dates written day first with their year, read "the 14th of March 2026", which the
+/// models read as a code, and a time on the hour joined to "am" or "pm", "9:00am" read "9 am".
+/// A date with points, "15.11.2026", is always day first; one with slashes only when the day is
+/// past 12, "14/03/2026", as "04/05/2026" may be American. ISO dates, a day and month without a
+/// year, and a time on its own, "10:00", stay.
 fn english(word: &str) -> Option<String> {
     const MONTHS: [&str; 12] = [
         "January",
@@ -515,13 +515,6 @@ fn english(word: &str) -> Option<String> {
         && let Some(hour) = number(&body[..at], 2).filter(|h| (1..=12).contains(h))
     {
         return Some(format!("{hour} {}{end}", &body[at + 3..]));
-    }
-    if let Some(hour) = body.strip_suffix(":00").and_then(|h| number(h, 2)) {
-        return match hour {
-            1..=12 => Some(format!("{hour} o'clock{end}")),
-            13..=23 => Some(format!("{hour} hundred{end}")),
-            _ => None,
-        };
     }
     if body.contains('-') {
         return None;
@@ -687,9 +680,9 @@ mod tests {
             ("12/25/1990", None),
             ("9:00am", Some("9 am")),
             ("5:00p.m.", Some("5 p.m.")),
-            ("20:00.", Some("20 hundred.")),
-            ("06:00", Some("6 o'clock")),
-            ("12:00", Some("12 o'clock")),
+            ("20:00.", None),
+            ("06:00", None),
+            ("12:00", None),
             ("2026-12-01", None),
             ("23/09", None),
             ("31/02/2026", None),
