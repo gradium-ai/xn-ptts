@@ -487,11 +487,12 @@ fn meridiem(s: &str) -> bool {
     matches!(s.to_lowercase().as_str(), "am" | "pm" | "a.m" | "p.m" | "a.m." | "p.m.")
 }
 
-/// English dates written day first with their year, read "the 14th of March 2026", which the
-/// models read as a code, and a time on the hour joined to "am" or "pm", "9:00am" read "9 am".
-/// A date with points, "15.11.2026", is always day first; one with slashes only when the day is
-/// past 12, "14/03/2026", as "04/05/2026" may be American. ISO dates, a day and month without a
-/// year, and a time on its own, "10:00", stay.
+/// English dates with their year, read "the 14th of March 2026", which the models read as a
+/// code, and a time on the hour joined to "am" or "pm", "9:00am" read "9 am". A date with
+/// points, "15.11.2026", is always day first; one with slashes only when the day is past 12,
+/// "14/03/2026", as "04/05/2026" may be American. ISO dates, "2026-03-14", only from 1900 to
+/// 2099, so that codes of the same shape stay. A day and month without a year, and a time on
+/// its own, "10:00", stay.
 fn english(word: &str) -> Option<String> {
     const MONTHS: [&str; 12] = [
         "January",
@@ -516,7 +517,7 @@ fn english(word: &str) -> Option<String> {
     {
         return Some(format!("{hour} {}{end}", &body[at + 3..]));
     }
-    if body.contains('-') {
+    if body.contains('-') && !(body.starts_with("19") || body.starts_with("20")) {
         return None;
     }
     let Date { day, month, year } = full(body)?;
@@ -683,7 +684,13 @@ mod tests {
             ("20:00.", None),
             ("06:00", None),
             ("12:00", None),
-            ("2026-12-01", None),
+            ("2026-12-01", Some("the 1st of December 2026")),
+            ("1999-03-22.", Some("the 22nd of March 1999.")),
+            ("2026-77-10543", None),
+            ("2026-02-30", None),
+            ("1850-01-01", None),
+            ("2026-12-01T10:00", None),
+            ("2026-12", None),
             ("23/09", None),
             ("31/02/2026", None),
             ("00:00", None),
@@ -708,7 +715,9 @@ mod tests {
             for text in ["2026-03-14", "kl. 10.00", "14.03.2026", "den 14 mars"] {
                 assert_eq!(read_text(text, lang), text, "{lang:?} {text:?}");
             }
-            assert_eq!(local_dates("2026-03-14", lang), None);
+            if lang != Lang::En {
+                assert_eq!(local_dates("2026-03-14", lang), None);
+            }
         }
         assert_eq!(local_dates("14.03.2026", Lang::De), None);
         assert_eq!(

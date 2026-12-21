@@ -2373,7 +2373,7 @@ mod tests {
             (
                 Lang::En,
                 "Call 555-123-4567 before 2024-05-12, it costs 12345678.",
-                "Call 555 123 4 5 6 7 before 2024-05-12, it costs 12 million 345 thousand 678.",
+                "Call 555 123 4 5 6 7 before the 12th of May 2024, it costs 12 million 345 thousand 678.",
             ),
             (Lang::En, "Visit www.kyutai.fr today.", "Visit W-W-W dot kyutai dot F-R today."),
             (
