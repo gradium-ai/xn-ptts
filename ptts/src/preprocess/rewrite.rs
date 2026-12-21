@@ -445,6 +445,11 @@ pub(super) fn rewrite_text(
                     .flatten()
             })
             .or_else(|| {
+                (lang == Lang::En && rules.has("abbreviations"))
+                    .then(|| abbreviations::english(prev, &words[i..]))
+                    .flatten()
+            })
+            .or_else(|| {
                 rules
                     .has("local-dates")
                     .then(|| local_dates::span(prev, &words[i..], lang))

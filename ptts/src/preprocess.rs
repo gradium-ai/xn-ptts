@@ -1454,8 +1454,17 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
             {
                 res.push_spoken(if c == '<' { "less than" } else { "greater than" })
             }
-            '¾' if lang == Lang::En && !prev.is_some_and(|p: char| p.is_ascii_digit()) => {
-                res.push_spoken("three quarters")
+            // English "¾" is "three quarters", and "1½" "1 and a half".
+            '¼' | '½' | '¾' if lang == Lang::En => {
+                let part = match c {
+                    '¼' => "a quarter",
+                    '½' => "a half",
+                    _ => "three quarters",
+                };
+                match prev.is_some_and(|p: char| p.is_ascii_digit()) {
+                    true => res.push_spoken(&format!("and {part}")),
+                    false => res.push_spoken(part),
+                }
             }
             '❤' | '♥' => {
                 chars.next_if_eq(&'\u{FE0F}');
@@ -2428,10 +2437,7 @@ mod tests {
             ("C₈H₁₈ and ¹³C", "C8H18 and 13C"),
             ("ΔH, α and ω", "delta H, alpha and omega"),
             ("and/or, to/from, reality/the deity.", "and or, to from, reality the deity."),
-            (
-                "40 km/h, 5 mg/kg, c/o, 3/4, 05/04/2025",
-                "40 km/h, 5 mg/kg, c/o, 3/4, the 5th of April 2025",
-            ),
+            ("40 km/h, 5 mg/kg, c/o, 3/4, 05/04/2025", "40 km/h, 5 mg/kg, c/o, 3/4, 05/04/2025"),
             ("bǎohù zìjǐ in İstanbul, città", "baohù ziji in Istanbul, città"),
         ];
         for (input, expected) in en {

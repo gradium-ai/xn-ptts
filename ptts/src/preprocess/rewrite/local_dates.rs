@@ -330,6 +330,9 @@ const NOT_BEFORE_A_DATE: &[&str] = &[
 ///
 /// Swedish reads a date with "den" before it, which is added when the text has none.
 pub(super) fn span(prev: Option<&str>, words: &[&str], lang: Lang) -> Option<(String, usize)> {
+    if lang == Lang::En {
+        return english_hour_before_meridiem(words);
+    }
     let local = local(lang)?;
     let word = *words.first()?;
     let (reading, used) = read(prev, words, local)?;
@@ -472,10 +475,23 @@ pub(super) fn local_dates(word: &str, lang: Lang) -> Option<String> {
     Some(format!("{den}{}{end}", full(body)?.read(local)))
 }
 
-/// English dates written day first with their year, "14/03/2026" and "15.11.2026", read "the
-/// 14th of March 2026", and times on the hour, "10:00" read "10 o'clock" and "20:00" "20
-/// hundred". The models read the digits of either as a code. ISO dates and a day and month
-/// without a year stay: the order of "12/10" is not known.
+/// An English time on the hour before "am" or "pm", "9:00 am", read "9 am".
+fn english_hour_before_meridiem(words: &[&str]) -> Option<(String, usize)> {
+    let [word, next, ..] = words else { return None };
+    let hour = number(word.strip_suffix(":00")?, 2).filter(|h| (1..=12).contains(h))?;
+    meridiem(split_suffix(next).0).then(|| (hour.to_string(), 1))
+}
+
+/// Whether `s` is "am" or "pm", in any case, with or without points.
+fn meridiem(s: &str) -> bool {
+    matches!(s.to_lowercase().as_str(), "am" | "pm" | "a.m" | "p.m" | "a.m." | "p.m.")
+}
+
+/// English dates written day first with their year, read "the 14th of March 2026", and times
+/// on the hour, "10:00" read "10 o'clock" and "20:00" "20 hundred". The models read the digits
+/// of either as a code. A date with points, "15.11.2026", is always day first; one with
+/// slashes only when the day is past 12, "14/03/2026", as "04/05/2026" may be American. ISO
+/// dates and a day and month without a year stay.
 fn english(word: &str) -> Option<String> {
     const MONTHS: [&str; 12] = [
         "January",
@@ -492,6 +508,14 @@ fn english(word: &str) -> Option<String> {
         "December",
     ];
     let (body, end) = split_suffix(word);
+    // "9:00am", "9:00p.m."
+    let lower = body.to_lowercase();
+    if let Some(at) = lower.find(":00")
+        && meridiem(&lower[at + 3..])
+        && let Some(hour) = number(&body[..at], 2).filter(|h| (1..=12).contains(h))
+    {
+        return Some(format!("{hour} {}{end}", &body[at + 3..]));
+    }
     if let Some(hour) = body.strip_suffix(":00").and_then(|h| number(h, 2)) {
         return match hour {
             1..=12 => Some(format!("{hour} o'clock{end}")),
@@ -503,6 +527,9 @@ fn english(word: &str) -> Option<String> {
         return None;
     }
     let Date { day, month, year } = full(body)?;
+    if body.contains('/') && day <= 12 {
+        return None;
+    }
     let th = match day {
         1 | 21 | 31 => "st",
         2 | 22 => "nd",
@@ -653,9 +680,13 @@ mod tests {
         let cases = [
             ("14/03/2026", Some("the 14th of March 2026")),
             ("15.11.2026.", Some("the 15th of November 2026.")),
-            ("01/01/2027,", Some("the 1st of January 2027,")),
-            ("03/02/2026", Some("the 3rd of February 2026")),
             ("22/02/2026", Some("the 22nd of February 2026")),
+            ("05.01.2027", Some("the 5th of January 2027")),
+            ("01/01/2027,", None),
+            ("04/05/2026", None),
+            ("12/25/1990", None),
+            ("9:00am", Some("9 am")),
+            ("5:00p.m.", Some("5 p.m.")),
             ("20:00.", Some("20 hundred.")),
             ("06:00", Some("6 o'clock")),
             ("12:00", Some("12 o'clock")),
@@ -669,6 +700,13 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(local_dates(input, Lang::En).as_deref(), expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn english_hours_before_am_and_pm() {
+        assert_eq!(read_text("open at 9:00 am and 5:00 PM.", Lang::En), "open at 9 am and 5 PM.");
+        assert_eq!(read_text("at 9:00 sharp", Lang::En), "at 9:00 sharp");
+        assert_eq!(read_text("at 13:00 pm", Lang::En), "at 13:00 pm");
     }
 
     #[test]

@@ -183,11 +183,19 @@ fn ratio(body: &str) -> Option<String> {
 }
 
 /// A version with one point after a "v", "v2.4", read "V 2 point 4": the model otherwise runs
-/// the digits together.
+/// the digits together. A part after the point with a leading zero is read digit by digit,
+/// "v10.04" as "V 10 point oh 4".
 fn version(body: &str) -> Option<String> {
     let rest = body.strip_prefix(['v', 'V'])?;
     let (major, minor) = rest.split_once('.')?;
-    (all_digits(major) && all_digits(minor)).then(|| format!("V {major} point {minor}"))
+    if !(all_digits(major) && all_digits(minor)) {
+        return None;
+    }
+    let minor = match minor.len() > 1 && minor.starts_with('0') {
+        true => minor.chars().map(|c| if c == '0' { "oh".into() } else { c.to_string() }),
+        false => return Some(format!("V {major} point {minor}")),
+    };
+    Some(format!("V {major} point {}", minor.collect::<Vec<_>>().join(" ")))
 }
 
 /// A range with a decimal at either end, "4,2-3,9 milioni" or "1-2.5 kg", each end read as the
@@ -998,6 +1006,8 @@ mod tests {
             ("2:03:45", None),
             ("v2.4.", Some("V 2 point 4.")),
             ("v2.4.1", None),
+            ("v10.04", Some("V 10 point oh 4")),
+            ("v1.28", Some("V 1 point 28")),
             ("12:30", None),
             ("10-15", Some("10 to 15")),
             ("1445-1450", Some("1445 to 1450")),
