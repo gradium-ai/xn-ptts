@@ -1,6 +1,17 @@
 use super::split_suffix;
 use crate::preprocess::Lang;
 
+/// The days of the week in [`EN`].
+const DAYS: &[(&str, &str)] = &[
+    ("Mon.", "Monday"),
+    ("Tue.", "Tuesday"),
+    ("Wed.", "Wednesday"),
+    ("Thu.", "Thursday"),
+    ("Fri.", "Friday"),
+    ("Sat.", "Saturday"),
+    ("Sun.", "Sunday"),
+];
+
 const EN: &[(&str, &str)] = &[
     ("Lt", "Lieutenant"),
     ("Lt.", "Lieutenant"),
@@ -52,6 +63,8 @@ const EN: &[(&str, &str)] = &[
     ("dept.", "department"),
     ("Dept.", "Department"),
     ("vs.", "versus"),
+    ("fl.", "floor"),
+    ("Est.", "Estimated"),
     ("w/", "with"),
     ("W/", "With"),
     ("w/o", "without"),
@@ -182,6 +195,15 @@ pub(super) fn abbreviations(word: &str, lang: Lang) -> Option<String> {
         return None;
     }
     let (body, suffix) = split_suffix(word);
+    // A range of days, "Mon.-Fri.", read "Monday to Friday".
+    if let Some((from, to)) = body.split_once('-') {
+        let day = |s: &str| {
+            let s = s.strip_suffix('.').unwrap_or(s);
+            DAYS.iter().find(|(short, _)| short.strip_suffix('.') == Some(s)).map(|(_, day)| *day)
+        };
+        let suffix = suffix.strip_prefix('.').unwrap_or(suffix);
+        return Some(format!("{} to {}{suffix}", day(from)?, day(to)?));
+    }
     let (abbreviation, suffix) = match suffix.strip_prefix('.') {
         Some(rest) => (&word[..body.len() + 1], rest),
         None => (body, suffix),
@@ -216,6 +238,12 @@ mod tests {
             ("Thu.", Some("Thursday")),
             ("ed.", Some("edition")),
             ("w/o", Some("without")),
+            ("Mon.-Fri,", Some("Monday to Friday,")),
+            ("Mon-Fri.", Some("Monday to Friday")),
+            ("Mon.-Fri.", Some("Monday to Friday")),
+            ("Mon-Foo", None),
+            ("fl.", Some("floor")),
+            ("Est.", Some("Estimated")),
             ("Col", None),
             ("dec.", None),
             ("Sun", None),

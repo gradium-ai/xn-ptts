@@ -1,5 +1,6 @@
 //! Dates and clock times in Swedish and Norwegian: "2026-03-14" becomes "den fjortonde mars
-//! 2026", "14.03.2026" in Norwegian "fjortende mars 2026", and "kl. 10.00" "klockan 10".
+//! 2026", "14.03.2026" in Norwegian "fjortende mars 2026", and "kl. 10.00" "klockan 10". English
+//! has a few of its own, in [`english`].
 //!
 //! The day is read as an ordinal word and the month by its name, which the models cannot tell
 //! from the digits. The year and the hours stay digits, which they read on their own.
@@ -462,10 +463,53 @@ fn clock(word: &str, words: &[&str], local: &Local) -> Option<(String, usize)> {
 /// The rule's word-level reading, for a word read on its own: a whole date with its year,
 /// "2026-03-14", in Swedish and Norwegian. The rest needs the words around it, in [`span`].
 pub(super) fn local_dates(word: &str, lang: Lang) -> Option<String> {
+    if lang == Lang::En {
+        return english(word);
+    }
     let local = local(lang)?;
     let (body, end) = split_suffix(word);
     let den = if local.den { "den " } else { "" };
     Some(format!("{den}{}{end}", full(body)?.read(local)))
+}
+
+/// English dates written day first with their year, "14/03/2026" and "15.11.2026", read "the
+/// 14th of March 2026", and times on the hour, "10:00" read "10 o'clock" and "20:00" "20
+/// hundred". The models read the digits of either as a code. ISO dates and a day and month
+/// without a year stay: the order of "12/10" is not known.
+fn english(word: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let (body, end) = split_suffix(word);
+    if let Some(hour) = body.strip_suffix(":00").and_then(|h| number(h, 2)) {
+        return match hour {
+            1..=12 => Some(format!("{hour} o'clock{end}")),
+            13..=23 => Some(format!("{hour} hundred{end}")),
+            _ => None,
+        };
+    }
+    if body.contains('-') {
+        return None;
+    }
+    let Date { day, month, year } = full(body)?;
+    let th = match day {
+        1 | 21 | 31 => "st",
+        2 | 22 => "nd",
+        3 | 23 => "rd",
+        _ => "th",
+    };
+    Some(format!("the {day}{th} of {} {}{end}", MONTHS[month - 1], year?))
 }
 
 #[cfg(test)]
@@ -605,6 +649,29 @@ mod tests {
     }
 
     #[test]
+    fn english_dates_and_hours() {
+        let cases = [
+            ("14/03/2026", Some("the 14th of March 2026")),
+            ("15.11.2026.", Some("the 15th of November 2026.")),
+            ("01/01/2027,", Some("the 1st of January 2027,")),
+            ("03/02/2026", Some("the 3rd of February 2026")),
+            ("22/02/2026", Some("the 22nd of February 2026")),
+            ("20:00.", Some("20 hundred.")),
+            ("06:00", Some("6 o'clock")),
+            ("12:00", Some("12 o'clock")),
+            ("2026-12-01", None),
+            ("23/09", None),
+            ("31/02/2026", None),
+            ("00:00", None),
+            ("10:30", None),
+            ("24:00", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(local_dates(input, Lang::En).as_deref(), expected, "{input:?}");
+        }
+    }
+
+    #[test]
     fn only_swedish_and_norwegian() {
         for lang in [Lang::En, Lang::De, Lang::Fr, Lang::Nl, Lang::Fi] {
             for text in ["2026-03-14", "kl. 10.00", "14.03.2026", "den 14 mars"] {
@@ -612,6 +679,7 @@ mod tests {
             }
             assert_eq!(local_dates("2026-03-14", lang), None);
         }
+        assert_eq!(local_dates("14.03.2026", Lang::De), None);
         assert_eq!(
             local_dates("2026-03-14.", Lang::Sv).as_deref(),
             Some("den fjortonde mars 2026.")

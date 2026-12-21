@@ -647,6 +647,15 @@ impl Lang {
                 "kuutiometriä",
                 "kuutiosenttimetriä",
             ],
+            Lang::En => [
+                "square meters",
+                "square kilometers",
+                "square centimeters",
+                "square millimeters",
+                "square miles",
+                "cubic meters",
+                "cubic centimeters",
+            ],
             Lang::Nl => [
                 "vierkante meter",
                 "vierkante kilometer",
@@ -1166,6 +1175,15 @@ fn fullwidth(c: char) -> Option<char> {
 
 /// Whether one space and then an amount follow, as after the symbol of "€ 5,50": digits that
 /// do not run into a dash, which would make them a range.
+/// Whether `chars` start with digits that end the word, "15" in "#15." but not in "#15-B".
+fn plain_number(mut chars: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut digits = 0;
+    while chars.next_if(char::is_ascii_digit).is_some() {
+        digits += 1;
+    }
+    digits > 0 && chars.peek().is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '-' | '/'))
+}
+
 fn spaced_amount_follows(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
     let mut ahead = chars.clone();
     ahead.next().is_some_and(char::is_whitespace)
@@ -1422,6 +1440,22 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
             }
             '#' if lang.spells_number_sign() && chars.peek().is_some_and(char::is_ascii_digit) => {
                 res.push_spoken(lang.number_sign())
+            }
+            // English "#15" is "number 15"; a code after it, "#A12", "#2026-77", stays as written.
+            '#' if lang == Lang::En && plain_number(chars.clone()) => {
+                res.push_spoken(lang.number_sign())
+            }
+            // English "< 100" and "> 50" on their own before a number: the model otherwise
+            // reads "is less than".
+            '<' | '>'
+                if lang == Lang::En
+                    && prev.is_none_or(char::is_whitespace)
+                    && chars.clone().find(|c| *c != ' ').is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                res.push_spoken(if c == '<' { "less than" } else { "greater than" })
+            }
+            '¾' if lang == Lang::En && !prev.is_some_and(|p: char| p.is_ascii_digit()) => {
+                res.push_spoken("three quarters")
             }
             '❤' | '♥' => {
                 chars.next_if_eq(&'\u{FE0F}');
@@ -2126,7 +2160,7 @@ mod tests {
         assert_eq!(none("21°C", Lang::En), "21 degrees Celsius");
         assert_eq!(none("R&D, #1", Lang::Sv), "R&D, nummer 1");
         assert_eq!(none("Tom & Jerry", Lang::Sv), "Tom och Jerry");
-        assert_eq!(none("Tom & Jerry #1", Lang::En), "Tom & Jerry #1");
+        assert_eq!(none("Tom & Jerry #1", Lang::En), "Tom & Jerry number 1");
         // A decimal stays one run in Japanese.
         assert_eq!(none("重さは2.5キロです。", Lang::Ja), "重 さ は 2.5 キ ロ で す 。");
         assert_eq!(none("1,500円", Lang::Ja), "1,500 円 。");
@@ -2339,7 +2373,7 @@ mod tests {
                 "Voir H-T-T-P-S deux-points slash slash W-W-W point kyutai point F-R.",
             ),
             // Times and dates are opt-in.
-            (Lang::En, "It's 1:06pm on 20/12/2015.", "It's 1:06pm on 20/12/2015."),
+            (Lang::En, "It's 1:06pm on 20/12/2015.", "It's 1:06pm on the 20th of December 2015."),
         ];
         for (lang, input, expected) in cases {
             assert_eq!(normalize_text(input, lang, Rules::DEFAULT), expected, "{input:?}");
@@ -2394,7 +2428,10 @@ mod tests {
             ("C₈H₁₈ and ¹³C", "C8H18 and 13C"),
             ("ΔH, α and ω", "delta H, alpha and omega"),
             ("and/or, to/from, reality/the deity.", "and or, to from, reality the deity."),
-            ("40 km/h, 5 mg/kg, c/o, 3/4, 05/04/2025", "40 km/h, 5 mg/kg, c/o, 3/4, 05/04/2025"),
+            (
+                "40 km/h, 5 mg/kg, c/o, 3/4, 05/04/2025",
+                "40 km/h, 5 mg/kg, c/o, 3/4, the 5th of April 2025",
+            ),
             ("bǎohù zìjǐ in İstanbul, città", "baohù ziji in Istanbul, città"),
         ];
         for (input, expected) in en {
@@ -2492,7 +2529,7 @@ mod tests {
         );
         assert_eq!(
             normalize_text("It's 1:06pm on 20/12/2015.", Lang::En, Rules::ALL),
-            "It's 1-06 PM on 20-12 2015."
+            "It's 1-06 PM on the 20th of December 2015."
         );
         assert_eq!(normalize_text("Um 08:20 Uhr.", Lang::De, Rules::ALL), "Um 8 Uhr 20 Uhr.");
     }

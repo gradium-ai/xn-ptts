@@ -32,6 +32,11 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
     if let Some(range) = range(body, lang) {
         return Some(format!("{range}{end}"));
     }
+    if lang == Lang::En
+        && let Some(read) = ratio(body).or_else(|| version(body))
+    {
+        return Some(format!("{read}{end}"));
+    }
     // Arabic marks a year's calendar with a letter: "2024م" (Gregorian) is read as the year
     // alone, "1445هـ" with the calendar's name.
     if lang == Lang::Ar {
@@ -119,8 +124,8 @@ fn range(body: &str, lang: Lang) -> Option<String> {
     if let Some(range) = decimal_range(from, to, lang) {
         return Some(range);
     }
-    // German ranges start from a single digit too: "8-10 Stunden", "0-2 Jahren".
-    let shortest = if lang == Lang::De { 1 } else { 2 };
+    // German and English ranges start from a single digit too: "8-10 Stunden", "3-5 days".
+    let shortest = if matches!(lang, Lang::De | Lang::En) { 1 } else { 2 };
     let small = |s: &str| {
         (shortest..=3).contains(&s.len()) && all_digits(s) && (s.len() == 1 || !s.starts_with('0'))
     };
@@ -142,6 +147,47 @@ fn range(body: &str, lang: Lang) -> Option<String> {
         return None;
     }
     Some(format!("{from} {} {to}", range_word(lang)?))
+}
+
+/// English readings that need the word before: opening hours, "open 9-5" read "open 9 to 5"
+/// though the range runs down, and a unit after a number, "180 hp" read "180 horsepower" and
+/// "2 m" "2 meters".
+pub(super) fn after(prev: Option<&str>, word: &str) -> Option<String> {
+    let prev = prev?;
+    let (body, end) = split_suffix(word);
+    let hour =
+        |s: &str| s.len() <= 2 && all_digits(s) && (1..=12).contains(&s.parse().unwrap_or(0));
+    let open = ["open", "opens", "hours"].contains(&split_suffix(prev).0.to_lowercase().as_str());
+    if open && let Some((from, to)) = body.split_once('-').filter(|(f, t)| hour(f) && hour(t)) {
+        return Some(format!("{from} to {to}{end}"));
+    }
+    if !prev.ends_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let unit = match body {
+        "hp" => "horsepower",
+        "m" if prev == "1" => "meter",
+        "m" => "meters",
+        _ => return None,
+    };
+    Some(format!("{unit}{end}"))
+}
+
+/// A ratio, "16:9", "1:25,000": a colon before a single digit or a grouped number, which no time
+/// has, read "16 to 9".
+fn ratio(body: &str) -> Option<String> {
+    let (from, to) = body.split_once(':')?;
+    let grouped = to.contains(',') && number_words(to, Lang::En)?.1.is_empty();
+    let fits = (1..=3).contains(&from.len()) && all_digits(from) && (to.len() == 1 || grouped);
+    fits.then(|| format!("{from} to {}", number_words(to, Lang::En).map_or(to.into(), |r| r.0)))
+}
+
+/// A version with one point after a "v", "v2.4", read "V 2 point 4": the model otherwise runs
+/// the digits together.
+fn version(body: &str) -> Option<String> {
+    let rest = body.strip_prefix(['v', 'V'])?;
+    let (major, minor) = rest.split_once('.')?;
+    (all_digits(major) && all_digits(minor)).then(|| format!("V {major} point {minor}"))
 }
 
 /// A range with a decimal at either end, "4,2-3,9 milioni" or "1-2.5 kg", each end read as the
@@ -900,6 +946,24 @@ mod tests {
     }
 
     #[test]
+    fn readings_after_a_word() {
+        let cases = [
+            ("open", "9-5,", Some("9 to 5,")),
+            ("Open", "9-5.", Some("9 to 5.")),
+            ("Score", "3-2.", None),
+            ("open", "13-5", None),
+            ("180", "hp.", Some("horsepower.")),
+            ("2", "m", Some("meters")),
+            ("1", "m.", Some("meter.")),
+            ("1 point 5", "m", Some("meters")),
+            ("Room", "m", None),
+        ];
+        for (prev, word, expected) in cases {
+            assert_eq!(after(Some(prev), word).as_deref(), expected, "{prev:?} {word:?}");
+        }
+    }
+
+    #[test]
     fn numbers_are_read_out() {
         let cases = [
             ("0", Some("0")),
@@ -924,7 +988,16 @@ mod tests {
             ("20-25", Some("20 to 25")),
             ("10-5", None),
             ("22-22", None),
-            ("3-5", None),
+            ("3-5", Some("3 to 5")),
+            ("1-3,", Some("1 to 3,")),
+            ("8-10", Some("8 to 10")),
+            ("3-2", None),
+            ("16:9.", Some("16 to 9.")),
+            ("1:25,000", Some("1 to 25 thousand")),
+            ("2:1", Some("2 to 1")),
+            ("2:03:45", None),
+            ("v2.4.", Some("V 2 point 4.")),
+            ("v2.4.1", None),
             ("12:30", None),
             ("10-15", Some("10 to 15")),
             ("1445-1450", Some("1445 to 1450")),
