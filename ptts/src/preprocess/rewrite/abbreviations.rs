@@ -212,11 +212,29 @@ pub(super) fn abbreviations(word: &str, lang: Lang) -> Option<String> {
 }
 
 /// English abbreviations read by the words around them: "fl. oz." is "fluid ounces", "fl." after
-/// a floor's number "floor", and "Est." before a year "Established".
+/// a floor's number "floor", "Est." before a year "Established", and "St." after a name and not
+/// before one "Street" ("Main St.", but "St. Louis"). A Roman numeral after "Chapter", "Part",
+/// "War" and the like is read as a number, "Chapter IV" as "Chapter 4".
 pub(super) fn english(prev: Option<&str>, words: &[&str]) -> Option<(String, usize)> {
     let first = *words.first()?;
     let next = words.get(1).map(|w| split_suffix(w));
+    let capitalized = |w: &str| w.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    if let Some(prev) = prev
+        && ROMAN_AFTER.contains(&split_suffix(prev).0)
+        && let (body, end) = split_suffix(first)
+        && let Some(n) = roman(body)
+    {
+        return Some((format!("{n}{end}"), 1));
+    }
     match split_suffix(first) {
+        ("St", end)
+            if end.starts_with('.')
+                && prev.is_some_and(capitalized)
+                && next.is_none_or(|(body, _)| !capitalized(body)) =>
+        {
+            let end = if next.is_some() { &end[1..] } else { end };
+            Some((format!("Street{end}"), 1))
+        }
         ("fl", ".") if next.is_some_and(|(body, _)| body == "oz") => {
             let end = next?.1;
             Some((format!("fluid ounces{}", end.strip_prefix('.').unwrap_or(end)), 2))
@@ -231,6 +249,34 @@ pub(super) fn english(prev: Option<&str>, words: &[&str]) -> Option<(String, usi
         }
         _ => None,
     }
+}
+
+/// The words a Roman numeral is a number after, capitalized as in a title: "Chapter IV", "World
+/// War II". A lower case "chapter I" may be the pronoun.
+const ROMAN_AFTER: &[&str] = &[
+    "Chapter", "Part", "Volume", "Vol.", "Book", "Act", "Article", "Phase", "Episode", "Season",
+    "War", "Section", "Appendix", "Stage", "Round", "Level", "Tier",
+];
+
+/// The value of a Roman numeral up to 89 written the usual way, "IV", "XIV"; a single letter only
+/// for "I", "V" and "X".
+fn roman(s: &str) -> Option<u32> {
+    let value = |c| match c {
+        'I' => Some(1),
+        'V' => Some(5),
+        'X' => Some(10),
+        'L' => Some(50),
+        _ => None,
+    };
+    let values = s.chars().map(value).collect::<Option<Vec<u32>>>()?;
+    let n = values.iter().enumerate().fold(0, |n, (i, &v)| match values.get(i + 1) {
+        Some(&w) if w > v => n - v as i32,
+        _ => n + v as i32,
+    });
+    let n = u32::try_from(n).ok().filter(|n| (1..90).contains(n))?;
+    let tens = ["", "X", "XX", "XXX", "XL", "L", "LX", "LXX", "LXXX"][n as usize / 10];
+    let ones = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"][n as usize % 10];
+    (format!("{tens}{ones}") == s && s != "L").then_some(n)
 }
 
 /// Whether `word` names a floor: "3rd", "ground", "top".
@@ -311,6 +357,19 @@ mod tests {
         assert_eq!(en(Some("ground"), &["fl.,", "then"]), Some(("floor,".into(), 1)));
         assert_eq!(en(Some("the"), &["fl."]), None);
         assert_eq!(en(None, &["Est.", "1998."]), Some(("Established".into(), 1)));
+        assert_eq!(en(Some("Main"), &["St."]), Some(("Street.".into(), 1)));
+        assert_eq!(en(Some("Main"), &["St.", "now"]), Some(("Street".into(), 1)));
+        assert_eq!(en(Some("Main"), &["St.,", "now"]), Some(("Street,".into(), 1)));
+        assert_eq!(en(Some("Visit"), &["St.", "Louis"]), None);
+        assert_eq!(en(Some("on"), &["St."]), None);
+        assert_eq!(en(Some("Chapter"), &["IV"]), Some(("4".into(), 1)));
+        assert_eq!(en(Some("War"), &["II."]), Some(("2.".into(), 1)));
+        assert_eq!(en(Some("War"), &["I"]), Some(("1".into(), 1)));
+        assert_eq!(en(Some("Part"), &["XIV"]), Some(("14".into(), 1)));
+        assert_eq!(en(Some("chapter"), &["I"]), None);
+        assert_eq!(en(Some("Chapter"), &["IIII"]), None);
+        assert_eq!(en(Some("Chapter"), &["L"]), None);
+        assert_eq!(en(Some("Chapter"), &["Seven"]), None);
         assert_eq!(en(None, &["Est.", "arrival"]), None);
         assert_eq!(ranks(&["Lt", "Col", "Vann"], Lang::En), Some(("Lieutenant Colonel".into(), 2)));
         assert_eq!(ranks(&["Lt", "Vann"], Lang::En), None);
