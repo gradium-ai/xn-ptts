@@ -1,6 +1,17 @@
 use super::split_suffix;
 use crate::preprocess::Lang;
 
+/// The days of the week in [`EN`].
+const DAYS: &[(&str, &str)] = &[
+    ("Mon.", "Monday"),
+    ("Tue.", "Tuesday"),
+    ("Wed.", "Wednesday"),
+    ("Thu.", "Thursday"),
+    ("Fri.", "Friday"),
+    ("Sat.", "Saturday"),
+    ("Sun.", "Sunday"),
+];
+
 const EN: &[(&str, &str)] = &[
     ("Lt", "Lieutenant"),
     ("Lt.", "Lieutenant"),
@@ -52,6 +63,7 @@ const EN: &[(&str, &str)] = &[
     ("dept.", "department"),
     ("Dept.", "Department"),
     ("vs.", "versus"),
+    ("Est.", "Estimated"),
     ("w/", "with"),
     ("W/", "With"),
     ("w/o", "without"),
@@ -182,12 +194,52 @@ pub(super) fn abbreviations(word: &str, lang: Lang) -> Option<String> {
         return None;
     }
     let (body, suffix) = split_suffix(word);
+    // A range of days, "Mon.-Fri.", read "Monday to Friday".
+    if let Some((from, to)) = body.split_once('-') {
+        let day = |s: &str| {
+            let s = s.strip_suffix('.').unwrap_or(s);
+            DAYS.iter().find(|(short, _)| short.strip_suffix('.') == Some(s)).map(|(_, day)| *day)
+        };
+        let suffix = suffix.strip_prefix('.').unwrap_or(suffix);
+        return Some(format!("{} to {}{suffix}", day(from)?, day(to)?));
+    }
     let (abbreviation, suffix) = match suffix.strip_prefix('.') {
         Some(rest) => (&word[..body.len() + 1], rest),
         None => (body, suffix),
     };
     let (_, expansion) = EN.iter().find(|(short, _)| *short == abbreviation)?;
     Some(format!("{expansion}{suffix}"))
+}
+
+/// English abbreviations read by the words around them: "fl. oz." is "fluid ounces", "fl." after
+/// a floor's number "floor", and "Est." before a year "Established".
+pub(super) fn english(prev: Option<&str>, words: &[&str]) -> Option<(String, usize)> {
+    let first = *words.first()?;
+    let next = words.get(1).map(|w| split_suffix(w));
+    match split_suffix(first) {
+        ("fl", ".") if next.is_some_and(|(body, _)| body == "oz") => {
+            let end = next?.1;
+            Some((format!("fluid ounces{}", end.strip_prefix('.').unwrap_or(end)), 2))
+        }
+        ("fl", end) if prev.is_some_and(floor_number) => {
+            Some((format!("floor{}", end.strip_prefix('.').unwrap_or(end)), 1))
+        }
+        ("Est", ".")
+            if next.is_some_and(|(b, _)| b.len() == 4 && b.bytes().all(|c| c.is_ascii_digit())) =>
+        {
+            Some(("Established".into(), 1))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `word` names a floor: "3rd", "ground", "top".
+fn floor_number(word: &str) -> bool {
+    let word = word.to_lowercase();
+    let ordinal = ["st", "nd", "rd", "th"].iter().any(|s| {
+        word.strip_suffix(s).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    });
+    ordinal || matches!(word.as_str(), "ground" | "top" | "first" | "second" | "third" | "fourth")
 }
 
 pub(super) fn ranks(words: &[&str], lang: Lang) -> Option<(String, usize)> {
@@ -216,6 +268,12 @@ mod tests {
             ("Thu.", Some("Thursday")),
             ("ed.", Some("edition")),
             ("w/o", Some("without")),
+            ("Mon.-Fri,", Some("Monday to Friday,")),
+            ("Mon-Fri.", Some("Monday to Friday")),
+            ("Mon.-Fri.", Some("Monday to Friday")),
+            ("Mon-Foo", None),
+            ("fl.", None),
+            ("Est.", Some("Estimated")),
             ("Col", None),
             ("dec.", None),
             ("Sun", None),
@@ -247,6 +305,13 @@ mod tests {
         assert_eq!(so_called(Some("en"), "s.k.", Lang::Sv).as_deref(), Some("så kallad"));
         assert_eq!(so_called(Some("de"), "s.k.,", Lang::Sv).as_deref(), Some("så kallade,"));
         assert_eq!(so_called(Some("ett"), "s.k.", Lang::No), None);
+        let en = english;
+        assert_eq!(en(Some("8"), &["fl.", "oz."]), Some(("fluid ounces".into(), 2)));
+        assert_eq!(en(Some("3rd"), &["fl."]), Some(("floor".into(), 1)));
+        assert_eq!(en(Some("ground"), &["fl.,", "then"]), Some(("floor,".into(), 1)));
+        assert_eq!(en(Some("the"), &["fl."]), None);
+        assert_eq!(en(None, &["Est.", "1998."]), Some(("Established".into(), 1)));
+        assert_eq!(en(None, &["Est.", "arrival"]), None);
         assert_eq!(ranks(&["Lt", "Col", "Vann"], Lang::En), Some(("Lieutenant Colonel".into(), 2)));
         assert_eq!(ranks(&["Lt", "Vann"], Lang::En), None);
     }

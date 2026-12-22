@@ -391,6 +391,14 @@ pub(super) fn rewrite_text(
             i += 1;
             continue;
         }
+        if lang == Lang::En
+            && rules.has("numbers")
+            && let Some(read) = numbers::after(prev, words[i])
+        {
+            out.push(read);
+            i += 1;
+            continue;
+        }
         // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
         if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
             out.push(unclaimed(words[i]));
@@ -434,6 +442,11 @@ pub(super) fn rewrite_text(
                 rules
                     .has("abbreviations")
                     .then(|| abbreviations::ranks(&words[i..], lang))
+                    .flatten()
+            })
+            .or_else(|| {
+                (lang == Lang::En && rules.has("abbreviations"))
+                    .then(|| abbreviations::english(prev, &words[i..]))
                     .flatten()
             })
             .or_else(|| {
