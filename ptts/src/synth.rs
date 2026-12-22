@@ -1815,9 +1815,18 @@ impl SynthBuilder {
 
     /// Load the checkpoint, choosing the device and weight format from
     /// [`Self::device`] and [`Self::quant`].
-    pub fn build(self) -> Result<Synth> {
+    pub fn build(mut self) -> Result<Synth> {
         if let Some(warning) = self.normalize.language_warning(&self.config.languages) {
             tracing::warn!("{warning}");
+        }
+        // A checkpoint with a `lang` conditioner (the language as a summed LUT, audium's
+        // tts_pocket_duration_delta_lang) takes it from the normalization language unless the
+        // caller set it with `condition("lang", ..)`.
+        if self.config.conditioners.iter().any(|c| c.name() == "lang")
+            && !self.conditions.contains_key("lang")
+            && self.normalize.as_str() != "none"
+        {
+            self.conditions.insert("lang".to_string(), self.normalize.as_str().to_string());
         }
         let device = self.device.resolve_for(self.quant);
         self.quant.check_device(device)?;
