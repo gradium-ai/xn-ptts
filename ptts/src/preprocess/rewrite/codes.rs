@@ -8,6 +8,9 @@ use crate::preprocess::{Lang, Rules};
 
 /// A file name, a path or a code, read out in `lang`.
 pub(super) fn codes(word: &str, lang: Lang) -> Option<String> {
+    if lang == Lang::En {
+        return english_letters(word);
+    }
     letters::names(lang)?;
     let (body, suffix) = split_suffix(word);
     // Finnish inflects a name or a code after a colon ("AB-4471-Z:n", "B12:ssa"). The ending
@@ -25,6 +28,33 @@ pub(super) fn codes(word: &str, lang: Lang) -> Option<String> {
     };
     let read = file(body, lang).or_else(|| code(body, lang))?;
     Some(format!("{read}{suffix}"))
+}
+
+/// The letters of an English dash code spelled one by one, so the model reads them as letters
+/// and not as a word: "INV-00928" becomes "I N V-00928". A part of two or three capitals is
+/// spelled, and one of four without a vowel; "SAVE-20" stays.
+fn english_letters(word: &str) -> Option<String> {
+    let (body, end) = split_suffix(word);
+    let mut parts = body.split('-');
+    let first = parts.next()?;
+    let code = first.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && parts.clone().count() > 0
+        && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && body.bytes().any(|b| b.is_ascii_digit());
+    if !code {
+        return None;
+    }
+    let spell = |p: &str| {
+        let caps = p.bytes().all(|b| b.is_ascii_uppercase());
+        let vowel = p.contains(['A', 'E', 'I', 'O', 'U']);
+        match p.len() {
+            2 | 3 if caps => p.chars().map(String::from).collect::<Vec<_>>().join(" "),
+            4 if caps && !vowel => p.chars().map(String::from).collect::<Vec<_>>().join(" "),
+            _ => p.to_string(),
+        }
+    };
+    let read = body.split('-').map(spell).collect::<Vec<_>>().join("-");
+    (read != body).then(|| format!("{read}{end}"))
 }
 
 /// The characters an address, a path or a file name is made of.
@@ -342,8 +372,8 @@ mod tests {
         for input in declined {
             assert_eq!(codes(input, Lang::Fi), None, "{input:?}");
         }
-        // The serving stack's languages keep its rules.
-        assert_eq!(codes("AB-4471-Z", Lang::En), None);
+        // The serving stack's languages keep its rules; English spells a code's letters alone.
+        assert_eq!(codes("AB-4471-Z", Lang::En).as_deref(), Some("A B-4471-Z"));
         assert_eq!(codes("report.pdf", Lang::De), None);
     }
 
@@ -369,5 +399,24 @@ mod tests {
         assert_eq!(within("Wi-Fiのパスワード", Lang::Ja, rules), None);
         assert_eq!(within("IDは1,500円です", Lang::Ja, rules), None);
         assert_eq!(within("ABC123です", Lang::Ja, rules), None);
+    }
+
+    #[test]
+    fn english_code_letters_are_spelled() {
+        let cases = [
+            ("INV-00928", Some("I N V-00928")),
+            ("KT-738-RP.", Some("K T-738-R P.")),
+            ("BLK-M-2024", Some("B L K-M-2024")),
+            ("HP-V2-114", Some("H P-V2-114")),
+            ("SAVE-20", None),
+            ("COVID-19", None),
+            ("B-52", None),
+            ("Wi-Fi", None),
+            ("UK-based", None),
+            ("Q3-2026", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(codes(input, Lang::En).as_deref(), expected, "{input:?}");
+        }
     }
 }

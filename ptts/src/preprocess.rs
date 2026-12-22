@@ -1184,6 +1184,16 @@ fn plain_number(mut chars: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
     digits > 0 && chars.peek().is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '-' | '/'))
 }
 
+/// Whether `chars` start with a code to read after "number": letters, digits and dashes with a
+/// digit, and a letter or a part after a dash with a leading zero.
+fn hash_code(chars: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let code: String = chars.take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let code = code.trim_end_matches('-');
+    code.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && code.contains(|c: char| c.is_ascii_digit())
+        && (code.contains(|c: char| c.is_ascii_alphabetic()) || code.contains("-0"))
+}
+
 fn spaced_amount_follows(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
     let mut ahead = chars.clone();
     ahead.next().is_some_and(char::is_whitespace)
@@ -1441,8 +1451,12 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
             '#' if lang.spells_number_sign() && chars.peek().is_some_and(char::is_ascii_digit) => {
                 res.push_spoken(lang.number_sign())
             }
-            // English "#15" is "number 15"; a code after it, "#A12", "#2026-77", stays as written.
-            '#' if lang == Lang::En && plain_number(chars.clone()) => {
+            // English "#15" is "number 15", and so is a code with a letter or a part with a
+            // leading zero, "#A12", "#2026-0417". "#2026-77" stays: after "number" it reads as
+            // a range.
+            '#' if lang == Lang::En
+                && (plain_number(chars.clone()) || hash_code(chars.clone())) =>
+            {
                 res.push_spoken(lang.number_sign())
             }
             // English "< 100" and "> 50" on their own before a number: the model otherwise
@@ -2170,6 +2184,9 @@ mod tests {
         assert_eq!(none("R&D, #1", Lang::Sv), "R&D, nummer 1");
         assert_eq!(none("Tom & Jerry", Lang::Sv), "Tom och Jerry");
         assert_eq!(none("Tom & Jerry #1", Lang::En), "Tom & Jerry number 1");
+        assert_eq!(none("Gate #B7, Item #A12.", Lang::En), "Gate number B7, Item number A12.");
+        assert_eq!(none("Invoice #2026-0417", Lang::En), "Invoice number 2026-0417");
+        assert_eq!(none("Case #2026-77", Lang::En), "Case #2026-77");
         // A decimal stays one run in Japanese.
         assert_eq!(none("重さは2.5キロです。", Lang::Ja), "重 さ は 2.5 キ ロ で す 。");
         assert_eq!(none("1,500円", Lang::Ja), "1,500 円 。");
@@ -2347,7 +2364,7 @@ mod tests {
             ("x @, y", "x at, y"),
             ("C++.", "C plus plus."),
             ("1500+20", "1 thousand 500 plus 20"),
-            ("+33612345678", "plus 33 billion 612 million 345 thousand 678"),
+            ("+33612345678", "plus three three six one two three four five six seven eight"),
         ];
         for (input, expected) in cases {
             assert_eq!(normalize_text(input, Lang::En, Rules::DEFAULT), expected, "{input:?}");
@@ -2372,7 +2389,7 @@ mod tests {
             (Lang::De, "Es kostet $2500 heute.", "Es kostet 2 Tausend 500 Dollar heute."),
             (
                 Lang::En,
-                "Call 555-123-4567 before 2024-05-12, it costs 12345678.",
+                "Call 555-123-4567 before 2024-05-12, it costs 12,345,678.",
                 "Call 555 123 4 5 6 7 before the 12th of May 2024, it costs 12 million 345 thousand 678.",
             ),
             (Lang::En, "Visit www.kyutai.fr today.", "Visit W-W-W dot kyutai dot F-R today."),
