@@ -420,11 +420,7 @@ jobs:
           if [ -n "${{ matrix.gpu }}" ]; then
             say "${{ matrix.gpu }}-f32" --device "${{ matrix.gpu }}" --quant f32
           fi
-      # `speak.c` against the C interface: on macOS its Core ML engine, which needs the
-      # checkpoint exported first, and elsewhere its CPU one, which reads the checkpoint the
-      # command just downloaded, and also speaks in a voice file kept outside it, through
-      # `ptts_add_voice`. Not on Windows, whose linker takes different flags.
-      - name: Speak through the C interface
+      - name: Find the checkpoint the command downloaded
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -435,7 +431,22 @@ jobs:
             echo "::error::expected one downloaded checkpoint, found ${#snapshots[@]}: ${snapshots[*]:-}"
             exit 1
           fi
-          model=${snapshots[0]}
+          echo "PTTS_TEST_MODEL=${snapshots[0]}" >> "$GITHUB_ENV"
+      - name: Check that inline CPU decoding repeats bit for bit
+        if: matrix.name == 'linux-arm64'
+        run: |
+          cargo test --release --locked -p ptts --features cli --test checkpoint -- \
+            --ignored --exact inline_decode_repeats_a_seeded_generation_bit_for_bit
+      # `speak.c` against the C interface: on macOS its Core ML engine, which needs the
+      # checkpoint exported first, and elsewhere its CPU one, which reads the checkpoint the
+      # command just downloaded, and also speaks in a voice file kept outside it, through
+      # `ptts_add_voice`. Not on Windows, whose linker takes different flags.
+      - name: Speak through the C interface
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          model=$PTTS_TEST_MODEL
           name=c-api
           if [ "$RUNNER_OS" = macOS ]; then
             cargo run --release --locked -p ptts --example export_coreml -- --model "$model" "$RUNNER_TEMP/bundle"
