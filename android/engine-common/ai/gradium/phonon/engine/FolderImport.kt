@@ -1,10 +1,55 @@
 package ai.gradium.phonon.engine
 
+import android.app.Activity
 import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.io.File
+import kotlin.concurrent.thread
+
+/** One settings screen's import. Only the UI thread reads or updates [progress]. */
+class ModelImport(
+    private val activity: Activity,
+    private val importing: Int,
+    private val copying: Int,
+    private val refresh: () -> Unit,
+) {
+    var progress: String? = null
+        private set
+
+    fun start(
+        model: ModelStore<*>,
+        tree: Uri,
+        files: Set<String>,
+        folders: Set<String> = emptySet(),
+        onError: (String) -> Unit,
+    ) {
+        progress = activity.getString(importing)
+        refresh()
+        thread {
+            val error = try {
+                model.install(activity) { into ->
+                    importFolder(activity.contentResolver, tree, into, files, folders) { name ->
+                        activity.runOnUiThread {
+                            progress = activity.getString(copying, name)
+                            refresh()
+                        }
+                    }
+                }
+                model.await(activity)
+                null
+            } catch (e: Exception) {
+                e.message ?: e.toString()
+            }
+            activity.runOnUiThread {
+                progress = null
+                refresh()
+                if (error != null) onError(error)
+            }
+        }
+    }
+}
 
 /**
  * Copy what a model needs from a folder the user picked with `ACTION_OPEN_DOCUMENT_TREE` into

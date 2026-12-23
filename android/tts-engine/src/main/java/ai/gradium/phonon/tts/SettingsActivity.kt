@@ -1,7 +1,7 @@
 package ai.gradium.phonon.tts
 
+import ai.gradium.phonon.engine.ModelImport
 import ai.gradium.phonon.engine.ModelState
-import ai.gradium.phonon.engine.importFolder
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
@@ -11,7 +11,6 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import kotlin.concurrent.thread
 
 /**
  * The engine's settings, which the system text-to-speech settings open: what is installed, and a
@@ -20,7 +19,7 @@ import kotlin.concurrent.thread
 class SettingsActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var importButton: Button
-    @Volatile private var importing: String? = null
+    private val importer = ModelImport(this, R.string.importing, R.string.copying, ::refresh)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,32 +60,14 @@ class SettingsActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         val tree = data?.data
         if (requestCode != PICK || resultCode != RESULT_OK || tree == null) return
-        importing = getString(R.string.importing)
-        refresh()
-        thread {
-            val error = try {
-                Model.install(this) { into ->
-                    importFolder(contentResolver, tree, into, FILES, VOICE_DIRS) { name ->
-                        importing = getString(R.string.copying, name)
-                        runOnUiThread(::refresh)
-                    }
-                }
-                Model.await(this)
-                null
-            } catch (e: Exception) {
-                e.message ?: e.toString()
-            }
-            importing = null
-            runOnUiThread {
-                refresh()
-                if (error != null) status.text = getString(R.string.import_failed, error)
-            }
+        importer.start(Model, tree, FILES, VOICE_DIRS) { error ->
+            status.text = getString(R.string.import_failed, error)
         }
     }
 
     private fun refresh() {
-        importButton.isEnabled = importing == null
-        status.text = importing ?: when (val s = Model.state) {
+        importButton.isEnabled = importer.progress == null
+        status.text = importer.progress ?: when (val s = Model.state) {
             is ModelState.NotInstalled -> getString(R.string.not_installed)
             is ModelState.Loading -> getString(R.string.loading)
             is ModelState.Failed -> getString(R.string.load_failed, s.message)
