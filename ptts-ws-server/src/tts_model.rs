@@ -14,6 +14,9 @@ use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[path = "../../ptts-server-common/catalog.rs"]
+mod catalog;
+
 /// The loaded model and the request defaults, shared by every connection.
 #[derive(Clone)]
 pub struct TtsApp(Arc<Inner>);
@@ -67,56 +70,6 @@ async fn locate(model: &str, quant: Quant) -> Result<(Checkpoint, String)> {
     Ok((checkpoint, name))
 }
 
-/// A catalog voice to serve: its name, its `voice_id` if the catalog gives one, and its file.
-struct FetchedVoice {
-    name: String,
-    voice_id: Option<String>,
-    path: std::path::PathBuf,
-}
-
-/// The languages whose catalog voices a server loads: those the checkpoint lists, since a
-/// request may name any language, and `lang` itself. `None`, every voice, when `lang` is `none`.
-fn catalog_languages(lang: &str, listed: &[String]) -> Option<Vec<String>> {
-    if lang == "none" {
-        return None;
-    }
-    let mut languages = listed.to_vec();
-    if !languages.iter().any(|l| l == lang) {
-        languages.push(lang.to_string());
-    }
-    Some(languages)
-}
-
-/// The voices of the catalog `source` names, each downloaded on first use: those in one of
-/// `languages` and those with no language, or all of them when `languages` is `None`. A voice
-/// that cannot be fetched is logged and skipped.
-async fn catalog_voices(source: &str, languages: Option<Vec<String>>) -> Result<Vec<FetchedVoice>> {
-    let source = source.to_string();
-    // The blocking Hub client runs its own runtime, which cannot be started inside this one.
-    tokio::task::spawn_blocking(move || {
-        let catalog = VoiceCatalog::new(&source)?;
-        let mut voices = vec![];
-        for voice in catalog.voices()? {
-            let wanted = |l: &str| languages.as_ref().is_none_or(|ls| ls.iter().any(|w| w == l));
-            if !voice.language.as_deref().is_none_or(wanted) {
-                continue;
-            }
-            match catalog.fetch(voice) {
-                Ok(path) => voices.push(FetchedVoice {
-                    name: voice.name.clone(),
-                    voice_id: voice.voice_id.clone(),
-                    path,
-                }),
-                Err(e) => {
-                    tracing::warn!(voice = %voice.name, error = %e, "failed to fetch catalog voice")
-                }
-            }
-        }
-        Ok(voices)
-    })
-    .await?
-}
-
 /// The catalog entries of a checkpoint's built-in `voices`, each with the voice it is, for
 /// serving them under the catalog's names too. Such a checkpoint takes no voice file.
 async fn catalog_names(
@@ -167,8 +120,9 @@ pub async fn load(
             let built_in = m.config.voices.iter().map(|v| v.name.clone()).collect();
             catalog_names(catalog, built_in).await.map(|names| catalog_aliases = names)
         } else {
-            let languages = catalog_languages(normalize.as_str(), &m.config.languages);
-            catalog_voices(catalog, languages).await.map(|v| catalog_entries = v)
+            catalog::voices(catalog, normalize.as_str(), &m.config.languages)
+                .await
+                .map(|(voices, _)| catalog_entries = voices)
         };
         match read {
             Ok(()) => {}
@@ -193,7 +147,7 @@ pub async fn load(
     m.register_voices(&mut synth);
     // Additional user voices remain optional and override names from the checkpoint.
     let mut voice_ids = HashMap::new();
-    let from_catalog = catalog_entries.into_iter().map(|v| (v.name, v.path, v.voice_id));
+    let from_catalog = catalog_entries.into_iter().map(|(v, path)| (v.name, path, v.voice_id));
     let from_dir = extra_voices.into_iter().map(|(name, path)| (name, path, None));
     for (name, path, voice_id) in from_dir.chain(from_catalog) {
         match synth.add_voice_file(&name, &path) {
@@ -240,52 +194,6 @@ pub async fn load(
         sample_rate,
         frame_size,
     })))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_catalog_languages_are_the_checkpoints_and_lang() {
-        let listed = ["en".to_string(), "fr".to_string()];
-        assert_eq!(catalog_languages("fr", &listed), Some(vec!["en".into(), "fr".into()]));
-        assert_eq!(
-            catalog_languages("de", &listed),
-            Some(vec!["en".into(), "fr".into(), "de".into()])
-        );
-        assert_eq!(catalog_languages("none", &listed), None);
-    }
-
-    #[tokio::test]
-    async fn the_catalog_voices_served_are_those_in_the_language() {
-        let dir = std::env::temp_dir().join(format!("ptts-server-catalog-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("voices.jsonl"),
-            r#"{"name": "Zoey", "filename": "voices/a.safetensors", "language": "en"}
-{"name": "Annika", "filename": "voices/b.safetensors", "language": "de", "voice_id": "b2"}
-{"name": "Mine", "filename": "voices/c.safetensors"}
-"#,
-        )
-        .unwrap();
-        let source = dir.to_str().unwrap();
-        let names = |voices: Vec<FetchedVoice>| -> Vec<String> {
-            voices.into_iter().map(|v| v.name).collect()
-        };
-        let langs = |ls: &[&str]| Some(ls.iter().map(|l| l.to_string()).collect());
-        assert_eq!(names(catalog_voices(source, langs(&["en"])).await.unwrap()), ["Zoey", "Mine"]);
-        assert_eq!(
-            names(catalog_voices(source, langs(&["en", "de"])).await.unwrap()),
-            ["Zoey", "Annika", "Mine"]
-        );
-        assert_eq!(names(catalog_voices(source, None).await.unwrap()), ["Zoey", "Annika", "Mine"]);
-        let annika = catalog_voices(source, langs(&["de"])).await.unwrap().remove(0);
-        assert_eq!(annika.path, dir.join("voices/b.safetensors"));
-        assert_eq!(annika.voice_id.as_deref(), Some("b2"));
-        let missing = dir.join("missing");
-        assert!(catalog_voices(missing.to_str().unwrap(), langs(&["en"])).await.is_err());
-    }
 }
 
 #[cfg(test)]

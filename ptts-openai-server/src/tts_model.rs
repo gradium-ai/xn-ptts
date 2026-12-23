@@ -16,6 +16,9 @@ use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[path = "../../ptts-server-common/catalog.rs"]
+mod catalog;
+
 /// The loaded model and the request defaults, shared by every request.
 #[derive(Clone)]
 pub struct TtsApp(Arc<Inner>);
@@ -76,53 +79,6 @@ async fn locate(model: &str, quant: Quant) -> Result<(Checkpoint, String, String
     let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     Ok((checkpoint, name, env!("CARGO_PKG_REPOSITORY").to_string()))
 }
-
-/// The languages whose catalog voices a server loads: those the checkpoint lists, since a
-/// request may name any language, and `lang` itself. `None`, every voice, when `lang` is `none`.
-fn catalog_languages(lang: &str, listed: &[String]) -> Option<Vec<String>> {
-    if lang == "none" {
-        return None;
-    }
-    let mut languages = listed.to_vec();
-    if !languages.iter().any(|l| l == lang) {
-        languages.push(lang.to_string());
-    }
-    Some(languages)
-}
-
-/// The voices of the catalog `source` names, each downloaded on first use: those in one of
-/// `languages` and those with no language, or all of them when `languages` is `None`. A voice
-/// that cannot be fetched is logged and skipped, and counted in the second value. Each comes
-/// with its name, its file and its language, if the catalog gives one.
-async fn catalog_voices(
-    source: &str,
-    languages: Option<Vec<String>>,
-) -> Result<(Vec<CatalogFile>, usize)> {
-    let source = source.to_string();
-    // The blocking Hub client runs its own runtime, which cannot be started inside this one.
-    tokio::task::spawn_blocking(move || {
-        let catalog = VoiceCatalog::new(&source)?;
-        let (mut voices, mut failed) = (vec![], 0);
-        for voice in catalog.voices()? {
-            let wanted = |l: &str| languages.as_ref().is_none_or(|ls| ls.iter().any(|w| w == l));
-            if !voice.language.as_deref().is_none_or(wanted) {
-                continue;
-            }
-            match catalog.fetch(voice) {
-                Ok(path) => voices.push((voice.name.clone(), path, voice.language.clone())),
-                Err(e) => {
-                    tracing::warn!(voice = %voice.name, error = %e, "failed to fetch catalog voice");
-                    failed += 1;
-                }
-            }
-        }
-        Ok((voices, failed))
-    })
-    .await?
-}
-
-/// A catalog voice's name, file and language.
-type CatalogFile = (String, std::path::PathBuf, Option<String>);
 
 /// The catalog's names for a checkpoint's built-in `voices`, each with the voice it is, for
 /// serving them under those names too. Such a checkpoint takes no voice file.
@@ -198,13 +154,13 @@ pub async fn load(
             let built_in = m.config.voices.iter().map(|v| v.name.clone()).collect();
             catalog_names(catalog, built_in).await.map(|names| catalog_aliases = names)
         } else {
-            let languages = catalog_languages(normalize.as_str(), &m.config.languages);
-            catalog_voices(catalog, languages).await.map(|(voices, failed)| {
-                for (name, path, language) in voices {
-                    if let Some(language) = language {
-                        voice_languages.insert(name.clone(), language);
+            let files = catalog::voices(catalog, normalize.as_str(), &m.config.languages).await;
+            files.map(|(voices, failed)| {
+                for (voice, path) in voices {
+                    if let Some(language) = voice.language {
+                        voice_languages.insert(voice.name.clone(), language);
                     }
-                    extra_voices.push((name, path));
+                    extra_voices.push((voice.name, path));
                 }
                 voices_missing |= failed > 0;
             })
@@ -341,54 +297,6 @@ mod tests {
         // Past the limiter's attack, the tone is louder than it went in.
         let out_peak = pcm[rate as usize / 2..].iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(out_peak > peak * 1.2, "{out_peak} vs {peak}");
-    }
-
-    #[test]
-    fn the_catalog_languages_are_the_checkpoints_and_lang() {
-        let listed = ["en".to_string(), "fr".to_string()];
-        assert_eq!(catalog_languages("fr", &listed), Some(vec!["en".into(), "fr".into()]));
-        assert_eq!(
-            catalog_languages("de", &listed),
-            Some(vec!["en".into(), "fr".into(), "de".into()])
-        );
-        assert_eq!(catalog_languages("de", &[]), Some(vec!["de".into()]));
-        assert_eq!(catalog_languages("none", &listed), None);
-    }
-
-    #[tokio::test]
-    async fn the_catalog_voices_served_are_those_in_the_language() {
-        let dir = std::env::temp_dir().join(format!("ptts-server-catalog-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("voices.jsonl"),
-            r#"{"name": "Zoey", "filename": "voices/a.safetensors", "language": "en"}
-{"name": "Annika", "filename": "voices/b.safetensors", "language": "de"}
-{"name": "Mine", "filename": "voices/c.safetensors"}
-"#,
-        )
-        .unwrap();
-        let source = dir.to_str().unwrap();
-        let names = |voices: Vec<CatalogFile>| -> Vec<String> {
-            voices.into_iter().map(|(name, ..)| name).collect()
-        };
-        let langs = |ls: &[&str]| Some(ls.iter().map(|l| l.to_string()).collect());
-        assert_eq!(
-            names(catalog_voices(source, langs(&["en"])).await.unwrap().0),
-            ["Zoey", "Mine"]
-        );
-        assert_eq!(
-            names(catalog_voices(source, langs(&["en", "de"])).await.unwrap().0),
-            ["Zoey", "Annika", "Mine"]
-        );
-        assert_eq!(
-            names(catalog_voices(source, None).await.unwrap().0),
-            ["Zoey", "Annika", "Mine"]
-        );
-        let (_, path, language) = catalog_voices(source, langs(&["de"])).await.unwrap().0.remove(0);
-        assert_eq!(language.as_deref(), Some("de"));
-        assert_eq!(path, dir.join("voices/b.safetensors"));
-        let missing = dir.join("missing");
-        assert!(catalog_voices(missing.to_str().unwrap(), langs(&["en"])).await.is_err());
     }
 }
 
