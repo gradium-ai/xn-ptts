@@ -250,3 +250,25 @@ fn private_checkpoint_synthesizes_through_the_public_api() {
     assert!(audio.iter().all(|x| x.is_finite()));
     assert!(audio.iter().any(|x| x.abs() > 0.01));
 }
+
+#[cfg(feature = "hf")]
+#[test]
+#[ignore = "requires PTTS_TEST_MODEL pointing to a q8 checkpoint"]
+fn inline_decode_repeats_a_seeded_generation_bit_for_bit() {
+    let path = std::env::var("PTTS_TEST_MODEL").expect("set PTTS_TEST_MODEL");
+    let ck =
+        Checkpoint::resolve(path, ResolveOptions { quant: Quant::Q80, weights: None }).unwrap();
+    let mut synth = ck
+        .builder(ptts::preprocess::Lang::En)
+        .device(ptts::synth::DeviceKind::Cpu)
+        .inline_decode(true)
+        .build()
+        .unwrap();
+    ck.register_voices(&mut synth);
+    let text = "These days a chicken leg is a rare dish.";
+    let bits = |audio: Vec<f32>| audio.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let first = bits(synth.say(text).unwrap());
+    for run in 1..8 {
+        assert!(bits(synth.say(text).unwrap()) == first, "run {run} differs from the first");
+    }
+}
