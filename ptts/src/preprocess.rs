@@ -1504,6 +1504,11 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
             {
                 res.push('-')
             }
+            // Two hyphens or more stand for a dash, as typed where there is none: "-- 차례".
+            '-' if chars.peek() == Some(&'-') => {
+                while chars.next_if_eq(&'-').is_some() {}
+                res.push_whitespace();
+            }
             // The two dashes below are not - (ascii 45) but similar unicode chars.
             '–' | '*' | '—' | '[' | ']' | '{' | '}' => res.push_whitespace(),
             '•' | '‣' | '◦' | '·' | '→' | '←' | '↑' | '↓' | '➡' | '➜' => {
@@ -2043,6 +2048,18 @@ mod tests {
         assert_eq!(Normalize::OFF.language_warning(&langs(&["en"])), None);
     }
 
+    /// Two hyphens are a dash in every language, not text to read: a Korean heading "-- 차례".
+    #[test]
+    fn double_hyphens_are_a_dash() {
+        for lang in [Lang::Ko, Lang::En, Lang::Pt] {
+            assert_eq!(normalize_text("-- 차례", lang, Rules::DEFAULT), "차례", "{lang:?}");
+        }
+        assert_eq!(
+            normalize_text("Contents -- Part 2", Lang::En, Rules::DEFAULT),
+            "Contents Part 2"
+        );
+    }
+
     #[test]
     fn normalize_text_cases() {
         let cases: &[(&str, &str)] = &[
@@ -2052,6 +2069,7 @@ mod tests {
             ("«hello» ‹world›", "\"hello\" \"world"),
             ("a‐b‑c‒d―e", "a-b-c-d-e"),
             ("a–b—c", "a b c"),
+            ("a--b ---c - d e-f", "a b c - d e-f"),
             ("foo (bar) [baz] {qux} *quux*", "foo, bar, baz qux quux"),
             ("• ‣ ◦ · a→b←c↑d↓e ➡ ➜", "a b c d e"),
             ("wait… a…b", "wait. a.b"),
