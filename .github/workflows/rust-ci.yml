@@ -463,6 +463,7 @@ jobs:
   # isolated page, the single-threaded one without isolation, and the package's WebGPU engine
   # (`js/gpu/`) on SwiftShader, the software adapter Chrome ships. SwiftShader's subgroups are 4
   # wide, so that leg runs the engine's shared-memory kernels rather than its subgroup ones.
+  # Chrome 159 and later offer SwiftShader only with `--enable-unsafe-swiftshader`.
   speech-browser:
     name: Speech in the browser
     needs: [changes, wasm]
@@ -486,7 +487,8 @@ jobs:
           node scripts/speak-in-chrome.mjs --text "$SPEECH_TEXT" --out ../speech/browser-cpu-one-thread.wav \
             --no-isolation
           node scripts/speak-in-chrome.mjs --text "$SPEECH_TEXT" --out ../speech/browser-webgpu.wav \
-            --device webgpu -- --enable-unsafe-webgpu --enable-features=Vulkan --use-webgpu-adapter=swiftshader
+            --device webgpu -- --enable-unsafe-webgpu --enable-unsafe-swiftshader --enable-features=Vulkan \
+            --use-webgpu-adapter=swiftshader
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

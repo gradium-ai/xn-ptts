@@ -9,6 +9,7 @@ use crate::tts_model::TtsApp;
 use anyhow::Result;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocketUpgrade};
+use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{Session, SpeechOptions};
 use tokio::sync::{mpsc, watch};
 
@@ -84,9 +85,19 @@ async fn run_session(
         match (&mut sess, req) {
             (
                 SessionState::Awaiting,
-                TtsRequest::Setup { output_format, voice, voice_id, voice_emb, .. },
-            ) => match handle_setup(&app, output_format, voice, voice_id, voice_emb, reply_tx)
-                .await?
+                TtsRequest::Setup {
+                    output_format, voice, voice_id, voice_emb, json_config, ..
+                },
+            ) => match handle_setup(
+                &app,
+                output_format,
+                voice,
+                voice_id,
+                voice_emb,
+                &json_config,
+                reply_tx,
+            )
+            .await?
             {
                 Some(new_state) => sess = new_state,
                 None => continue,
@@ -178,6 +189,7 @@ async fn handle_setup(
     voice: Option<String>,
     voice_id: Option<String>,
     voice_emb: Option<String>,
+    json_config: &str,
     reply_tx: &mpsc::Sender<TtsReply>,
 ) -> Result<Option<SessionState>> {
     if voice_emb.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -189,6 +201,13 @@ async fn handle_setup(
         .await?;
         return Ok(None);
     }
+    let normalize = match setup_language(json_config, app.rewrites) {
+        Ok(normalize) => normalize,
+        Err(message) => {
+            send_error(reply_tx, error_codes::BAD_REQUEST, message).await?;
+            return Ok(None);
+        }
+    };
     let format = match output_format.parse::<Format>() {
         Ok(f) => f,
         Err(e) => {
@@ -227,9 +246,15 @@ async fn handle_setup(
     // Sentences are grouped up to the most a session speaks in one chunk, not
     // the usual few dozen tokens: every chunk boundary adds a pause, and a
     // request that fits in one chunk should be spoken as one.
-    let opts = SpeechOptions::default()
+    let mut opts = SpeechOptions::default()
         .voice(voice_name.clone())
         .max_tokens_per_chunk(ptts::plan::MAX_FIT_TOKENS);
+    if let Some(normalize) = normalize {
+        if let Some(warning) = normalize.language_warning(app.synth.languages()) {
+            tracing::warn!("{warning}");
+        }
+        opts = opts.normalize(normalize);
+    }
     let session = match app.synth.session(&opts, app.max_seq_len) {
         Ok(session) => session,
         Err(e) => {
@@ -266,6 +291,28 @@ async fn handle_setup(
         stream_id: 0,
         encoder: Box::new(encoder),
     }))
+}
+
+/// The language a setup's `json_config` names for its text, in place of `--lang`, normalized
+/// with `rewrites`, the server's `--rewrites`. `None` when it names none. Its other keys are
+/// ignored.
+fn setup_language(json_config: &str, rewrites: Rules) -> Result<Option<Normalize>, String> {
+    if json_config.trim().is_empty() {
+        return Ok(None);
+    }
+    let config: serde_json::Value = serde_json::from_str(json_config)
+        .map_err(|e| format!("json_config is not valid JSON: {e}"))?;
+    let Some(config) = config.as_object() else {
+        return Err("json_config must be a JSON object".into());
+    };
+    match config.get("language") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(language)) => language
+            .parse::<Normalize>()
+            .map(|normalize| Some(normalize.with_rules(rewrites)))
+            .map_err(|e| e.to_string()),
+        Some(other) => Err(format!("json_config.language must be a string, got {other}")),
+    }
 }
 
 /// The voice a setup asks for: `voice_id` if given, else `voice`, else the default. A
@@ -409,6 +456,23 @@ mod tests {
     use tokio_tungstenite::tungstenite;
 
     #[test]
+    fn a_setup_may_name_its_language() {
+        let lang = |config: &str| setup_language(config, Rules::DEFAULT);
+        let french = Normalize::for_lang(ptts::preprocess::Lang::Fr);
+        assert_eq!(lang(""), Ok(None));
+        assert_eq!(lang(r#"{"padding_bonus": -1}"#), Ok(None));
+        assert_eq!(lang(r#"{"language": null}"#), Ok(None));
+        assert_eq!(lang(r#"{"language": "fr"}"#), Ok(Some(french)));
+        assert_eq!(lang(r#"{"language": "none"}"#), Ok(Some(Normalize::OFF)));
+        assert!(lang(r#"{"language": "xx"}"#).is_err());
+        assert!(lang(r#"{"language": 3}"#).is_err());
+        assert!(lang("[1]").is_err());
+        assert!(lang("{").is_err());
+        let de = setup_language(r#"{"language": "de"}"#, Rules::NONE).unwrap().unwrap();
+        assert_eq!(de.rules(), Rules::NONE);
+    }
+
+    #[test]
     fn a_voice_id_names_a_voice_or_a_catalog_id() {
         let voices = ["Everly".to_string(), "Zoey".to_string()];
         let ids = [("vjFyp2BcCyTlUmYb".to_string(), "Everly".to_string())].into();
@@ -439,6 +503,7 @@ mod tests {
             7,
             1024,
             "en".parse().unwrap(),
+            Rules::DEFAULT,
             &[],
             std::num::NonZeroUsize::new(1).unwrap(),
         )

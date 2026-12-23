@@ -6,7 +6,7 @@ A speech server compatible with OpenAI's audio API in both directions: text to s
 
 ## Docker
 
-On first start the server downloads the default model and the catalog voices in its language, and logs nothing more until they are loaded:
+On first start the server downloads the default model and the catalog voices in its language and the checkpoint's, and logs nothing more until they are loaded:
 
 ```bash
 docker run -p 8880:8880 -e PTTS_LANG=en -e PTTS_QUANT=q8 ghcr.io/gradium-ai/ptts-openai-server
@@ -36,7 +36,7 @@ Without `@COMMIT_SHA` the repo's `main` is used, so the cache retains files but 
 
 The cache remains after `docker compose down`; `down --volumes` deletes it. Use `PTTS_IMAGE=ghcr.io/gradium-ai/ptts-openai-server:<version>` to select a release in either Compose file. First startup downloads and loads the checkpoint; follow progress with `docker compose -f ptts-openai-server/compose.hub.yaml logs -f`.
 
-Every flag below has an environment variable, so the image is configured with `-e`. Additional voices can be mounted with `-v ./voices:/voices:ro -e PTTS_VOICE_DIR=/voices`. The server also serves the voices of a voice catalog that are in its language, `PTTS_LANG`. The catalog is [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start and cached, unless `PTTS_VOICE_CATALOG` names another: an `hf://owner/name[@revision]` repo, or a local JSONL file with one `{"name", "filename"}` object per line and `filename` relative to the catalog, such as `/voices/voices.jsonl`. An empty `PTTS_VOICE_CATALOG` serves only the checkpoint's voices. `PTTS_VOICE` (`--voice`) picks the voice of requests that name none, any of these in any case; left out, it is the checkpoint's own, which in the published checkpoints speaks English, so set it with any other `PTTS_LANG`. A name the server does not have stops it at startup, unless a voice failed to load, as catalog voices can offline: then it starts in the checkpoint's voice and logs a warning. [compose.yaml](compose.yaml) mounts the folder named by `MODEL_DIR`:
+Every flag below has an environment variable, so the image is configured with `-e`. Additional voices can be mounted with `-v ./voices:/voices:ro -e PTTS_VOICE_DIR=/voices`. The server also serves the voices of a voice catalog that are in its language, `PTTS_LANG`, or in one the checkpoint's config lists. The catalog is [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start and cached, unless `PTTS_VOICE_CATALOG` names another: an `hf://owner/name[@revision]` repo, or a local JSONL file with one `{"name", "filename"}` object per line and `filename` relative to the catalog, such as `/voices/voices.jsonl`. An empty `PTTS_VOICE_CATALOG` serves only the checkpoint's voices. `PTTS_VOICE` (`--voice`) picks the voice of requests that name none, any of these in any case; left out, it is the checkpoint's own, which in the published checkpoints speaks English, so set it with any other `PTTS_LANG`. A name the server does not have stops it at startup, unless a voice failed to load, as catalog voices can offline: then it starts in the checkpoint's voice and logs a warning. [compose.yaml](compose.yaml) mounts the folder named by `MODEL_DIR`:
 
 ```bash
 docker compose -f ptts-openai-server/compose.yaml up
@@ -106,6 +106,7 @@ client.audio.speech.create(model="tts-1", voice="default", input="Hello.").write
 | `response_format` | `mp3` (the default), `opus`, `wav` or `pcm` (headerless 16-bit mono at 24 kHz). `aac` and `flac` are a 400. |
 | `speed` | Only `1.0`: the model has no rate control yet, so other values are a 400. With `--ignore-speed`, any value from `0.25` to `4.0` is accepted and ignored. Values outside that range are always a 400. |
 | `model`, `instructions`, `stream_format` | Accepted and ignored. The reply is always the audio bytes, streamed as they are generated. |
+| `language` | Not OpenAI's: the language this request's text is normalized as, in place of `--lang`, one of the codes `--lang` takes, or `none`. For a checkpoint trained on several languages, such as `phonon-40m-multilingual`. |
 
 Errors use OpenAI's shape, `{"error": {"message", "type", "param", "code"}}`, so client SDKs report them as usual. `GET /v1/models` names the loaded checkpoint and lists the `languages` its config declares. `GET /v1/audio/voices` answers `{"voices": [...], "aliases": {"alias": "voice"}}`: aliases are not in `voices`, so a client that offers that list offers only real voices. `GET /health` answers `{"status": "ok"}`. There is no authentication: an `Authorization` header is ignored. A failure after the audio has started can only cut the response short. Audio buffering is bounded through the model workers and HTTP response. A slow reader pauses generation; closing the response cancels generation and releases its workers. A client that stops reading for 30 seconds has its response ended and its slot freed. A streamed `wav` has no length in its header, which a few strict parsers reject; `mp3` or `pcm` suit those.
 
@@ -172,7 +173,7 @@ docker run -p 10200:10200 -e PTTS_LANG=en -e PTTS_QUANT=q8 \
 
 Then, in Home Assistant, add the **Wyoming Protocol** integration with this machine's address and port `10200`. Phonon appears as a text-to-speech engine that you can pick in a voice assistant, and with `PTTS_ASR_MODEL` set, Graphon as a speech-to-text engine. On Home Assistant OS, the [Phonon app](https://github.com/gradium-ai/phonon-home-assistant) runs the server for you, and Home Assistant finds it on its own.
 
-- **Language.** Every voice is listed in the `--lang` language, which must not be `none`: Home Assistant names a voice in each request but never a language. For a second language, run a second server.
+- **Language.** Home Assistant names a voice in each request but never a language, so each voice is listed in one language, and its text is read as that language. A voice catalog voice is listed in the catalog's language for it, and any other voice in `--lang`, which must not be `none`. With a checkpoint trained on several languages, such as `phonon-40m-multilingual`, one server serves the catalog voices of each. With a single-language checkpoint, run a second server for a second language.
 - **Streaming.** Home Assistant sends an assistant's reply while it is still being written. The server speaks it a sentence at a time, so speech starts with the first sentence, not after the last.
 - **Speech to text.** The audio runs through the model as Home Assistant sends it, and the transcript so far comes back while the user is still speaking, so the answer at the end is the flush of the last words, not the whole recording.
 - **Busy server.** Wyoming requests share the HTTP API's `--max-concurrent-requests` slots for their direction. They wait for a free slot instead of failing.

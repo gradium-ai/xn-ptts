@@ -1,5 +1,6 @@
 //! Dates and clock times in Swedish and Norwegian: "2026-03-14" becomes "den fjortonde mars
-//! 2026", "14.03.2026" in Norwegian "fjortende mars 2026", and "kl. 10.00" "klockan 10".
+//! 2026", "14.03.2026" in Norwegian "fjortende mars 2026", and "kl. 10.00" "klockan 10". English
+//! has a few of its own, in [`english`].
 //!
 //! The day is read as an ordinal word and the month by its name, which the models cannot tell
 //! from the digits. The year and the hours stay digits, which they read on their own.
@@ -329,6 +330,11 @@ const NOT_BEFORE_A_DATE: &[&str] = &[
 ///
 /// Swedish reads a date with "den" before it, which is added when the text has none.
 pub(super) fn span(prev: Option<&str>, words: &[&str], lang: Lang) -> Option<(String, usize)> {
+    if lang == Lang::En {
+        return english_hour_before_meridiem(words)
+            .or_else(|| english_time(prev, words))
+            .or_else(|| english_date_range(words));
+    }
     let local = local(lang)?;
     let word = *words.first()?;
     let (reading, used) = read(prev, words, local)?;
@@ -462,10 +468,162 @@ fn clock(word: &str, words: &[&str], local: &Local) -> Option<(String, usize)> {
 /// The rule's word-level reading, for a word read on its own: a whole date with its year,
 /// "2026-03-14", in Swedish and Norwegian. The rest needs the words around it, in [`span`].
 pub(super) fn local_dates(word: &str, lang: Lang) -> Option<String> {
+    if lang == Lang::En {
+        return english(word);
+    }
     let local = local(lang)?;
     let (body, end) = split_suffix(word);
     let den = if local.den { "den " } else { "" };
     Some(format!("{den}{}{end}", full(body)?.read(local)))
+}
+
+/// An English time on the hour before "am" or "pm", "9:00 am", read "9 am".
+fn english_hour_before_meridiem(words: &[&str]) -> Option<(String, usize)> {
+    let [word, next, ..] = words else { return None };
+    let hour = number(word.strip_suffix(":00")?, 2).filter(|h| (1..=12).contains(h))?;
+    meridiem(split_suffix(next).0).then(|| (hour.to_string(), 1))
+}
+
+/// Whether `s` is "am" or "pm", in any case, with or without points.
+fn meridiem(s: &str) -> bool {
+    matches!(s.to_lowercase().as_str(), "am" | "pm" | "a.m" | "p.m" | "a.m." | "p.m.")
+}
+
+/// The words after which an English time on the hour is a time of day, "at 10:00".
+const AT: &[&str] = &["at", "by", "until", "till", "before", "after", "since", "from", "between"];
+
+/// Time zones read letter by letter after a time, "17:00 CET".
+const ZONES: &[&str] = &[
+    "CET", "CEST", "UTC", "GMT", "BST", "EST", "EDT", "PST", "PDT", "CST", "CDT", "MST", "MDT",
+    "IST", "JST", "AEST", "AEDT",
+];
+
+/// An English time and the time zone after it. A time with seconds, "2:03:45", is read "2 oh 3
+/// 45". On the hour, 13 to 23 are read "18 hundred", "00:00" "midnight" and an hour with a
+/// leading zero "oh 6 hundred"; 1 to 12 are read "10 o'clock" after "at", "by", "until" and the
+/// like, before a time zone, or before "to" or "and" and another time. Elsewhere "10:00" stays,
+/// as it may be a duration ("set a timer to 5:00").
+fn english_time(prev: Option<&str>, words: &[&str]) -> Option<(String, usize)> {
+    let (body, end) = split_suffix(words.first()?);
+    let next = words.get(1).map(|w| split_suffix(w));
+    if next.is_some_and(|(b, _)| meridiem(b)) {
+        return None;
+    }
+    let zone = next.filter(|(b, _)| end.is_empty() && ZONES.contains(b));
+    let mut parts = body.split(':');
+    let (hour, minutes, seconds) = (parts.next()?, parts.next()?, parts.next());
+    let h = number(hour, 2)?;
+    let sixty = |s: &str| s.len() == 2 && number(s, 2).is_some_and(|n| n < 60);
+    if !sixty(minutes) || parts.next().is_some() || seconds.is_some_and(|s| !sixty(s)) {
+        return None;
+    }
+    let oh = |s: &str| match s.strip_prefix('0') {
+        Some(d) => format!("oh {d}"),
+        None => s.to_string(),
+    };
+    let then = words.get(2).map(|w| split_suffix(w).0);
+    let paired = end.is_empty()
+        && next.is_some_and(|(b, _)| ["to", "and", "until"].contains(&b.to_lowercase().as_str()))
+        && then.is_some_and(|t| {
+            t.split_once(':').is_some_and(|(h, m)| number(h, 2).is_some() && sixty(m))
+        });
+    let after_at = prev.is_some_and(|p| AT.contains(&split_suffix(p).0.to_lowercase().as_str()));
+    let read = match (seconds, minutes, h) {
+        (Some(seconds), _, _) => format!("{h} {} {}", oh(minutes), oh(seconds)),
+        (None, "00", 0) => "midnight".into(),
+        (None, "00", 13..=23) => format!("{h} hundred"),
+        (None, "00", 1..=12) if after_at || paired || zone.is_some() => format!("{h} o'clock"),
+        (None, "00", 1..=9) if hour.starts_with('0') => format!("oh {h} hundred"),
+        _ if zone.is_some() && h <= 23 => body.to_string(),
+        _ => return None,
+    };
+    match zone {
+        Some((zone, zone_end)) => {
+            let spelled: Vec<String> = zone.chars().map(String::from).collect();
+            Some((format!("{read} {}{zone_end}", spelled.join(" ")), 2))
+        }
+        None => Some((format!("{read}{end}"), 1)),
+    }
+}
+
+/// A range of English dates without a year whose second date shows they are day first: "01/07
+/// to 30/09" read "the 1st of July to the 30th of September".
+fn english_date_range(words: &[&str]) -> Option<(String, usize)> {
+    let [first, to, second, ..] = words else { return None };
+    let (from, ..) = two_digit_month(first)?;
+    let (body, end) = split_suffix(second);
+    let (until, ..) = two_digit_month(body).filter(|(d, _)| d.day > 12)?;
+    let to = split_suffix(to).0;
+    (["to", "until"].contains(&to) && split_suffix(first).1.is_empty()).then(|| {
+        (format!("{} {to} {}{end}", english_date(from, None), english_date(until, None)), 3)
+    })
+}
+
+/// A day and month with a slash and a month of two digits, "23/09", and what follows it.
+fn two_digit_month(word: &str) -> Option<(Date<'_>, &str)> {
+    let (body, end) = split_suffix(word);
+    let (date, _) = slashed(body)?;
+    (body.split_once('/')?.1.len() == 2).then_some((date, end))
+}
+
+/// An English date: "the 14th of March 2026", "the 23rd of September".
+fn english_date(date: Date, year: Option<&str>) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let Date { day, month, .. } = date;
+    let th = match day {
+        1 | 21 | 31 => "st",
+        2 | 22 => "nd",
+        3 | 23 => "rd",
+        _ => "th",
+    };
+    let date = format!("the {day}{th} of {}", MONTHS[month - 1]);
+    year.map_or(date.clone(), |year| format!("{date} {year}"))
+}
+
+/// English dates, read "the 14th of March 2026", which the models read as a code, and a time
+/// on the hour joined to "am" or "pm", "9:00am" read "9 am". A date with points, "15.11.2026",
+/// is always day first. One with slashes only when that is sure: the day is past 12,
+/// "14/03/2026", or the same as the month, "03/03/2027", as "04/05/2026" may be American. A day
+/// and month without a year are read on the same terms when the month has two digits, "23/09",
+/// so that a fraction, "3/4", stays. ISO dates, "2026-03-14", only from 1900 to 2099, so that
+/// codes of the same shape stay.
+fn english(word: &str) -> Option<String> {
+    let (body, end) = split_suffix(word);
+    // "9:00am", "9:00p.m."
+    let lower = body.to_lowercase();
+    if let Some(at) = lower.find(":00")
+        && meridiem(&lower[at + 3..])
+        && let Some(hour) = number(&body[..at], 2).filter(|h| (1..=12).contains(h))
+    {
+        return Some(format!("{hour} {}{end}", &body[at + 3..]));
+    }
+    // "23/09", "10/10".
+    if let Some((date, _)) = two_digit_month(body)
+        && (date.day > 12 || date.day == date.month)
+    {
+        return Some(format!("{}{end}", english_date(date, None)));
+    }
+    if body.contains('-') && !(body.starts_with("19") || body.starts_with("20")) {
+        return None;
+    }
+    let date = full(body)?;
+    if body.contains('/') && date.day <= 12 && date.day != date.month {
+        return None;
+    }
+    Some(format!("{}{end}", english_date(date, date.year)))
 }
 
 #[cfg(test)]
@@ -605,13 +763,95 @@ mod tests {
     }
 
     #[test]
+    fn english_dates_and_hours() {
+        let cases = [
+            ("14/03/2026", Some("the 14th of March 2026")),
+            ("15.11.2026.", Some("the 15th of November 2026.")),
+            ("22/02/2026", Some("the 22nd of February 2026")),
+            ("05.01.2027", Some("the 5th of January 2027")),
+            ("01/01/2027,", Some("the 1st of January 2027,")),
+            ("04/05/2026", None),
+            ("12/25/1990", None),
+            ("9:00am", Some("9 am")),
+            ("5:00p.m.", Some("5 p.m.")),
+            ("20:00.", None),
+            ("06:00", None),
+            ("12:00", None),
+            ("2026-12-01", Some("the 1st of December 2026")),
+            ("1999-03-22.", Some("the 22nd of March 1999.")),
+            ("2026-77-10543", None),
+            ("2026-02-30", None),
+            ("1850-01-01", None),
+            ("2026-12-01T10:00", None),
+            ("2026-12", None),
+            ("23/09", Some("the 23rd of September")),
+            ("10/10.", Some("the 10th of October.")),
+            ("05/03", None),
+            ("3/4", None),
+            ("24/7", None),
+            ("31/02/2026", None),
+            ("00:00", None),
+            ("10:30", None),
+            ("24:00", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(local_dates(input, Lang::En).as_deref(), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn english_hours_before_am_and_pm() {
+        assert_eq!(read_text("open at 9:00 am and 5:00 PM.", Lang::En), "open at 9 am and 5 PM.");
+        assert_eq!(read_text("at 13:00 pm", Lang::En), "at 13:00 pm");
+    }
+
+    #[test]
+    fn english_times() {
+        let cases = [
+            ("Ready at 18:00.", "Ready at 18 hundred."),
+            ("Deadline, 17:00.", "Deadline, 17 hundred."),
+            ("see you at 10:00.", "see you at 10 o'clock."),
+            ("at 9:00 sharp", "at 9 o'clock sharp"),
+            ("between 11:00 and 11:30", "between 11 o'clock and 11:30"),
+            ("11:00 to 11:30", "11 o'clock to 11:30"),
+            ("set for 06:00", "set for oh 6 hundred"),
+            ("at 08:00", "at 8 o'clock"),
+            ("at 00:00", "at midnight"),
+            ("set a timer to 5:00", "set a timer to 5:00"),
+            ("at 10:30", "at 10:30"),
+            ("It is 17:00 CET.", "It is 17 hundred C E T."),
+            ("10:00 GMT", "10 o'clock G M T"),
+            ("10:30 GMT", "10:30 G M T"),
+            ("The time was 2:03:45.", "The time was 2 oh 3 45."),
+            ("48:12", "48:12"),
+            ("2:75:00", "2:75:00"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(read_text(input, Lang::En), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn english_date_ranges() {
+        assert_eq!(
+            read_text("It covers 01/07 to 30/09.", Lang::En),
+            "It covers the 1st of July to the 30th of September."
+        );
+        assert_eq!(read_text("01/07 to 05/09", Lang::En), "01/07 to 05/09");
+        assert_eq!(read_text("1/7 to 30/9", Lang::En), "1/7 to 30/9");
+    }
+
+    #[test]
     fn only_swedish_and_norwegian() {
         for lang in [Lang::En, Lang::De, Lang::Fr, Lang::Nl, Lang::Fi] {
             for text in ["2026-03-14", "kl. 10.00", "14.03.2026", "den 14 mars"] {
                 assert_eq!(read_text(text, lang), text, "{lang:?} {text:?}");
             }
-            assert_eq!(local_dates("2026-03-14", lang), None);
+            if lang != Lang::En {
+                assert_eq!(local_dates("2026-03-14", lang), None);
+            }
         }
+        assert_eq!(local_dates("14.03.2026", Lang::De), None);
         assert_eq!(
             local_dates("2026-03-14.", Lang::Sv).as_deref(),
             Some("den fjortonde mars 2026.")

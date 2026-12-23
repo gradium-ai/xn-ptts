@@ -54,8 +54,8 @@ struct Args {
     #[arg(long, help_heading = "Text to speech")]
     voice_dir: Option<std::path::PathBuf>,
 
-    /// Voice catalog whose voices in --lang are served besides the checkpoint's: a Hugging Face
-    /// repo as hf://owner/name[@revision], or a local JSONL file or folder holding voices.jsonl,
+    /// Voice catalog whose voices in --lang and in the checkpoint's languages are served besides
+    /// the checkpoint's: a Hugging Face repo as hf://owner/name[@revision], or a local JSONL file or folder holding voices.jsonl,
     /// one `{"name", "filename"}` object per line with `filename` relative to the catalog.
     /// Defaults to the default voice catalog; empty for none. Voices that fail to load are logged
     /// and skipped.
@@ -179,7 +179,8 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
     // Device and weight-format checks run before downloading: `SynthBuilder`
     // would catch them, but only after the checkpoint is on disk.
     quant.check_device(device)?;
-    let normalize = lang.parse::<Normalize>()?.with_rules(args.rewrites.parse::<Rules>()?);
+    let rewrites = args.rewrites.parse::<Rules>()?;
+    let normalize = lang.parse::<Normalize>()?.with_rules(rewrites);
     let mut conditions = Vec::new();
     for condition in &args.conditions {
         let (name, value) = condition.split_once('=').context("--condition takes NAME=VALUE")?;
@@ -195,6 +196,7 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
         args.seed,
         args.max_seq_len,
         normalize,
+        rewrites,
         &conditions,
         args.max_concurrent_requests,
     )

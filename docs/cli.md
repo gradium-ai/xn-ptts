@@ -51,6 +51,12 @@ After a new formula version is published, run `brew update` and `brew upgrade gr
 ptts --lang en "Hello world" -o out.wav
 ```
 
+To read the text from a UTF-8 file, pass `--file` (`-f`) instead of the text:
+
+```sh
+ptts --lang en --file chapter.txt -o out.wav
+```
+
 The first run downloads the default model, Phonon 31m, from Hugging Face and caches it. To use a local checkpoint instead:
 
 ```sh

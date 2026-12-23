@@ -32,6 +32,11 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
     if let Some(range) = range(body, lang) {
         return Some(format!("{range}{end}"));
     }
+    if lang == Lang::En
+        && let Some(read) = ratio(body).or_else(|| version(body))
+    {
+        return Some(format!("{read}{end}"));
+    }
     // Arabic marks a year's calendar with a letter: "2024م" (Gregorian) is read as the year
     // alone, "1445هـ" with the calendar's name.
     if lang == Lang::Ar {
@@ -106,12 +111,16 @@ fn serving(lang: Lang) -> bool {
 }
 
 /// Whether `body`, a plain run of seven or more digits, is an identifier, an order or a case
-/// number, read digit by digit. The other languages group a quantity that long ("1 234 567",
-/// "1.234.567"), so an ungrouped one is a code; the languages the serving stack reads keep its
-/// reading as a quantity. Japanese and Korean decide by the counter after the digits, in
-/// [`super::rewrite_word`].
+/// number, read digit by digit. A quantity that long is grouped ("1,234,567", "1 234 567"), so
+/// an ungrouped one is a code; in English a round one, "1000000", is still a quantity. The other
+/// languages the serving stack reads keep its reading as a quantity. Japanese and Korean decide
+/// by the counter after the digits, in [`super::rewrite_word`].
 pub(super) fn is_identifier(body: &str, lang: Lang) -> bool {
-    !serving(lang) && !matches!(lang, Lang::Ja | Lang::Ko) && body.len() >= 7 && all_digits(body)
+    let code = match lang {
+        Lang::En => !body.ends_with("000"),
+        _ => !serving(lang) && !matches!(lang, Lang::Ja | Lang::Ko),
+    };
+    code && body.len() >= 7 && all_digits(body)
 }
 
 fn range(body: &str, lang: Lang) -> Option<String> {
@@ -119,8 +128,8 @@ fn range(body: &str, lang: Lang) -> Option<String> {
     if let Some(range) = decimal_range(from, to, lang) {
         return Some(range);
     }
-    // German ranges start from a single digit too: "8-10 Stunden", "0-2 Jahren".
-    let shortest = if lang == Lang::De { 1 } else { 2 };
+    // German and English ranges start from a single digit too: "8-10 Stunden", "3-5 days".
+    let shortest = if matches!(lang, Lang::De | Lang::En) { 1 } else { 2 };
     let small = |s: &str| {
         (shortest..=3).contains(&s.len()) && all_digits(s) && (s.len() == 1 || !s.starts_with('0'))
     };
@@ -142,6 +151,63 @@ fn range(body: &str, lang: Lang) -> Option<String> {
         return None;
     }
     Some(format!("{from} {} {to}", range_word(lang)?))
+}
+
+/// English readings that need the word before: opening hours, "open 9-5" read "open 9 to 5"
+/// though the range runs down, and a unit after a number, "180 hp" read "180 horsepower", "2 m"
+/// "2 meters" and "5,000 mAh" "5 thousand milliamp hours".
+pub(super) fn after(prev: Option<&str>, word: &str) -> Option<String> {
+    let prev = prev?;
+    let (body, end) = split_suffix(word);
+    let hour =
+        |s: &str| s.len() <= 2 && all_digits(s) && (1..=12).contains(&s.parse().unwrap_or(0));
+    let open = ["open", "opens", "hours"].contains(&split_suffix(prev).0.to_lowercase().as_str());
+    if open && let Some((from, to)) = body.split_once('-').filter(|(f, t)| hour(f) && hour(t)) {
+        return Some(format!("{from} to {to}{end}"));
+    }
+    let scale = ["thousand", "million", "billion"].iter().any(|s| prev.ends_with(&format!(" {s}")));
+    if !prev.ends_with(|c: char| c.is_ascii_digit()) && !scale {
+        return None;
+    }
+    let one = prev == "1";
+    let unit = match body {
+        "hp" => "horsepower",
+        "m" if one => "meter",
+        "m" => "meters",
+        "mAh" => "milliamp hours",
+        "kWh" => "kilowatt hours",
+        "ml" | "mL" if one => "milliliter",
+        "ml" | "mL" => "milliliters",
+        "L" if one => "liter",
+        "L" => "liters",
+        _ => return None,
+    };
+    Some(format!("{unit}{end}"))
+}
+
+/// A ratio, "16:9", "1:25,000": a colon before a single digit or a grouped number, which no time
+/// has, read "16 to 9".
+fn ratio(body: &str) -> Option<String> {
+    let (from, to) = body.split_once(':')?;
+    let grouped = to.contains(',') && number_words(to, Lang::En)?.1.is_empty();
+    let fits = (1..=3).contains(&from.len()) && all_digits(from) && (to.len() == 1 || grouped);
+    fits.then(|| format!("{from} to {}", number_words(to, Lang::En).map_or(to.into(), |r| r.0)))
+}
+
+/// A version with one point after a "v", "v2.4", read "V 2 point 4": the model otherwise runs
+/// the digits together. A part after the point with a leading zero is read digit by digit,
+/// "v10.04" as "V 10 point oh 4".
+fn version(body: &str) -> Option<String> {
+    let rest = body.strip_prefix(['v', 'V'])?;
+    let (major, minor) = rest.split_once('.')?;
+    if !(all_digits(major) && all_digits(minor)) {
+        return None;
+    }
+    let minor = match minor.len() > 1 && minor.starts_with('0') {
+        true => minor.chars().map(|c| if c == '0' { "oh".into() } else { c.to_string() }),
+        false => return Some(format!("V {major} point {minor}")),
+    };
+    Some(format!("V {major} point {}", minor.collect::<Vec<_>>().join(" ")))
 }
 
 /// A range with a decimal at either end, "4,2-3,9 milioni" or "1-2.5 kg", each end read as the
@@ -852,7 +918,7 @@ mod tests {
             (Lang::Ar, "48213907", Some("أربعة ثمانية اثنان واحد ثلاثة تسعة صفر سبعة")),
             (Lang::Hi, "1234567", Some("एक दो तीन चार पाँच छह सात")),
             (Lang::It, "123456", Some("123 mila 456")),
-            (Lang::En, "48213907", Some("48 million 213 thousand 907")),
+            (Lang::En, "48213907", Some("four eight two one three nine zero seven")),
             // A year and two digits is a range a few years on only.
             (Lang::No, "802.11n-standarden", Some("åtte null to punkt 11 n-standarden")),
             (Lang::No, "802.11ac", Some("åtte null to punkt 11 ac")),
@@ -900,6 +966,30 @@ mod tests {
     }
 
     #[test]
+    fn readings_after_a_word() {
+        let cases = [
+            ("open", "9-5,", Some("9 to 5,")),
+            ("Open", "9-5.", Some("9 to 5.")),
+            ("Score", "3-2.", None),
+            ("open", "13-5", None),
+            ("180", "hp.", Some("horsepower.")),
+            ("2", "m", Some("meters")),
+            ("1", "m.", Some("meter.")),
+            ("1 point 5", "m", Some("meters")),
+            ("Room", "m", None),
+            ("5 thousand", "mAh.", Some("milliamp hours.")),
+            ("9 point 5", "kWh", Some("kilowatt hours")),
+            ("250", "ml", Some("milliliters")),
+            ("1", "L.", Some("liter.")),
+            ("1 point 5", "L", Some("liters")),
+            ("Size", "L", None),
+        ];
+        for (prev, word, expected) in cases {
+            assert_eq!(after(Some(prev), word).as_deref(), expected, "{prev:?} {word:?}");
+        }
+    }
+
+    #[test]
     fn numbers_are_read_out() {
         let cases = [
             ("0", Some("0")),
@@ -913,7 +1003,7 @@ mod tests {
             ("1000000", Some("1 million")),
             ("2500000", Some("2 million 500 thousand")),
             ("2,500,000,", Some("2 million 500 thousand,")),
-            ("1002003004", Some("1 billion 2 million 3 thousand 4")),
+            ("1,002,003,004", Some("1 billion 2 million 3 thousand 4")),
             ("-4500", Some("minus 4 thousand 500")),
             ("-12.", Some("minus 12.")),
             // Not quantities: a code, a time, a range, a unit, a value past a trillion.
@@ -924,7 +1014,18 @@ mod tests {
             ("20-25", Some("20 to 25")),
             ("10-5", None),
             ("22-22", None),
-            ("3-5", None),
+            ("3-5", Some("3 to 5")),
+            ("1-3,", Some("1 to 3,")),
+            ("8-10", Some("8 to 10")),
+            ("3-2", None),
+            ("16:9.", Some("16 to 9.")),
+            ("1:25,000", Some("1 to 25 thousand")),
+            ("2:1", Some("2 to 1")),
+            ("2:03:45", None),
+            ("v2.4.", Some("V 2 point 4.")),
+            ("v2.4.1", None),
+            ("v10.04", Some("V 10 point oh 4")),
+            ("v1.28", Some("V 1 point 28")),
             ("12:30", None),
             ("10-15", Some("10 to 15")),
             ("1445-1450", Some("1445 to 1450")),
@@ -934,7 +1035,10 @@ mod tests {
             ("2024-25", Some("2024 to 25")),
             ("1999-1998", None),
             ("3.5%", None),
-            ("1234567890123", None),
+            (
+                "1234567890123",
+                Some("one two three four five six seven eight nine zero one two three"),
+            ),
             ("hello", None),
             ("", None),
             ("12,345", Some("12 thousand 345")),

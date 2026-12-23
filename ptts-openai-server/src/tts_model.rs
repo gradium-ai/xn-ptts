@@ -10,9 +10,10 @@ use anyhow::{Context as _, Result};
 use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::comp::{GainConfig, LimiterConfig, ModuleConfig};
 use ptts::hub::HubSource;
-use ptts::preprocess::Normalize;
+use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
 use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The loaded model and the request defaults, shared by every request.
@@ -28,7 +29,11 @@ pub struct Inner {
     pub model_url: String,
     /// How text is normalized. Wyoming lists the voices in its language.
     pub normalize: Normalize,
+    /// The rewrites of a request that names its own language.
+    pub rewrites: Rules,
     pub voices: Vec<String>,
+    /// The language the voice catalog gives each of its voices served, by voice name.
+    pub voice_languages: HashMap<String, String>,
     /// The voice of requests that name none, or name `default`: `--voice`, else the
     /// checkpoint's.
     pub default_voice: String,
@@ -72,24 +77,39 @@ async fn locate(model: &str, quant: Quant) -> Result<(Checkpoint, String, String
     Ok((checkpoint, name, env!("CARGO_PKG_REPOSITORY").to_string()))
 }
 
-/// The voices of the catalog `source` names, each downloaded on first use: those in `lang` and
-/// those with no language, or all of them when `lang` is `none`. A voice that cannot be fetched
-/// is logged and skipped, and counted in the second value.
+/// The languages whose catalog voices a server loads: those the checkpoint lists, since a
+/// request may name any language, and `lang` itself. `None`, every voice, when `lang` is `none`.
+fn catalog_languages(lang: &str, listed: &[String]) -> Option<Vec<String>> {
+    if lang == "none" {
+        return None;
+    }
+    let mut languages = listed.to_vec();
+    if !languages.iter().any(|l| l == lang) {
+        languages.push(lang.to_string());
+    }
+    Some(languages)
+}
+
+/// The voices of the catalog `source` names, each downloaded on first use: those in one of
+/// `languages` and those with no language, or all of them when `languages` is `None`. A voice
+/// that cannot be fetched is logged and skipped, and counted in the second value. Each comes
+/// with its name, its file and its language, if the catalog gives one.
 async fn catalog_voices(
     source: &str,
-    lang: &str,
-) -> Result<(Vec<(String, std::path::PathBuf)>, usize)> {
-    let (source, lang) = (source.to_string(), lang.to_string());
+    languages: Option<Vec<String>>,
+) -> Result<(Vec<CatalogFile>, usize)> {
+    let source = source.to_string();
     // The blocking Hub client runs its own runtime, which cannot be started inside this one.
     tokio::task::spawn_blocking(move || {
         let catalog = VoiceCatalog::new(&source)?;
         let (mut voices, mut failed) = (vec![], 0);
         for voice in catalog.voices()? {
-            if lang != "none" && voice.language.as_deref().is_some_and(|l| l != lang) {
+            let wanted = |l: &str| languages.as_ref().is_none_or(|ls| ls.iter().any(|w| w == l));
+            if !voice.language.as_deref().is_none_or(wanted) {
                 continue;
             }
             match catalog.fetch(voice) {
-                Ok(path) => voices.push((voice.name.clone(), path)),
+                Ok(path) => voices.push((voice.name.clone(), path, voice.language.clone())),
                 Err(e) => {
                     tracing::warn!(voice = %voice.name, error = %e, "failed to fetch catalog voice");
                     failed += 1;
@@ -100,6 +120,9 @@ async fn catalog_voices(
     })
     .await?
 }
+
+/// A catalog voice's name, file and language.
+type CatalogFile = (String, std::path::PathBuf, Option<String>);
 
 /// The catalog's names for a checkpoint's built-in `voices`, each with the voice it is, for
 /// serving them under those names too. Such a checkpoint takes no voice file.
@@ -143,6 +166,7 @@ pub async fn load(
     temperature: f32,
     seed_base: u64,
     normalize: Normalize,
+    rewrites: Rules,
     conditions: &[(String, String)],
     gain_db: f32,
     max_concurrent_requests: std::num::NonZeroUsize,
@@ -168,13 +192,20 @@ pub async fn load(
     // Whether a voice that may have been there failed to load, as it can offline.
     let mut voices_missing = false;
     let mut catalog_aliases = Vec::new();
+    let mut voice_languages = HashMap::new();
     if let Some(catalog) = voice_catalog {
         let read = if m.config.closed_voices() {
             let built_in = m.config.voices.iter().map(|v| v.name.clone()).collect();
             catalog_names(catalog, built_in).await.map(|names| catalog_aliases = names)
         } else {
-            catalog_voices(catalog, normalize.as_str()).await.map(|(voices, failed)| {
-                extra_voices.extend(voices);
+            let languages = catalog_languages(normalize.as_str(), &m.config.languages);
+            catalog_voices(catalog, languages).await.map(|(voices, failed)| {
+                for (name, path, language) in voices {
+                    if let Some(language) = language {
+                        voice_languages.insert(name.clone(), language);
+                    }
+                    extra_voices.push((name, path));
+                }
                 voices_missing |= failed > 0;
             })
         };
@@ -232,6 +263,8 @@ pub async fn load(
         model_name,
         model_url,
         normalize,
+        rewrites,
+        voice_languages: voice_languages.into_iter().filter(|(v, _)| voices.contains(v)).collect(),
         voices,
         default_voice,
         aliases,
@@ -310,6 +343,18 @@ mod tests {
         assert!(out_peak > peak * 1.2, "{out_peak} vs {peak}");
     }
 
+    #[test]
+    fn the_catalog_languages_are_the_checkpoints_and_lang() {
+        let listed = ["en".to_string(), "fr".to_string()];
+        assert_eq!(catalog_languages("fr", &listed), Some(vec!["en".into(), "fr".into()]));
+        assert_eq!(
+            catalog_languages("de", &listed),
+            Some(vec!["en".into(), "fr".into(), "de".into()])
+        );
+        assert_eq!(catalog_languages("de", &[]), Some(vec!["de".into()]));
+        assert_eq!(catalog_languages("none", &listed), None);
+    }
+
     #[tokio::test]
     async fn the_catalog_voices_served_are_those_in_the_language() {
         let dir = std::env::temp_dir().join(format!("ptts-server-catalog-{}", std::process::id()));
@@ -323,17 +368,27 @@ mod tests {
         )
         .unwrap();
         let source = dir.to_str().unwrap();
-        let names = |voices: Vec<(String, std::path::PathBuf)>| -> Vec<String> {
-            voices.into_iter().map(|(name, _)| name).collect()
+        let names = |voices: Vec<CatalogFile>| -> Vec<String> {
+            voices.into_iter().map(|(name, ..)| name).collect()
         };
-        assert_eq!(names(catalog_voices(source, "en").await.unwrap().0), ["Zoey", "Mine"]);
+        let langs = |ls: &[&str]| Some(ls.iter().map(|l| l.to_string()).collect());
         assert_eq!(
-            names(catalog_voices(source, "none").await.unwrap().0),
+            names(catalog_voices(source, langs(&["en"])).await.unwrap().0),
+            ["Zoey", "Mine"]
+        );
+        assert_eq!(
+            names(catalog_voices(source, langs(&["en", "de"])).await.unwrap().0),
             ["Zoey", "Annika", "Mine"]
         );
-        let (_, path) = catalog_voices(source, "de").await.unwrap().0.remove(0);
+        assert_eq!(
+            names(catalog_voices(source, None).await.unwrap().0),
+            ["Zoey", "Annika", "Mine"]
+        );
+        let (_, path, language) = catalog_voices(source, langs(&["de"])).await.unwrap().0.remove(0);
+        assert_eq!(language.as_deref(), Some("de"));
         assert_eq!(path, dir.join("voices/b.safetensors"));
-        assert!(catalog_voices(dir.join("missing").to_str().unwrap(), "en").await.is_err());
+        let missing = dir.join("missing");
+        assert!(catalog_voices(missing.to_str().unwrap(), langs(&["en"])).await.is_err());
     }
 }
 
@@ -367,6 +422,7 @@ mod checkpoint_tests {
             0.3,
             7,
             Normalize::OFF,
+            Rules::NONE,
             &[],
             0.0,
             std::num::NonZeroUsize::new(1).unwrap(),

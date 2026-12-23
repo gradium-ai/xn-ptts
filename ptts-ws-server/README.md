@@ -24,7 +24,7 @@ A route without a model answers each connection with an `error` of code 501 in i
 
 ## Text to speech: `/speech/tts`
 
-`--tts-model hf://gradium/phonon-40m-fr` with `--lang fr` loads another model. The checkpoint supplies its config, tokenizer, weights, and voices. The server also offers the voices in its `--lang` from the voice catalog [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start, or from the one `--voice-catalog` names: an `hf://` repo or a local `voices.jsonl`. `--voice-catalog ''` offers only the checkpoint's voices. `--tts-quant` (or `--quant`) and `--device` choose the weights and the device it runs on.
+`--tts-model hf://gradium/phonon-40m-fr` with `--lang fr` loads another model. The checkpoint supplies its config, tokenizer, weights, and voices. The server also offers the voices in its `--lang`, and in the languages the checkpoint's config lists, from the voice catalog [`gradium/phonon-voices`](https://huggingface.co/gradium/phonon-voices), downloaded on first start, or from the one `--voice-catalog` names: an `hf://` repo or a local `voices.jsonl`. `--voice-catalog ''` offers only the checkpoint's voices. `--tts-quant` (or `--quant`) and `--device` choose the weights and the device it runs on.
 
 ### Protocol
 
@@ -38,6 +38,8 @@ Messages are JSON text frames. In `ready`, `sample_rate` is the rate of the audi
 Audio arrives as `{"type": "audio", "audio": "<base64>", "start_s": ..., "stop_s": ..., "stream_id": ...}`. Errors are `{"type": "error", "message": ..., "code": ...}`, with codes 400, 404, 408, 500 and 501.
 
 A setup can also name its voice with `voice_id`, which wins over `voice`: a voice's name, or the `voice_id` the voice catalog gives it, the id the hosted Gradium API knows the voice by. Clients written for that API send one.
+
+A setup can also name the language of its text with `json_config`, a string holding a JSON object: `"json_config": "{\"language\": \"fr\"}"` normalizes the session's text as French in place of `--lang`. It takes the codes `--lang` takes, or `none`, and is for a checkpoint trained on several languages, such as `phonon-40m-multilingual`. Other `json_config` keys are ignored.
 
 ## Speech to text: `/speech/asr`
 
