@@ -102,7 +102,7 @@ export class GpuCodec {
       if (M >= 256 && N >= 64 && phases > 1) return '64x64';
       return '32x32';
     };
-    const g = (o) => b.pipe(`codec-gemm-${JSON.stringify(o)}`, L.gemm, K.gemm({ gate: true, ...o }));
+    const g = (o) => b.pipe(`codec-gemm-${JSON.stringify(o)}`, L.gemm, K.gemm({ gate: true, wmode: o.N === 1 ? 'f16' : 'f16x4', ...o }));
     const { D, FF_DIM: FFD, nf } = this;
     const pLN = b.pipe('codec-ln', L.ln, K.layerNorm({ sg, gate: true, D }));
     const pIN = b.pipe('codec-in', L.cin, K.codecIn());

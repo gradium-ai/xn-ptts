@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chooseReductions, seed32, unsupportedConfig, unsupportedWeights } from '../gpu/support.js';
 import { GGML, parseGguf, safetensorsOf, tensorBytes } from '../gpu/gguf.js';
-import { fromHalf, tensorF32, textTable, toHalf } from '../gpu/weights.js';
+import { fromHalf, packCodecMatrix, tensorF32, textTable, toHalf } from '../gpu/weights.js';
 import { GpuLM } from '../gpu/lm.js';
 import * as K from '../gpu/kernels.js';
 import { FADE_IN, fadeIn } from '../gpu/codec.js';
@@ -210,6 +210,35 @@ const bf16 = (values) => {
   return new Uint8Array(Uint16Array.from(u, (x) => x >>> 16).buffer);
 };
 
+test('codec weights keep tap order and pack four output channels per vector', () => {
+  // Read the words as the shader does, independently of the source tensor layout.
+  for (const [dims, phases] of [[[8, 8], 1], [[3, 8, 8], 1], [[6, 8, 4], 3], [[3, 8, 1], 1]]) {
+    const up = phases > 1;
+    const [k, a, b] = dims.length === 2 ? [1, ...dims] : dims;
+    const [cin, cout] = up ? [b, a] : [a, b];
+    const K = k * cin / phases;
+    const values = Float32Array.from({ length: k * a * b }, (_, i) => (i - 20) / 7);
+    for (const [type, bytes] of [
+      [GGML.BF16, bf16(values)],
+      [GGML.F32, new Uint8Array(values.buffer)],
+      [GGML.F16, new Uint8Array(Uint16Array.from(values, toHalf).buffer)],
+    ]) {
+      const g = parseGguf(gguf([['w', dims, type, bytes]]));
+      const src = tensorF32(g, 'w');
+      const packed = new Uint16Array(packCodecMatrix(g, 'w', phases).buffer);
+      assert.equal(packed.length, src.length);
+      for (let ph = 0; ph < phases; ph++) for (let o = 0; o < cout; o++) for (let i = 0; i < K; i++) {
+        const c = i % cin;
+        const tap = up ? ph + (i < cin ? phases : 0) : Math.floor(i / cin);
+        const value = src[(up ? c * cout + o : o * cin + c) * k + tap];
+        const row = (o & ~3) + (i & 3);
+        const col = (i & ~3) + (o & 3);
+        assert.equal(packed[cout === 1 ? i : (ph * cout + row) * K + col], toHalf(value));
+      }
+    }
+  }
+});
+
 test('parseGguf reads dims, types and data; tensorF32 widens bf16', () => {
   const w = [1, -2, 0.5, 3.25, 7, -8];
   const g = parseGguf(gguf([
@@ -305,7 +334,7 @@ test('every kernel generates for both reduction styles', () => {
     K.gemm({ K: 2048, N: 512, wmode: 'q8', tile: '32x16', res: 'addy', rowsFromState: true }),
     K.gemm({ K: 512, N: 512, tile: '16x16', gate: true }),
     K.gemm({ K: 32, N: 64, tile: '32x32', eluY: true, bias: true, res: 'add', gate: true }),
-    K.gemm({ K: 1024, N: 256, tile: '64x64', phases: 6, eluA: true, bias: true, gate: true }),
+    K.gemm({ K: 1024, N: 256, wmode: 'f16x4', tile: '64x64', phases: 6, eluA: true, bias: true, gate: true }),
     K.gemm({ K: 192, N: 1, tile: 'thin', bias: true, gate: true }),
     // The small Mimi decoder: its input projection, and a 1x1 convolution from 16 channels.
     K.gemm({ K: 512, N: 128, tile: '32x32', gate: true }),
@@ -320,6 +349,9 @@ test('every kernel generates for both reduction styles', () => {
   assert.ok(K.gemv({ sg: true, dp4a: true, K: 512, N: 1536, wmode: 'q8' }).includes('unpack4xI8('));
   assert.ok(K.gemm({ K: 512, N: 1536, wmode: 'q8', dp4a: true, tile: '32x32' }).includes('unpack4xI8('));
   assert.throws(() => K.gemv({ sg: true, K: 48, N: 8, wmode: 'q8' }), /whole number/);
+  const tile = { K: 512, N: 512, tile: '16x16', gate: true };
+  assert.match(K.gemm({ ...tile, wmode: 'f16x4' }), /let t0 = w0;/);
+  assert.match(K.gemm(tile), /let t0 = vec4<f32>/);
   // f16 rows need whole pairs of 16-byte words, q8 rows whole scale groups.
   assert.throws(() => K.gemm({ K: 8, N: 32, tile: '32x32' }), /K = 8 is not a multiple of 16/);
   assert.throws(() => K.gemm({ K: 16, N: 32, wmode: 'q8', tile: '32x32' }), /K = 16 is not a multiple of 32/);
