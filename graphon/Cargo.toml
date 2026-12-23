@@ -25,6 +25,7 @@ tracing = { workspace = true }
 xn = { workspace = true }
 
 [dev-dependencies]
+safetensors = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 ptts = { workspace = true, features = ["audio", "hub"] }
