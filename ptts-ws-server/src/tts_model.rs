@@ -10,7 +10,7 @@ use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::hub::HubSource;
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
-use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
+use ptts::voice_catalog::DEFAULT_VOICE_CATALOG;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -70,17 +70,6 @@ async fn locate(model: &str, quant: Quant) -> Result<(Checkpoint, String)> {
     Ok((checkpoint, name))
 }
 
-/// The catalog entries of a checkpoint's built-in `voices`, each with the voice it is, for
-/// serving them under the catalog's names too. Such a checkpoint takes no voice file.
-async fn catalog_names(
-    source: &str,
-    voices: Vec<String>,
-) -> Result<Vec<(ptts::voice_catalog::CatalogVoice, String)>> {
-    let source = source.to_string();
-    tokio::task::spawn_blocking(move || Ok(VoiceCatalog::new(&source)?.built_in_names(&voices)?))
-        .await?
-}
-
 /// Load the model named by `model`. The source is required.
 #[allow(clippy::too_many_arguments)]
 pub async fn load(
@@ -118,7 +107,7 @@ pub async fn load(
     if let Some(catalog) = voice_catalog {
         let read = if m.config.closed_voices() {
             let built_in = m.config.voices.iter().map(|v| v.name.clone()).collect();
-            catalog_names(catalog, built_in).await.map(|names| catalog_aliases = names)
+            catalog::built_in_names(catalog, built_in).await.map(|names| catalog_aliases = names)
         } else {
             catalog::voices(catalog, normalize.as_str(), &m.config.languages)
                 .await

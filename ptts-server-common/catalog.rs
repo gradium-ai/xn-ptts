@@ -41,6 +41,16 @@ pub async fn voices(
     .await?
 }
 
+/// Built-in voices need only an alias, with no voice file to download.
+pub async fn built_in_names(
+    source: &str,
+    voices: Vec<String>,
+) -> Result<Vec<(CatalogVoice, String)>> {
+    let source = source.to_owned();
+    tokio::task::spawn_blocking(move || Ok(VoiceCatalog::new(&source)?.built_in_names(&voices)?))
+        .await?
+}
+
 #[tokio::test]
 async fn catalog_selection_preserves_order_metadata_and_fetch_failures() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("ptts-server-catalog-{}", std::process::id()));
@@ -66,6 +76,8 @@ async fn catalog_selection_preserves_order_metadata_and_fetch_failures() -> Resu
     assert_eq!(voice.language.as_deref(), Some("de"));
     assert_eq!(voice.voice_id.as_deref(), Some("b2"));
     assert_eq!(*path, dir.join("voices/b.safetensors"));
+    let aliases = built_in_names(source, vec!["b2.encoder".into()]).await?;
+    assert_eq!(aliases, [(voice.clone(), "b2.encoder".into())]);
     std::fs::remove_dir_all(&dir)?;
     assert!(voices(source, "en", &[]).await.is_err());
     Ok(())

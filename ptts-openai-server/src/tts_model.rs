@@ -12,7 +12,7 @@ use ptts::comp::{GainConfig, LimiterConfig, ModuleConfig};
 use ptts::hub::HubSource;
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
-use ptts::voice_catalog::{DEFAULT_VOICE_CATALOG, VoiceCatalog};
+use ptts::voice_catalog::DEFAULT_VOICE_CATALOG;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -80,17 +80,6 @@ async fn locate(model: &str, quant: Quant) -> Result<(Checkpoint, String, String
     Ok((checkpoint, name, env!("CARGO_PKG_REPOSITORY").to_string()))
 }
 
-/// The catalog's names for a checkpoint's built-in `voices`, each with the voice it is, for
-/// serving them under those names too. Such a checkpoint takes no voice file.
-async fn catalog_names(source: &str, voices: Vec<String>) -> Result<Vec<(String, String)>> {
-    let source = source.to_string();
-    tokio::task::spawn_blocking(move || {
-        let names = VoiceCatalog::new(&source)?.built_in_names(&voices)?;
-        Ok(names.into_iter().map(|(entry, voice)| (entry.name, voice)).collect())
-    })
-    .await?
-}
-
 /// The audio modules that apply `--gain-db`: none at 0 dB, a gain alone when it lowers the
 /// level, and a gain followed by a limiter at -1 dBFS when it raises it, so that peaks the gain
 /// pushes over the ceiling are turned down rather than clipped.
@@ -152,7 +141,7 @@ pub async fn load(
     if let Some(catalog) = voice_catalog {
         let read = if m.config.closed_voices() {
             let built_in = m.config.voices.iter().map(|v| v.name.clone()).collect();
-            catalog_names(catalog, built_in).await.map(|names| catalog_aliases = names)
+            catalog::built_in_names(catalog, built_in).await.map(|names| catalog_aliases = names)
         } else {
             let files = catalog::voices(catalog, normalize.as_str(), &m.config.languages).await;
             files.map(|(voices, failed)| {
@@ -194,8 +183,8 @@ pub async fn load(
             voices_missing = true;
         }
     }
-    for (alias, voice) in catalog_aliases {
-        synth.add_voice_alias(&alias, &voice)?;
+    for (entry, voice) in catalog_aliases {
+        synth.add_voice_alias(&entry.name, &voice)?;
     }
 
     let voices = synth.voices();
