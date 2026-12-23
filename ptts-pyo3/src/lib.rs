@@ -106,7 +106,7 @@ impl Tts {
     ///
     /// `rewrites` picks which word rewrites run on the normalized text:
     /// `"default"` (what `None` means: numbers, currency, dashed-digits,
-    /// codes, emails, urls, abbreviations, elongations, local-dates), `"all"` (those and phones,
+    /// codes, emails, urls, abbreviations, elongations, local-dates, letters), `"all"` (those and phones,
     /// times, dates), `"none"`, or a comma-separated list of rule names.
     ///
     /// `voice_catalog` is where a voice the checkpoint does not have is looked

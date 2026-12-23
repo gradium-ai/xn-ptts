@@ -287,6 +287,66 @@ pub(super) fn spell(letters: &str, lang: Lang) -> String {
     spoken.collect::<Vec<_>>().join(joint)
 }
 
+/// The Arabic letters by their names, as said on their own: the 28 of the alphabet, then the
+/// forms of alif, waw and yaa that are written as letters of their own, and the lam-alef
+/// ligature. Only the ligature's single character is here: "لا" written as two letters is the
+/// word "no".
+const ARABIC: &[(char, &str)] = &[
+    ('ا', "ألف"),
+    ('ب', "باء"),
+    ('ت', "تاء"),
+    ('ث', "ثاء"),
+    ('ج', "جيم"),
+    ('ح', "حاء"),
+    ('خ', "خاء"),
+    ('د', "دال"),
+    ('ذ', "ذال"),
+    ('ر', "راء"),
+    ('ز', "زاي"),
+    ('س', "سين"),
+    ('ش', "شين"),
+    ('ص', "صاد"),
+    ('ض', "ضاد"),
+    ('ط', "طاء"),
+    ('ظ', "ظاء"),
+    ('ع', "عين"),
+    ('غ', "غين"),
+    ('ف', "فاء"),
+    ('ق', "قاف"),
+    ('ك', "كاف"),
+    ('ل', "لام"),
+    ('م', "ميم"),
+    ('ن', "نون"),
+    ('ه', "هاء"),
+    ('و', "واو"),
+    ('ي', "ياء"),
+    ('ء', "همزة"),
+    ('أ', "ألف همزة"),
+    ('إ', "ألف همزة تحتها"),
+    ('آ', "ألف ممدودة"),
+    ('ؤ', "واو همزة"),
+    ('ئ', "ياء همزة"),
+    ('ة', "تاء مربوطة"),
+    ('ى', "ألف مقصورة"),
+    ('ﻻ', "لام ألف"),
+    ('ﻼ', "لام ألف"),
+];
+
+/// The name of the Arabic letter `text` is, when the whole text is one letter: what a screen
+/// reader sends when it reads a word letter by letter. The vowel marks and the tatweel around
+/// it do not count, nor quotes and brackets; a closing point or question mark stays. A letter
+/// among other words is left alone, since "و" and "ب" are words and prefixes there.
+pub(super) fn arabic_alone(text: &str) -> Option<String> {
+    let kept = |c: &char| !matches!(c, '\u{64B}'..='\u{65F}' | '\u{670}' | '\u{640}');
+    let chars: Vec<char> = text.chars().filter(kept).collect();
+    let mut letters = chars.iter().filter(|c| c.is_alphanumeric());
+    let (Some(&letter), None) = (letters.next(), letters.next()) else { return None };
+    let name = ARABIC.iter().find(|(c, _)| *c == letter)?.1;
+    let after = chars.iter().position(|&c| c == letter).map_or(0, |i| i + 1);
+    let end: String = chars[after..].iter().filter(|c| super::PUNCTUATION.contains(**c)).collect();
+    Some(format!("{name}{end}"))
+}
+
 /// The file extensions that are read as letters although they could be read as words. Those
 /// without a vowel ("pdf", "xlsx") are spelled anyway, and the others ("zip", "json", "log")
 /// are read as words.
@@ -452,6 +512,35 @@ mod tests {
         ];
         for (lang, input, expected) in cases {
             assert_eq!(read(input, lang), expected, "{lang:?} {input:?}");
+        }
+    }
+
+    #[test]
+    fn a_lone_arabic_letter_reads_as_its_name() {
+        let cases = [
+            ("ب", Some("باء")),
+            ("ج", Some("جيم")),
+            ("ا", Some("ألف")),
+            ("أ", Some("ألف همزة")),
+            ("و", Some("واو")),
+            ("ة", Some("تاء مربوطة")),
+            ("ﻻ", Some("لام ألف")),
+            // Vowel marks, a tatweel and quotes are not part of the letter.
+            ("بَ", Some("باء")),
+            ("ـبـ", Some("باء")),
+            ("\"ب", Some("باء")),
+            ("ب.", Some("باء.")),
+            ("ب؟", Some("باء؟")),
+            // Words, two letters, digits and other scripts stay.
+            ("لا", None),
+            ("بب", None),
+            ("ب2", None),
+            ("B", None),
+            ("پ", None),
+            ("", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(arabic_alone(input).as_deref(), expected, "{input:?}");
         }
     }
 

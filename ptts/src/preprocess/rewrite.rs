@@ -52,6 +52,8 @@ const RULES: &[Rule] = &[
     Rule { name: "abbreviations", rewrite: abbreviations::abbreviations, default: true },
     Rule { name: "elongations", rewrite: elongations::elongations, default: true },
     Rule { name: "local-dates", rewrite: local_dates::local_dates, default: true },
+    // Claims only a whole text, in `rewrite_text`, never a word.
+    Rule { name: "letters", rewrite: |_, _| None, default: true },
     Rule { name: "phones", rewrite: phones::phones, default: false },
     Rule { name: "times", rewrite: times::times, default: false },
     Rule { name: "dates", rewrite: dates::dates, default: false },
@@ -360,6 +362,13 @@ pub(super) fn rewrite_text(
     rules: Rules,
     unclaimed: impl Fn(&str) -> String,
 ) -> String {
+    // A text that is one Arabic letter is the letter's name, as a screen reader spells a word.
+    if lang == Lang::Ar
+        && rules.has("letters")
+        && let Some(name) = letters::arabic_alone(text)
+    {
+        return name;
+    }
     let words: Vec<&str> = text.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let mut i = 0;
@@ -533,7 +542,7 @@ mod tests {
         assert_eq!("all".parse::<Rules>().unwrap(), Rules::ALL);
         assert_eq!("default".parse::<Rules>().unwrap(), Rules::DEFAULT);
         let default = "numbers,currency,dashed-digits,codes,emails,urls,abbreviations,elongations,\
-                       local-dates"
+                       local-dates,letters"
             .parse::<Rules>()
             .unwrap();
         assert_eq!(default, Rules::DEFAULT);
