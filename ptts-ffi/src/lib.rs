@@ -69,6 +69,17 @@ fn c_string(e: &str) -> CString {
     CString::new(e.replace('\0', " ")).expect("NULs were replaced")
 }
 
+/// On success, keep the string borrowed from `ptts_last_error` valid.
+fn setter_result(last_error: &mut Option<CString>, result: Result<(), String>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            *last_error = Some(c_string(&e));
+            false
+        }
+    }
+}
+
 /// Run `f`, turning a panic into an error: unwinding across the C interface aborts the app.
 fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| {
@@ -187,13 +198,7 @@ pub unsafe extern "C" fn ptts_set_voice(h: *mut PttsHandle, name: *const c_char)
         }
         h.engine.set_voice(&name)
     });
-    match r {
-        Ok(()) => true,
-        Err(e) => {
-            h.last_error = Some(c_string(&e));
-            false
-        }
-    }
+    setter_result(&mut h.last_error, r)
 }
 
 /// Add the voice file at `path`, a voice from the voice catalog or Gradium Studio for instance,
@@ -221,13 +226,7 @@ pub unsafe extern "C" fn ptts_add_voice(
         h.voice_blob = nul_separated(h.engine.voices());
         Ok(())
     });
-    match r {
-        Ok(()) => true,
-        Err(e) => {
-            h.last_error = Some(c_string(&e));
-            false
-        }
-    }
+    setter_result(&mut h.last_error, r)
 }
 
 /// An empty name would end the `ptts_voices` block early, hiding every voice after it.
@@ -248,13 +247,8 @@ fn check_voice_name(name: &str) -> Result<(), String> {
 pub unsafe extern "C" fn ptts_set_language(h: *mut PttsHandle, lang: *const c_char) -> bool {
     let h = unsafe { &mut *h };
     let lang = unsafe { CStr::from_ptr(lang) }.to_string_lossy().to_string();
-    match guarded(|| h.engine.set_language(&lang)) {
-        Ok(()) => true,
-        Err(e) => {
-            h.last_error = Some(c_string(&e));
-            false
-        }
-    }
+    let r = guarded(|| h.engine.set_language(&lang));
+    setter_result(&mut h.last_error, r)
 }
 
 /// Sample at `temperature` from the next `ptts_speak` on: higher varies more, 0 removes the
@@ -266,16 +260,8 @@ pub unsafe extern "C" fn ptts_set_language(h: *mut PttsHandle, lang: *const c_ch
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ptts_set_temperature(h: *mut PttsHandle, temperature: f32) -> bool {
     let h = unsafe { &mut *h };
-    match check_temperature(temperature) {
-        Ok(()) => {
-            h.engine.set_temperature(temperature);
-            true
-        }
-        Err(e) => {
-            h.last_error = Some(c_string(&e));
-            false
-        }
-    }
+    let r = check_temperature(temperature).map(|()| h.engine.set_temperature(temperature));
+    setter_result(&mut h.last_error, r)
 }
 
 fn check_temperature(temperature: f32) -> Result<(), String> {
@@ -321,7 +307,17 @@ pub unsafe extern "C" fn ptts_free(h: *mut PttsHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_temperature, check_voice_name};
+    use super::{check_temperature, check_voice_name, setter_result};
+
+    #[test]
+    fn successful_setter_preserves_the_borrowed_error() {
+        let mut error = None;
+        assert!(!setter_result(&mut error, Err("bad\0voice".into())));
+        let ptr = error.as_ref().unwrap().as_ptr();
+        assert!(setter_result(&mut error, Ok(())));
+        assert_eq!(error.as_ref().unwrap().as_ptr(), ptr);
+        assert_eq!(error.unwrap().to_bytes(), b"bad voice");
+    }
 
     #[test]
     fn voice_name_is_not_empty() {
