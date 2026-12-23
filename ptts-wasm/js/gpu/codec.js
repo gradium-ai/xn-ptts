@@ -20,7 +20,9 @@
 // SEANet's from its filters, 8 n_filters after the first convolution, halving at each upsample.
 //
 // The chunk's first frame is `st.cpos`, which the host writes before the submit. Every kernel
-// but the shift returns at once when that frame is past the end of speech.
+// but the shift skips rows beyond the last latent the LM actually wrote.
+// All convolutions are causal. A partial chunk is terminal, so no later
+// chunk needs its shifted context before reset.
 
 import * as K from './kernels.js';
 import { encode } from './dispatch.js';
@@ -112,44 +114,44 @@ export class GpuCodec {
       const [bm, bn] = K.gemmTileDims(tile);
       return [Math.ceil(N / bn), Math.ceil(M / bm)];
     };
-    const addGemm = (list, M, o, params, bind) => {
-      const tile = pickTile(M, o.N, o.K, o.phases ?? 1);
-      const grid = tiles(M, o.N, tile);
-      if (o.phases > 1) grid.push(o.phases);
-      b.add(list, g({ ...o, tile }), grid, params, bind);
-    };
     for (const C of CHUNKS) {
       const T = 16 * C;
       const list = `codec${C}`;
+      const addGemm = (M, o, params, bind) => {
+        const tile = pickTile(M, o.N, o.K, o.phases ?? 1);
+        const grid = tiles(M, o.N, tile);
+        if (o.phases > 1) grid.push(o.phases);
+        b.add(list, g({ ...o, tile }), grid, { ...params, rowsPerFrame: M / C }, bind);
+      };
       const trX = this.tr.ctx * D; // the residual rows inside the transformer's stage
       const inP = cw.inProj;
       b.add(list, pIN, [Math.ceil(T * DIN / 256)], { M: T, wo: cw.quant.wo, lg: cw.embStd, lb: cw.embMean, bo: cw.up, yb: inP ? 0 : trX }, [lm.LATS, W, inP ? this.UP : this.tr.buf, st]);
       if (inP) {
         const bias = inP.bo !== null;
-        addGemm(list, T, { K: DIN, N: D, bias }, { M: T, arow: DIN, wo: inP.wo, ...(bias ? { bo: inP.bo } : {}), yb: trX }, [this.UP, W, this.tr.buf, dummy, st]);
+        addGemm(T, { K: DIN, N: D, bias }, { arow: DIN, wo: inP.wo, ...(bias ? { bo: inP.bo } : {}), yb: trX }, [this.UP, W, this.tr.buf, dummy, st]);
       }
       cw.layers.forEach((Ly, l) => {
         const ko = l * RING * D;
         b.add(list, pLN, [T], { ab: trX, lg: Ly.n1w, lb: Ly.n1b }, [this.tr.buf, W, this.H, st]);
-        addGemm(list, T, { K: D, N: 3 * D }, { M: T, arow: D, wo: Ly.qkv.wo }, [this.H, W, this.QKV, dummy, st]);
+        addGemm(T, { K: D, N: 3 * D }, { arow: D, wo: Ly.qkv.wo }, [this.H, W, this.QKV, dummy, st]);
         b.add(list, pROPE, [T], { M: T, ko }, [this.QKV, this.Q, this.KR, this.VR, st]);
         b.add(list, pATT, [T, this.heads], { ko }, [this.Q, this.KR, this.VR, this.ATT, st]);
-        addGemm(list, T, { K: D, N: D, res: 'ls' }, { M: T, arow: D, wo: Ly.out.wo, yb: trX, lso: Ly.ls1 }, [this.ATT, W, this.tr.buf, dummy, st]);
+        addGemm(T, { K: D, N: D, res: 'ls' }, { arow: D, wo: Ly.out.wo, yb: trX, lso: Ly.ls1 }, [this.ATT, W, this.tr.buf, dummy, st]);
         b.add(list, pLN, [T], { ab: trX, lg: Ly.n2w, lb: Ly.n2b }, [this.tr.buf, W, this.H, st]);
-        addGemm(list, T, { K: D, N: FFD, act: 'gelu' }, { M: T, arow: D, wo: Ly.fc1.wo }, [this.H, W, this.FF, dummy, st]);
-        addGemm(list, T, { K: FFD, N: D, res: 'ls' }, { M: T, arow: FFD, wo: Ly.fc2.wo, yb: trX, lso: Ly.ls2 }, [this.FF, W, this.tr.buf, dummy, st]);
+        addGemm(T, { K: D, N: FFD, act: 'gelu' }, { arow: D, wo: Ly.fc1.wo }, [this.H, W, this.FF, dummy, st]);
+        addGemm(T, { K: FFD, N: D, res: 'ls' }, { arow: FFD, wo: Ly.fc2.wo, yb: trX, lso: Ly.ls2 }, [this.FF, W, this.tr.buf, dummy, st]);
       });
       const audio = { buf: this.audio, ctx: 0 };
       const conv = (src, dst, cv, { cin, cout, k, elu, eluY = false, res }) => {
         const M = (dst === audio ? src.rate : dst.rate) * T;
-        addGemm(list, M, { K: k * cin, N: cout, eluA: elu, eluY, bias: true, res: res ? 'add' : 'none' },
-          { M, ab: (src.ctx - (k - 1)) * cin, arow: cin, wo: cv.wo, bo: cv.bo, yb: dst.ctx * cout, rb: res ? res.ctx * cout : 0 },
+        addGemm(M, { K: k * cin, N: cout, eluA: elu, eluY, bias: true, res: res ? 'add' : 'none' },
+          { ab: (src.ctx - (k - 1)) * cin, arow: cin, wo: cv.wo, bo: cv.bo, yb: dst.ctx * cout, rb: res ? res.ctx * cout : 0 },
           [src.buf, W, dst.buf, res ? res.buf : dummy, st]);
       };
       const convT = (src, dst, cv, { cin, cout, s, elu = false }) => {
         const M = src.rate * T;
-        addGemm(list, M, { K: 2 * cin, N: cout, phases: s, eluA: elu, bias: true },
-          { M, ab: (src.ctx - 1) * cin, arow: cin, wo: cv.wo, wph: cv.wph, bo: cv.bo, yb: dst.ctx * cout },
+        addGemm(M, { K: 2 * cin, N: cout, phases: s, eluA: elu, bias: true },
+          { ab: (src.ctx - 1) * cin, arow: cin, wo: cv.wo, wph: cv.wph, bo: cv.bo, yb: dst.ctx * cout },
           [src.buf, W, dst.buf, dummy, st]);
       };
       const S = cw.seanet;
