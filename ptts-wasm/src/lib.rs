@@ -169,8 +169,6 @@ struct GenState<Q: BackendQ<T = f32>> {
 /// A loaded model on the CPU, and the generation in progress on it.
 struct Engine<Q: BackendQ<T = f32>> {
     model: TTSModel<Q>,
-    device: Q::B,
-    speaker_proj: Option<Linear<f32, Q::B>>,
     voice_states: Vec<RawState<Q::B>>,
     gen_state: Option<GenState<Q>>,
 }
@@ -181,15 +179,17 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
         tokenizer: Box<dyn ptts::Tokenizer + Send + Sync>,
         cfg: &TTSConfig,
         conditions: &HashMap<String, String>,
-        device: Q::B,
     ) -> Result<Self> {
-        let speaker_proj = load_speaker_proj(root, cfg)?;
-        let model = TTSModel::load(root, tokenizer, cfg, conditions)?;
-        Ok(Self { model, device, speaker_proj, voice_states: vec![], gen_state: None })
+        let model = TTSModel::load(root, tokenizer, cfg, conditions).or_else(|err| {
+            // Preserve the browser's error order for checkpoints with several bad tensors.
+            load_speaker_proj(root, cfg)?;
+            Err(err)
+        })?;
+        Ok(Self { model, voice_states: vec![], gen_state: None })
     }
 
     fn add_voice(&mut self, bytes: &[u8], cfg: &TTSConfig) -> Result<usize> {
-        let tensors = xn::safetensors::load_from_buffer(bytes, &self.device)?;
+        let tensors = xn::safetensors::load_from_buffer(bytes, self.model.device())?;
         let raw = if tensors.contains_key(&kv_cache_name(0)) {
             voice_from_kv_cache(&tensors, cfg)?
         } else {
@@ -206,8 +206,8 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
         let emb = load_voice_emb_from_bytes(
             bytes,
             cfg.embeddings_ext.as_deref(),
-            self.speaker_proj.as_ref(),
-            &self.device,
+            self.model.speaker_proj(),
+            self.model.device(),
         )?;
         let frames = emb.dim(1usize)?;
         let mut state = self.model.init_flow_lm_state(1, frames)?;
@@ -413,10 +413,8 @@ impl Loaded {
         };
         let root = vb.root();
         let engine = match quant {
-            Quant::F32 => {
-                AnyEngine::CpuF32(Engine::load(&root, tokenizer, &cfg, &conditions, CPU)?)
-            }
-            Quant::Q8 => AnyEngine::CpuQ8(Engine::load(&root, tokenizer, &cfg, &conditions, CPU)?),
+            Quant::F32 => AnyEngine::CpuF32(Engine::load(&root, tokenizer, &cfg, &conditions)?),
+            Quant::Q8 => AnyEngine::CpuQ8(Engine::load(&root, tokenizer, &cfg, &conditions)?),
         };
         Ok(Self { engine, cfg, normalize })
     }
