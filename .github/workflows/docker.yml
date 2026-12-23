@@ -15,12 +15,14 @@ on:
     paths:
       - ptts/**
       - ptts-openai-server/**
+      - ptts-server-common/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/docker.yml
   pull_request:
     paths:
       - ptts-openai-server/**
+      - ptts-server-common/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/docker.yml

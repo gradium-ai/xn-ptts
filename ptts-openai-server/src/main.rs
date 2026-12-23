@@ -4,6 +4,8 @@ mod compat;
 mod encoder;
 mod mp3;
 mod speech;
+#[path = "../../ptts-server-common/startup.rs"]
+mod startup;
 mod transcription;
 mod tts_model;
 mod wyoming;
@@ -14,8 +16,7 @@ use axum::routing::{get, post};
 use clap::Parser;
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant};
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::prelude::*;
+use startup::{init_tracing, parse_request_limit};
 
 #[derive(Parser, Debug)]
 #[command(name = "ptts-openai-server")]
@@ -206,29 +207,6 @@ impl Args {
     }
 }
 
-fn parse_request_limit(value: &str) -> Result<std::num::NonZeroUsize, String> {
-    let limit: std::num::NonZeroUsize = value.parse().map_err(|e| format!("{e}"))?;
-    if limit.get() > tokio::sync::Semaphore::MAX_PERMITS {
-        return Err(format!("limit must be at most {}", tokio::sync::Semaphore::MAX_PERMITS));
-    }
-    Ok(limit)
-}
-
-fn init_tracing() {
-    // `info` for everything but the Hub download stack: `hf_hub` transfers through the Xet
-    // backend, which reports every retry policy and range probe at `info`. Keep in sync with
-    // `LOG_DIRECTIVES` in `ptts/src/bin/ptts/model_helpers.rs`.
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "info,xet=warn,xet_client=warn,xet_data=warn,xet_runtime=warn,xet_core_structures=warn",
-        )
-    });
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::Layer::new().with_target(false))
-        .with(filter)
-        .init();
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
@@ -341,11 +319,19 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
 async fn load_asr(args: &Args) -> Result<Option<asr_model::AsrApp>> {
     let Some(source) = args.asr_source() else { return Ok(None) };
     let device = args.device.parse::<DeviceKind>()?;
-    let limit = args.max_concurrent_requests;
-    let app = asr_model::load(source, &args.asr_quant, device, limit)
+    let (transcriber, model) = startup::load_asr(source, &args.asr_quant, device)
         .await
         .with_context(|| format!("--asr-model {source}"))?;
-    Ok(Some(app))
+    let model_url = match &model {
+        startup::ModelSource::Hub(hub) => hub.url(),
+        startup::ModelSource::Local(_) => env!("CARGO_PKG_REPOSITORY").to_string(),
+    };
+    Ok(Some(asr_model::AsrApp::new(
+        transcriber,
+        model.name().to_owned(),
+        model_url,
+        args.max_concurrent_requests.get(),
+    )))
 }
 
 #[cfg(test)]

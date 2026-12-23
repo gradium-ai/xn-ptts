@@ -9,6 +9,7 @@
 !ptts-ffi
 !ptts-openai-server
 !ptts-pyo3
+!ptts-server-common
 !ptts-wasm
 !ptts-ws-server
 **/target

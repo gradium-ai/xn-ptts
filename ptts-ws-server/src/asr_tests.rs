@@ -414,15 +414,16 @@ async fn without_a_model_the_route_answers_501() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires GRAPHON_MODEL (an export folder) and GRAPHON_PCM (raw f32le 24 kHz speech)"]
 async fn a_real_model_writes_what_one_pass_does() {
+    use clap::Parser;
     use graphon::SpeechStream;
     use ptts::Tokenizer;
     let dir = std::env::var("GRAPHON_MODEL").unwrap();
     let bytes = std::fs::read(std::env::var("GRAPHON_PCM").unwrap()).unwrap();
     let (samples, _) = bytes.as_chunks::<4>();
     let pcm: Vec<f32> = samples.iter().map(|&b| f32::from_le_bytes(b)).collect();
-    let limit = std::num::NonZeroUsize::new(1).unwrap();
-    let device = ptts::synth::DeviceKind::Cpu;
-    let app = crate::asr_model::load(&dir, "q8_0", device, limit).await.unwrap();
+    let args = ["server", "--asr-model", &dir, "--asr-quant", "q8_0", "--device", "cpu"];
+    let args = crate::Args::try_parse_from(args).unwrap();
+    let app = crate::load_asr(&args).await.unwrap().unwrap();
     let info = app.transcriber.info().clone();
     let mut messages = vec![setup_msg()];
     // Chunks of 20 ms, as LiveKit sends them.

@@ -1,11 +1,4 @@
-//! Locating the speech-to-text export, a Graphon or Graphlet, on disk or on the Hub, and loading
-//! it into a `graphon::transcriber::Transcriber`, as `crate::tts_model` does a `Synth` for
-//! text-to-speech. Everything about how speech is transcribed lives in `graphon::transcriber`.
-
-use anyhow::{Context as _, Result};
-use graphon::checkpoint::{Checkpoint, Weights};
 use graphon::transcriber::Transcriber;
-use ptts::synth::DeviceKind;
 use std::sync::Arc;
 
 /// The loaded model, shared by every request.
@@ -44,45 +37,4 @@ impl AsrApp {
     pub fn languages(&self) -> Vec<String> {
         self.transcriber.info().languages()
     }
-}
-
-/// Load the export `model` names, `hf://owner/name[@revision]` or a local folder, with its
-/// linears in `quant` (`f32` or `q8_0`), on `device`.
-pub async fn load(
-    model: &str,
-    quant: &str,
-    device: DeviceKind,
-    max_concurrent_requests: std::num::NonZeroUsize,
-) -> Result<AsrApp> {
-    let weights = match quant {
-        "f32" => Weights::Float,
-        "q8_0" | "q8" => Weights::Q8,
-        _ => anyhow::bail!("unsupported --asr-quant {quant}; use f32 or q8_0"),
-    };
-    let source = model.to_string();
-    // The blocking Hub client runs its own runtime, which cannot be started inside this one.
-    let checkpoint =
-        tokio::task::spawn_blocking(move || Checkpoint::locate(&source, weights)).await??;
-    let (model_name, model_url) = match ptts::hub::HubSource::parse(model)? {
-        Some(hub) => (hub.repo.clone(), hub.url()),
-        None => {
-            let dir = std::fs::canonicalize(model)?;
-            let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            (name, env!("CARGO_PKG_REPOSITORY").to_string())
-        }
-    };
-    let transcriber = Transcriber::load(&checkpoint, weights, device)
-        .with_context(|| format!("loading {model}"))?;
-    let info = transcriber.info();
-    tracing::info!(
-        model = model_name,
-        arch = ?checkpoint.arch,
-        device = transcriber.device_name(),
-        weights = quant,
-        delay_steps = info.delay_steps,
-        vad_windows = ?info.vad_windows,
-        "speech-to-text model loaded"
-    );
-    let limit = max_concurrent_requests.get();
-    Ok(AsrApp::new(transcriber, model_name, model_url, limit))
 }

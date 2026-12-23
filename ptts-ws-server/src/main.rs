@@ -4,6 +4,8 @@ mod decoder;
 mod encoder;
 mod protocol;
 mod session;
+#[path = "../../ptts-server-common/startup.rs"]
+mod startup;
 mod tts;
 mod tts_model;
 
@@ -13,8 +15,7 @@ use axum::routing::any;
 use clap::Parser;
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant};
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::prelude::*;
+use startup::{init_tracing, parse_request_limit};
 
 #[derive(Parser, Debug)]
 #[command(name = "ptts-ws-server")]
@@ -108,29 +109,6 @@ struct Args {
     asr_quant: String,
 }
 
-fn parse_request_limit(value: &str) -> Result<std::num::NonZeroUsize, String> {
-    let limit: std::num::NonZeroUsize = value.parse().map_err(|e| format!("{e}"))?;
-    if limit.get() > tokio::sync::Semaphore::MAX_PERMITS {
-        return Err(format!("limit must be at most {}", tokio::sync::Semaphore::MAX_PERMITS));
-    }
-    Ok(limit)
-}
-
-fn init_tracing() {
-    // `info` for everything but the Hub download stack: `hf_hub` transfers through the Xet
-    // backend, which reports every retry policy and range probe at `info`. Keep in sync with
-    // `LOG_DIRECTIVES` in `ptts/src/bin/ptts/model_helpers.rs`.
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "info,xet=warn,xet_client=warn,xet_data=warn,xet_runtime=warn,xet_core_structures=warn",
-        )
-    });
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::Layer::new().with_target(false))
-        .with(filter)
-        .init();
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
@@ -210,11 +188,14 @@ async fn load_asr(args: &Args) -> Result<Option<asr_model::AsrApp>> {
         return Ok(None);
     }
     let device = args.device.parse::<DeviceKind>()?;
-    let limit = args.max_concurrent_requests;
-    let app = asr_model::load(&args.asr_model, &args.asr_quant, device, limit)
+    let (transcriber, source) = startup::load_asr(&args.asr_model, &args.asr_quant, device)
         .await
         .with_context(|| format!("--asr-model {}", args.asr_model))?;
-    Ok(Some(app))
+    Ok(Some(asr_model::AsrApp::new(
+        transcriber,
+        source.name().to_owned(),
+        args.max_concurrent_requests,
+    )))
 }
 
 #[cfg(test)]
