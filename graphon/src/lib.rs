@@ -89,9 +89,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         gemimi: &std::path::Path,
         device: Q::B,
     ) -> Result<Self> {
-        let gemimi = checkpoint::weights(gemimi, &device)?;
-        let model = checkpoint::weights(model, &device)?;
-        Self::load_weights(config, &model, &gemimi, device)
+        Self::load_weights(config, model, gemimi, device, checkpoint::weights)
     }
 
     /// Load an export from its files' contents: the bytes of `model` and `gemimi`, each a
@@ -102,19 +100,22 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         gemimi: Vec<u8>,
         device: Q::B,
     ) -> Result<Self> {
-        let gemimi = checkpoint::weights_from_bytes(gemimi, &device)?;
-        let model = checkpoint::weights_from_bytes(model, &device)?;
-        Self::load_weights(config, &model, &gemimi, device)
+        Self::load_weights(config, model, gemimi, device, checkpoint::weights_from_bytes)
     }
 
-    fn load_weights(
+    fn load_weights<S>(
         config: Config,
-        vb: &xn::nn::var_builder::Path<Q::B>,
-        gemimi: &xn::nn::var_builder::Path<Q::B>,
+        model: S,
+        gemimi: S,
         device: Q::B,
+        read: impl Fn(S, &Q::B) -> Result<xn::nn::var_builder::Path<Q::B>>,
     ) -> Result<Self> {
-        let gemimi = Gemimi::load(gemimi, &config.gemimi)?;
-        let mut trunk = Trunk::load(vb, &config.trunk, config.text.card, config.gemimi.latent_dim)?;
+        let frame = config.validate()?;
+        let encoder = read(gemimi, &device)?;
+        let vb = &read(model, &device)?;
+        let gemimi = Gemimi::load_validated(&encoder, &config.gemimi, frame)?;
+        let mut trunk =
+            Trunk::load_validated(vb, &config.trunk, config.text.card, config.gemimi.latent_dim)?;
         let vad = match &config.vad {
             Some(cfg) => {
                 trunk.set_taps(&cfg.layers)?;
@@ -122,13 +123,6 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
             }
             None => None,
         };
-        if gemimi.frame_size() != config.frame_size() {
-            xn::bail!(
-                "the encoder makes one frame per {} samples, the config steps every {}",
-                gemimi.frame_size(),
-                config.frame_size()
-            )
-        }
         Ok(Self { config, gemimi, trunk, vad, device })
     }
 

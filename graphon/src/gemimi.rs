@@ -47,6 +47,14 @@ pub struct GemimiState<T: WithDTypeF, B: Backend> {
 
 impl<Q: BackendQ> Gemimi<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &GemimiConfig) -> Result<Self> {
+        Self::load_validated(vb, cfg, cfg.checked_frame_size()?)
+    }
+
+    pub(crate) fn load_validated(
+        vb: &Path<Q::B>,
+        cfg: &GemimiConfig,
+        frame_size: usize,
+    ) -> Result<Self> {
         let seanet = SEANetEncoder::load(
             &vb.pp("encoder"),
             cfg.channels,
@@ -62,9 +70,6 @@ impl<Q: BackendQ> Gemimi<Q> {
             cfg.compress,
         )?;
         let d = cfg.transformer_d_model;
-        if !d.is_multiple_of(cfg.transformer_num_heads) {
-            xn::bail!("{} heads do not divide the encoder width {d}", cfg.transformer_num_heads)
-        }
         // The transformer keeps its own width: its output projection is the identity.
         let vb_t = vb.pp("encoder_transformer");
         let input_proj = Q::linear_load(vb_t.pp("input_proj"), cfg.dimension, d)?;
@@ -86,7 +91,6 @@ impl<Q: BackendQ> Gemimi<Q> {
         let stacked = d * cfg.latent_stack;
         let latent_norm = LayerNorm::load(vb.pp("downsample").pp("norm"), stacked, 1e-5)?;
         let latent_proj = Q::linear_load(vb.pp("downsample").pp("proj"), stacked, cfg.latent_dim)?;
-        let hop: usize = cfg.ratios.iter().product();
         Ok(Self {
             seanet,
             input_proj,
@@ -98,7 +102,7 @@ impl<Q: BackendQ> Gemimi<Q> {
             context: cfg.transformer_context,
             max_period: cfg.transformer_max_period,
             stack: cfg.latent_stack,
-            frame_size: hop * cfg.latent_stack,
+            frame_size,
             device: vb.device().clone(),
         })
     }

@@ -160,6 +160,10 @@ impl Transcriber {
     /// A new session.
     pub fn session(&self, options: &SessionOptions) -> Result<Session> {
         let info = self.model.info();
+        // A custom Model can bypass the export loaders. feed must consume samples on every step.
+        if info.frame_size == 0 {
+            xn::bail!("a model's frame size must be positive")
+        }
         let rate = options.sample_rate.unwrap_or(info.sample_rate);
         if rate == 0 {
             xn::bail!("a session's sample rate must be positive")
