@@ -282,4 +282,21 @@ fn inline_decode_repeats_a_seeded_generation_bit_for_bit() {
     for run in 1..8 {
         assert!(bits(synth.say(text).unwrap()) == first, "run {run} differs from the first");
     }
+
+    // The limiter spans chunk boundaries. Its delay must be skipped and flushed only once.
+    use ptts::comp::{AudioModule, Chain, LimiterConfig, ModuleConfig};
+    let text = "One sentence. Another sentence.";
+    let opts = ptts::synth::SpeechOptions::default().max_tokens_per_chunk(1);
+    let mut expected = synth.say_with(text, &opts).unwrap();
+    let modules = [ModuleConfig::Limiter(LimiterConfig {
+        lookahead_ms: 90.0,
+        headroom_db: 1.0,
+        release_ms: 50.0,
+    })];
+    let mut chain = Chain::from_modules(synth.sample_rate(), &modules);
+    expected.resize(expected.len() + chain.latency(), 0.0);
+    chain.process(&mut expected);
+    expected.drain(..chain.latency());
+    let actual = synth.say_with(text, &opts.post_process(modules)).unwrap();
+    assert!(bits(actual) == bits(expected), "streaming changed the limiter output");
 }

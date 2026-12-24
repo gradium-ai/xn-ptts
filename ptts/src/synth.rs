@@ -61,6 +61,7 @@ use crate::comp::{AudioModule, Chain, ModuleConfig};
 use crate::conditioners::Conditioners;
 use crate::flow_lm::{NormalRng, StepInput};
 use crate::loader;
+use crate::mimi::MimiDecoderState;
 use crate::plan::{self, Chunk, EosPolicy, FadeIn};
 use crate::preprocess::Normalize;
 use crate::step_graph::{GRAPH_SIZES, GraphPool, StepGraph};
@@ -1028,9 +1029,16 @@ impl<Q: BackendQ> SessionOf<Q> {
         let base_state = self.base.clone();
         let cfg_base = self.cfg_base.clone();
         let mimi_init = self.model.init_mimi_state(1)?;
-        let mut post = Chain::from_modules(self.sample_rate(), &self.post_process);
-
-        let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Result<Vec<f32>>>(PCM_QUEUE);
+        let post = Chain::from_modules(self.sample_rate(), &self.post_process);
+        let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel(PCM_QUEUE);
+        let decoder = Decoder {
+            state: mimi_init.clone(),
+            initial: mimi_init,
+            fade: FadeIn::new(self.model.sample_rate()),
+            skip: post.latency(),
+            post,
+            tx: pcm_tx.clone(),
+        };
 
         let workers = if self.inline_decode {
             // One shared command queue (Metal): a second thread has no second execution
@@ -1042,7 +1050,7 @@ impl<Q: BackendQ> SessionOf<Q> {
                 let _in_flight = in_flight;
                 let result = with_step_graph(&graphs, &base_state, needed, &cfg_base, |graph| {
                     let (base, cfg) = (&base_state, &cfg_base);
-                    run_inline(&model, graph, chunks, base, cfg, rng, mimi_init, &pcm_tx, post)
+                    run_inline(&model, graph, chunks, base, cfg, rng, decoder)
                 });
                 if let Err(e) = result {
                     let _ = pcm_tx.send(Err(e));
@@ -1057,90 +1065,11 @@ impl<Q: BackendQ> SessionOf<Q> {
             // back, the flow-LM loses one decode's time, far ahead of real time.
             let (first_tx, first_rx) = std::sync::mpsc::channel::<()>();
 
-            // Decoder: latents in, PCM out. Reset between chunks so each chunk
-            // starts from a clean codec state, matching the pre-refactor behavior.
             let decode_model = Arc::clone(&self.model);
-            let decode_tx = pcm_tx.clone();
             let decode_handle = std::thread::spawn(move || {
-                let mut first_tx = Some(first_tx);
-                let mut state = mimi_init.clone();
-                let mut fade = FadeIn::new(decode_model.sample_rate());
-                // The post-processing chain delays its output: its first `skip` samples are the
-                // zeros it was primed with, dropped here, and the stream's last are flushed below.
-                let mut skip = post.latency();
-                while let Ok(frame) = latent_rx.recv() {
-                    let first = match frame {
-                        Frame::ChunkEnd => {
-                            state = mimi_init.clone();
-                            fade.restart();
-                            continue;
-                        }
-                        Frame::Latent(latent) => match decode_model.mimi_latent(latent) {
-                            Ok(latent) => latent,
-                            Err(e) => {
-                                let _ = decode_tx.send(Err(e.into()));
-                                return;
-                            }
-                        },
-                    };
-                    // Decode every latent the flow-LM has already queued in one
-                    // call: the decoder is exact for any number of frames, and one
-                    // call over several is much cheaper than one call per frame.
-                    // Only what is already waiting is taken, so no frame is ever
-                    // held back for a batch to fill — the first one included.
-                    let mut reset_after = false;
-                    let mut batch = vec![first];
-                    while batch.len() < DECODE_BATCH {
-                        let Ok(frame) = latent_rx.try_recv() else { break };
-                        match frame {
-                            // Past a chunk boundary the codec state resets, so the
-                            // batch has to stop here and resume on the next frame.
-                            Frame::ChunkEnd => {
-                                reset_after = true;
-                                break;
-                            }
-                            Frame::Latent(latent) => match decode_model.mimi_latent(latent) {
-                                Ok(latent) => batch.push(latent),
-                                Err(e) => {
-                                    let _ = decode_tx.send(Err(e.into()));
-                                    return;
-                                }
-                            },
-                        }
-                    }
-                    let latent = match batch.len() {
-                        1 => batch.pop().expect("just checked"),
-                        _ => match Tensor::cat(&batch.iter().collect::<Vec<_>>(), 1) {
-                            Ok(latent) => latent,
-                            Err(e) => {
-                                let _ = decode_tx.send(Err(e.into()));
-                                return;
-                            }
-                        },
-                    };
-                    let pcm = decode_model
-                        .decode_latent(&latent, &mut state)
-                        .and_then(first_batch_pcm)
-                        .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
-                        .map_err(Error::from);
-                    let failed = pcm.is_err();
-                    if decode_tx.send(pcm).is_err() || failed {
-                        return;
-                    }
-                    if let Some(first_tx) = first_tx.take() {
-                        let _ = first_tx.send(());
-                    }
-                    if reset_after {
-                        state = mimi_init.clone();
-                        fade.restart();
-                    }
-                }
-                let latency = post.latency();
-                if latency > skip {
-                    let mut tail = vec![0.0; latency];
-                    post.process(&mut tail);
-                    tail.drain(..skip);
-                    let _ = decode_tx.send(Ok(tail));
+                let mut decoder = decoder;
+                if let Err(e) = decoder.run_queued(&decode_model, latent_rx, first_tx) {
+                    let _ = decoder.tx.send(Err(e));
                 }
             });
 
@@ -1264,19 +1193,87 @@ const PCM_QUEUE: usize = 4;
 const LATENT_QUEUE: usize = 16;
 const DECODE_BATCH: usize = LATENT_QUEUE;
 
-/// Fade, post-process and drop the chain's primed samples from one decoded block.
-fn finish_pcm(
-    mut pcm: Vec<f32>,
-    fade: &mut FadeIn,
-    post: &mut Chain,
-    skip: &mut usize,
-) -> Vec<f32> {
-    fade.apply(&mut pcm);
-    post.process(&mut pcm);
-    let n = (*skip).min(pcm.len());
-    *skip -= n;
-    pcm.drain(..n);
-    pcm
+/// Codec state and fade restart at chunk boundaries. The post-processing chain spans
+/// the whole stream: skip its priming zeros once and drain its delayed samples once.
+struct Decoder<B: Backend> {
+    initial: MimiDecoderState<f32, B>,
+    state: MimiDecoderState<f32, B>,
+    fade: FadeIn,
+    post: Chain,
+    skip: usize,
+    tx: std::sync::mpsc::SyncSender<Result<Vec<f32>>>,
+}
+
+impl<B: Backend> Decoder<B> {
+    fn restart(&mut self) {
+        self.state = self.initial.clone();
+        self.fade.restart();
+    }
+
+    /// False means the consumer went away. Readback stays separate from decode so
+    /// the inline path can queue another frame on the device first.
+    fn emit(&mut self, audio: Tensor<f32, B>) -> Result<bool> {
+        let mut pcm = first_batch_pcm(audio)?;
+        self.fade.apply(&mut pcm);
+        self.post.process(&mut pcm);
+        let n = self.skip.min(pcm.len());
+        self.skip -= n;
+        pcm.drain(..n);
+        Ok(self.tx.send(Ok(pcm)).is_ok())
+    }
+
+    fn flush(&mut self) {
+        let latency = self.post.latency();
+        if latency > self.skip {
+            let mut tail = vec![0.0; latency];
+            self.post.process(&mut tail);
+            tail.drain(..self.skip);
+            let _ = self.tx.send(Ok(tail));
+        }
+    }
+
+    fn run_queued<Q: BackendQ<B = B>>(
+        &mut self,
+        model: &TTSModel<Q>,
+        rx: std::sync::mpsc::Receiver<Frame<Q>>,
+        first_tx: std::sync::mpsc::Sender<()>,
+    ) -> Result<()> {
+        let mut first_tx = Some(first_tx);
+        while let Ok(frame) = rx.recv() {
+            let Frame::Latent(first) = frame else {
+                self.restart();
+                continue;
+            };
+            // Batch only latents already waiting from this chunk. Never delay a frame
+            // to fill a batch, especially the first one.
+            let mut batch = vec![model.mimi_latent(first)?];
+            let mut reset_after = false;
+            while batch.len() < DECODE_BATCH {
+                let Ok(frame) = rx.try_recv() else { break };
+                let Frame::Latent(latent) = frame else {
+                    reset_after = true;
+                    break;
+                };
+                batch.push(model.mimi_latent(latent)?);
+            }
+            let latent = match batch.len() {
+                1 => batch.pop().expect("just checked"),
+                _ => Tensor::cat(&batch.iter().collect::<Vec<_>>(), 1)?,
+            };
+            let audio = model.decode_latent(&latent, &mut self.state)?;
+            if !self.emit(audio)? {
+                return Ok(());
+            }
+            if let Some(tx) = first_tx.take() {
+                let _ = tx.send(());
+            }
+            if reset_after {
+                self.restart();
+            }
+        }
+        self.flush();
+        Ok(())
+    }
 }
 
 /// Messages from the flow-LM thread to the decoder thread.
@@ -1449,15 +1446,8 @@ fn run_inline<Q: BackendQ>(
     base_state: &TTSState<Q>,
     cfg_base: &Option<(f32, TTSState<Q>)>,
     mut rng: Box<dyn crate::flow_lm::Rng + Send>,
-    mimi_init: crate::mimi::MimiDecoderState<f32, Q::B>,
-    pcm_tx: &std::sync::mpsc::SyncSender<Result<Vec<f32>>>,
-    mut post: Chain,
+    mut decoder: Decoder<Q::B>,
 ) -> Result<()> {
-    let mut mimi_state = mimi_init.clone();
-    let mut fade = FadeIn::new(model.sample_rate());
-    // The post-processing chain delays its output: its first `skip` samples are the zeros it
-    // was primed with, dropped here, and the stream's last are flushed below.
-    let mut skip = post.latency();
     for chunk in chunks.iter() {
         let mut flow =
             Flow::start(model, base_state, cfg_base, graph.as_deref_mut(), &chunk.tokens)?;
@@ -1469,7 +1459,7 @@ fn run_inline<Q: BackendQ>(
 
         for step in 0..chunk.frame_budget {
             let (next, frame_eos) = flow.step(model, prev.as_ref(), &mut rng)?;
-            let audio_res = model.decode_latent(&next, &mut mimi_state);
+            let audio_res = model.decode_latent(&next, &mut decoder.state);
             if async_dev {
                 model.device().flush_async();
             }
@@ -1477,11 +1467,7 @@ fn run_inline<Q: BackendQ>(
             // If the previous frame was deferred so this frame could be queued ahead of its
             // readback, drain and emit that previous frame now while this frame runs on the GPU.
             if let Some((prev_audio, prev_eos)) = pending.take() {
-                let pcm = first_batch_pcm(prev_audio)
-                    .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
-                    .map_err(Error::from);
-                let failed = pcm.is_err();
-                if pcm_tx.send(pcm).is_err() || failed {
+                if !decoder.emit(prev_audio)? {
                     return Ok(());
                 }
                 if eos.should_stop(prev_eos.resolve(model)?) {
@@ -1489,13 +1475,7 @@ fn run_inline<Q: BackendQ>(
                 }
             }
 
-            let audio = match audio_res {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = pcm_tx.send(Err(Error::from(e)));
-                    return Ok(());
-                }
-            };
+            let audio = audio_res?;
             prev = Some(next);
 
             // Emit frame 0 immediately to keep TTFA minimal; on subsequent frames, overlap
@@ -1506,13 +1486,7 @@ fn run_inline<Q: BackendQ>(
                 continue;
             }
 
-            let pcm = first_batch_pcm(audio)
-                .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
-                .map_err(Error::from);
-            let failed = pcm.is_err();
-            // A closed channel means the consumer went away; stop quietly and let the caller
-            // report any error of its own.
-            if pcm_tx.send(pcm).is_err() || failed {
+            if !decoder.emit(audio)? {
                 return Ok(());
             }
             // Without guidance the eos logit is read back after the frame's audio, so the frame
@@ -1521,25 +1495,14 @@ fn run_inline<Q: BackendQ>(
                 break;
             }
         }
-        if let Some((prev_audio, _)) = pending.take() {
-            let pcm = first_batch_pcm(prev_audio)
-                .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
-                .map_err(Error::from);
-            let failed = pcm.is_err();
-            if pcm_tx.send(pcm).is_err() || failed {
-                return Ok(());
-            }
+        if let Some((prev_audio, _)) = pending
+            && !decoder.emit(prev_audio)?
+        {
+            return Ok(());
         }
-        mimi_state = mimi_init.clone();
-        fade.restart();
+        decoder.restart();
     }
-    let latency = post.latency();
-    if latency > skip {
-        let mut tail = vec![0.0; latency];
-        post.process(&mut tail);
-        tail.drain(..skip);
-        let _ = pcm_tx.send(Ok(tail));
-    }
+    decoder.flush();
     Ok(())
 }
 
