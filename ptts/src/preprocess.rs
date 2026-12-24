@@ -2121,6 +2121,22 @@ mod tests {
     }
 
     #[test]
+    fn french_decades_zero_led_minutes_and_versus() {
+        let fr = |s| normalize_text(s, Lang::Fr, Rules::DEFAULT);
+        assert_eq!(fr("Dans les années 60, il part."), "Dans les années soixante, il part.");
+        assert_eq!(fr("Les années 80 et 90"), "Les années quatre-vingt et 90");
+        assert_eq!(fr("les années 1960"), "les années 1960");
+        assert_eq!(fr("les années 65"), "les années 65");
+        assert_eq!(fr("peu après 11 h 00, des manifestants"), "peu après 11 h, des manifestants");
+        assert_eq!(fr("à 11 h 05."), "à 11 h 5.");
+        assert_eq!(fr("à 7 h 19"), "à 7 h 19");
+        assert_eq!(fr("lot 4 h 05"), "lot 4 h 5");
+        assert_eq!(fr("code 07 05"), "code zéro sept, zéro cinq");
+        assert_eq!(fr("Paris vs. Lyon"), "Paris contre Lyon");
+        assert_eq!(normalize_text("11 h 05", Lang::En, Rules::DEFAULT), "11 h zero five");
+    }
+
+    #[test]
     fn spoken_symbols_follow_the_language() {
         assert_eq!(normalize_text("a@b", Lang::En, Rules::DEFAULT), "a at b");
         assert_eq!(normalize_text("a@b", Lang::Fr, Rules::DEFAULT), "a arobaze b");
