@@ -694,15 +694,16 @@ pub fn split_into_best_sentences(
     Ok(chunks)
 }
 
-/// Titles written before a name, whose point does not end a sentence: "Dr. Miller".
-const TITLES: &[&str] = &["Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Rev.", "vs."];
+/// Abbreviations whose point never ends a sentence: titles before a name ("Dr. Miller"), and
+/// those that always lead on to more ("e.g.", "i.e."). Matched in any case.
+const NEVER_ENDS: &[&str] = &["Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Rev.", "vs.", "e.g.", "i.e."];
 
 /// `text` cut into sentences, in the text as written rather than in tokens, so a point inside a
 /// word or a number ("a.m.", "U.S.A.", "3.14", "www.example.org") is never a cut and nothing is
 /// put between the pieces. A sentence ends after a mark of [`SENTENCE_ENDS`] and any closing
-/// quotes or brackets, when a space or the end of the text follows, unless the word is a title
-/// before a name, or a dotted abbreviation before a lowercase word ("6 a.m. tomorrow", "the
-/// U.S.A. had"); and
+/// quotes or brackets, when a space or the end of the text follows, unless the word is one of
+/// [`NEVER_ENDS`], or a dotted abbreviation or "etc." before a lowercase word ("6 a.m.
+/// tomorrow", "the U.S.A. had"); and
 /// after `。`, `！` and `？` wherever they are, since the scripts that use them need no space.
 fn sentences(text: &str) -> Vec<&str> {
     const CLOSERS: &[char] = &['"', '\'', '”', '’', ')', ']', '»', '」', '』'];
@@ -720,13 +721,13 @@ fn sentences(text: &str) -> Vec<&str> {
             '.' | '!' | '?' | '।' | '؟' => {
                 let next = rest.trim_start();
                 let word = text[start..mark_end].split_whitespace().next_back().unwrap_or("");
-                // "a.m.", "U.S.A.", "e.g.": an abbreviation with a point inside goes on into a
-                // lowercase word.
-                let dotted = word.trim_end_matches('.').contains('.');
+                // "a.m.", "U.S.A." and "etc." can end a sentence, but go on into a lowercase word.
+                let goes_on =
+                    word.trim_end_matches('.').contains('.') || word.eq_ignore_ascii_case("etc.");
                 rest.is_empty()
                     || (rest.starts_with(char::is_whitespace)
-                        && !(dotted && next.starts_with(char::is_lowercase))
-                        && !TITLES.contains(&word))
+                        && !(goes_on && next.starts_with(char::is_lowercase))
+                        && !NEVER_ENDS.iter().any(|a| a.eq_ignore_ascii_case(word)))
             }
             _ => false,
         };
@@ -807,6 +808,12 @@ mod tests {
                 &["The U.S.A. had won.", "Visit the U.S.A.", "Next."],
             ),
             ("Ask Dr. Miller. He knows.", &["Ask Dr. Miller.", "He knows."]),
+            ("Fruit, e.g. Apples, i.e. Pears.", &["Fruit, e.g. Apples, i.e. Pears."]),
+            ("E.g. apples work.", &["E.g. apples work."]),
+            (
+                "Pears, etc. are fruit. Pears, etc. Then go.",
+                &["Pears, etc. are fruit.", "Pears, etc.", "Then go."],
+            ),
             ("one two. three four.", &["one two.", "three four."]),
             ("Wait... What?! \"Stop.\" Go.", &["Wait...", "What?!", "\"Stop.\"", "Go."]),
             // Marks that need no space after them, and spaced Japanese.
