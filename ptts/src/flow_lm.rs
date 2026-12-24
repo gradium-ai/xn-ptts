@@ -8,7 +8,7 @@
 pub use crate::conditioners::LUTConditioner;
 use crate::mlp::SimpleMLPAdaLN;
 pub use crate::mlp::TimeRmsNorm;
-use crate::transformer::{DeviceStep, StreamingTransformer, StreamingTransformerState};
+use crate::transformer::{Attention, DeviceStep, StreamingTransformer, StreamingTransformerState};
 use crate::tts_model::TTSConfig;
 use std::collections::HashMap;
 use xn::nn::{Linear, var_builder::Path};
@@ -146,11 +146,12 @@ pub struct FlowLMConfig {
 }
 
 impl FlowLMConfig {
-    pub(crate) fn attention(&self) -> crate::transformer::Kind {
+    pub(crate) fn attention(&self) -> Result<Attention> {
         crate::transformer::Kind::FlowLm {
             attn_dim: self.attn_dim.unwrap_or(self.d_model),
             num_kv_heads: self.num_kv_heads.unwrap_or(self.num_heads),
         }
+        .validate(self.d_model, self.num_heads)
     }
 }
 
@@ -228,6 +229,16 @@ impl<Q: BackendQ> FlowLM<Q> {
         config: &TTSConfig,
         conditions: &HashMap<String, String>,
     ) -> Result<Self> {
+        Self::load_validated(vb, tokenizer, config, conditions, config.flow_lm.attention()?)
+    }
+
+    pub(crate) fn load_validated(
+        vb: &Path<Q::B>,
+        tokenizer: Box<dyn crate::Tokenizer + Send + Sync>,
+        config: &TTSConfig,
+        conditions: &HashMap<String, String>,
+        attention: Attention,
+    ) -> Result<Self> {
         let cfg = &config.flow_lm;
         let conditioner = LUTConditioner::load(
             &vb.pp("conditioner"),
@@ -260,16 +271,14 @@ impl<Q: BackendQ> FlowLM<Q> {
         let z_proj =
             cfg.z_dim.map(|z| Linear::load(vb.pp("z_proj"), cfg.d_model, z)).transpose()?;
 
-        let mut transformer = StreamingTransformer::load(
+        let mut transformer = StreamingTransformer::load_validated(
             &vb.pp("transformer"),
-            cfg.d_model,
-            cfg.num_heads,
+            attention,
             cfg.num_layers,
             None,
             cfg.dim_feedforward,
             None,
             cfg.max_period,
-            cfg.attention(),
         )?;
         transformer.set_gelu(cfg.gelu.unwrap_or_else(|| config.default_gelu()));
 

@@ -48,7 +48,15 @@ pub struct SourceEncoder<Q: BackendQ> {
 
 impl<Q: BackendQ> SourceEncoder<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &TTSConfig) -> Result<Self> {
-        let encoder = MimiEncoder::load(&vb.pp("mimi"), &cfg.mimi_with_gelu(&cfg.mimi))?;
+        Self::load_validated(vb, cfg, cfg.mimi.validate(cfg.default_gelu())?)
+    }
+
+    fn load_validated(
+        vb: &Path<Q::B>,
+        cfg: &TTSConfig,
+        mimi: crate::mimi::ValidatedMimi<'_>,
+    ) -> Result<Self> {
+        let encoder = MimiEncoder::load_validated(&vb.pp("mimi"), mimi)?;
         let src = vb.pp("flow_lm.condition_provider.conditioners.source_latents");
         let ldim = cfg.flow_lm.ldim;
         let source_proj = Linear::load(src.pp("output_proj"), ldim, cfg.flow_lm.d_model)?;
@@ -131,10 +139,12 @@ pub struct StageTimes {
 
 impl<Q: BackendQ> SpeechToSpeech<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &TTSConfig) -> Result<Self> {
-        let model = TTSModel::load(vb, Box::new(NoTokenizer), cfg, &Default::default())?;
+        let checked = cfg.validate()?;
+        let model =
+            TTSModel::load_validated(vb, Box::new(NoTokenizer), &checked, &Default::default())?;
         Ok(Self {
             model,
-            source: SourceEncoder::load(vb, cfg)?,
+            source: SourceEncoder::load_validated(vb, cfg, checked.mimi)?,
             delay: cfg.audio_delay,
             lsd_decode_steps: cfg.lsd_decode_steps,
         })

@@ -10,7 +10,9 @@ use crate::conv::{StreamingConv1dState, StreamingConvTr1dState};
 use crate::dummy_quantizer::DummyQuantizer;
 use crate::resample::{ConvDownsample1d, ConvTrUpsample1d};
 use crate::seanet::{SEANetDecoder, SEANetDecoderState, SEANetEncoder, SEANetEncoderState};
-use crate::transformer::{ProjectedTransformer, StreamingTransformerState};
+use crate::transformer::{
+    Attention, Gelu, ProjectedTransformer, StreamingTransformer, StreamingTransformerState,
+};
 use xn::nn::var_builder::Path;
 use xn::{Backend, BackendQ, Result, Tensor, Unquantized, WithDTypeF};
 
@@ -53,21 +55,25 @@ pub struct MimiConfig {
 }
 
 /// The encoder and decoder must agree on how many samples one latent represents.
-pub(crate) struct Timing {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValidatedMimi<'a> {
+    cfg: &'a MimiConfig,
+    attention: Attention,
+    pub(crate) gelu: Gelu,
     frame_size: usize,
     stride: Option<usize>,
 }
 
 impl MimiConfig {
-    pub(crate) fn validate(&self) -> Result<Timing> {
+    pub(crate) fn validate(&self, default_gelu: Gelu) -> Result<ValidatedMimi<'_>> {
         if self.sample_rate == 0 || !self.frame_rate.is_finite() || self.frame_rate <= 0.0 {
             xn::bail!("sample_rate and frame_rate must be finite and positive")
         }
         if self.transformer_context == 0 {
             xn::bail!("transformer_context must be positive")
         }
-        crate::transformer::Kind::Mimi
-            .head_dim(self.transformer_d_model, self.transformer_num_heads)?;
+        let attention = crate::transformer::Kind::Mimi
+            .validate(self.transformer_d_model, self.transformer_num_heads)?;
         if self.channels == 0
             || self.n_filters == 0
             || self.dimension == 0
@@ -82,18 +88,18 @@ impl MimiConfig {
         {
             xn::bail!("convolution kernel sizes must be positive")
         }
-        // SEANet doubles its channel width once per ratio, even for a stride of one.
-        self.ratios
-            .iter()
-            .try_fold(self.n_filters, |width, _| width.checked_mul(2))
-            .ok_or_else(|| xn::Error::msg("ratios overflow the SEANet channel width"))?;
-        let hop = self
-            .ratios
-            .iter()
-            .try_fold(1usize, |n, &r| n.checked_mul(r))
-            .ok_or_else(|| xn::Error::msg("ratios overflow the encoder hop length"))?;
-        if hop == 0 {
-            xn::bail!("ratios must be positive")
+        // Each SEANet stage doubles the channel width and multiplies the hop by its ratio.
+        let (mut width, mut hop) = (self.n_filters, 1usize);
+        for &ratio in &self.ratios {
+            if ratio == 0 {
+                xn::bail!("ratios must be positive")
+            }
+            width = width
+                .checked_mul(2)
+                .ok_or_else(|| xn::Error::msg("SEANet channel width overflow"))?;
+            hop = hop
+                .checked_mul(ratio)
+                .ok_or_else(|| xn::Error::msg("encoder hop length overflow"))?;
         }
         // Keep the checkpoint loader's tolerance for a codec without resampling.
         let rate = self.sample_rate as f64 / hop as f64;
@@ -111,12 +117,40 @@ impl MimiConfig {
                 self.sample_rate
             )
         }
-        Ok(Timing { frame_size, stride })
+        let gelu = self.gelu.unwrap_or(default_gelu);
+        Ok(ValidatedMimi { cfg: self, attention, gelu, frame_size, stride })
     }
 
     /// Width of the latents [`MimiEncoder::encode_to_latent`] returns.
     pub fn encoder_latent_dim(&self) -> usize {
         self.inner_dim.unwrap_or(self.dimension)
+    }
+}
+
+impl ValidatedMimi<'_> {
+    fn transformer<Q: BackendQ>(
+        &self,
+        vb: &Path<Q::B>,
+        output: usize,
+    ) -> Result<ProjectedTransformer<Q>> {
+        let cfg = self.cfg;
+        let mut transformer = StreamingTransformer::load_validated(
+            &vb.pp("transformer"),
+            self.attention,
+            cfg.transformer_num_layers,
+            Some(cfg.transformer_layer_scale),
+            cfg.transformer_dim_feedforward,
+            Some(cfg.transformer_context),
+            cfg.transformer_max_period,
+        )?;
+        transformer.set_gelu(self.gelu);
+        ProjectedTransformer::with_projections(
+            vb,
+            transformer,
+            cfg.transformer_d_model,
+            cfg.dimension,
+            &[output],
+        )
     }
 }
 
@@ -152,7 +186,11 @@ pub struct MimiDecoderState<T: WithDTypeF, B: Backend> {
 
 impl<Q: BackendQ> MimiEncoder<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &MimiConfig) -> Result<Self> {
-        let Timing { frame_size, stride } = cfg.validate()?;
+        Self::load_validated(vb, cfg.validate(Gelu::default())?)
+    }
+
+    pub(crate) fn load_validated(vb: &Path<Q::B>, checked: ValidatedMimi<'_>) -> Result<Self> {
+        let cfg = checked.cfg;
         let pad_mode = crate::conv::PadMode::Constant;
 
         let encoder = SEANetEncoder::load(
@@ -170,33 +208,21 @@ impl<Q: BackendQ> MimiEncoder<Q> {
             cfg.compress,
         )?;
 
-        let output_dimensions = vec![cfg.dimension];
-        let mut encoder_transformer = ProjectedTransformer::load(
-            &vb.pp("encoder_transformer"),
-            cfg.dimension,
-            &output_dimensions,
-            cfg.transformer_d_model,
-            cfg.transformer_num_heads,
-            cfg.transformer_num_layers,
-            Some(cfg.transformer_layer_scale),
-            cfg.transformer_context,
-            cfg.transformer_max_period,
-            cfg.transformer_dim_feedforward,
-        )?;
-        encoder_transformer.transformer.set_gelu(cfg.gelu.unwrap_or_default());
-
-        let downsample = stride
-            .map(|stride| {
-                ConvDownsample1d::load(
-                    &vb.pp("downsample"),
-                    stride,
-                    cfg.dimension,
-                    cfg.encoder_latent_dim(),
-                    cfg.downsample_channel_wise,
-                )
-            })
-            .transpose()?;
-        Ok(Self { encoder, encoder_transformer, downsample, frame_size })
+        let encoder_transformer =
+            checked.transformer(&vb.pp("encoder_transformer"), cfg.dimension)?;
+        let downsample = if let Some(stride) = checked.stride {
+            let ds = ConvDownsample1d::load(
+                &vb.pp("downsample"),
+                stride,
+                cfg.dimension,
+                cfg.encoder_latent_dim(),
+                cfg.downsample_channel_wise,
+            )?;
+            Some(ds)
+        } else {
+            None
+        };
+        Ok(Self { encoder, encoder_transformer, downsample, frame_size: checked.frame_size })
     }
 
     /// Audio samples per latent frame.
@@ -256,7 +282,11 @@ impl<B: Backend> MimiDecoder<Unquantized<f32, B>> {
 
 impl<Q: BackendQ> MimiDecoder<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &MimiConfig) -> Result<Self> {
-        let Timing { stride, .. } = cfg.validate()?;
+        Self::load_validated(vb, cfg.validate(Gelu::default())?)
+    }
+
+    pub(crate) fn load_validated(vb: &Path<Q::B>, checked: ValidatedMimi<'_>) -> Result<Self> {
+        let cfg = checked.cfg;
         let pad_mode = crate::conv::PadMode::Constant;
         let decoder_dimension = cfg.decoder_dimension.unwrap_or(cfg.dimension);
 
@@ -280,21 +310,10 @@ impl<Q: BackendQ> MimiDecoder<Q> {
             cfg.quantizer_dimension,
             cfg.quantizer_output_dimension,
         )?;
-        let output_dimensions = vec![decoder_dimension];
-        let mut decoder_transformer = ProjectedTransformer::load(
-            &vb.pp("decoder_transformer"),
-            cfg.dimension,
-            &output_dimensions,
-            cfg.transformer_d_model,
-            cfg.transformer_num_heads,
-            cfg.transformer_num_layers,
-            Some(cfg.transformer_layer_scale),
-            cfg.transformer_context,
-            cfg.transformer_max_period,
-            cfg.transformer_dim_feedforward,
-        )?;
-        decoder_transformer.transformer.set_gelu(cfg.gelu.unwrap_or_default());
-        let upsample = stride
+        let decoder_transformer =
+            checked.transformer(&vb.pp("decoder_transformer"), decoder_dimension)?;
+        let upsample = checked
+            .stride
             .map(|stride| ConvTrUpsample1d::load(&vb.pp("upsample"), stride, cfg.dimension))
             .transpose()?;
         Ok(Self {
@@ -354,11 +373,11 @@ mod tests {
     #[test]
     fn both_codec_directions_use_the_same_frame_timing() {
         let mut cfg = crate::test_config().mimi;
-        let timing = cfg.validate().unwrap();
+        let timing = cfg.validate(Gelu::default()).unwrap();
         assert_eq!((timing.frame_size, timing.stride), (1920, Some(16)));
         // A 120-sample hop at 24 kHz already produces 200 frames per second.
         cfg.frame_rate = 200.0;
-        let timing = cfg.validate().unwrap();
+        let timing = cfg.validate(Gelu::default()).unwrap();
         assert_eq!((timing.frame_size, timing.stride), (120, None));
     }
 
