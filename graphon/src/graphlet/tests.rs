@@ -142,3 +142,27 @@ fn tiny_weights() -> Vec<u8> {
         ("text_linear.weight", &[8, 8]),
     ])
 }
+
+#[test]
+fn rejects_invalid_config_before_opening_weights() {
+    let check = |change: fn(&mut super::Config), field: &str| {
+        let mut cfg = tiny_config();
+        change(&mut cfg);
+        let file = Graphlet::<F32>::load_files(cfg.clone(), "missing".as_ref(), xn::CPU);
+        let bytes = Graphlet::<F32>::load_bytes(cfg, vec![], xn::CPU);
+        for result in [file, bytes] {
+            let err = result.err().unwrap().to_string();
+            assert!(err.contains(field), "{err}");
+        }
+    };
+    check(|c| c.frontend.hop_length = 0, "hop_length");
+    check(|c| c.frontend.hop_length = 33, "hop_length");
+    check(|c| c.frame_rate = 0.0, "frame_rate");
+    check(|c| c.frame_rate = f64::NAN, "frame_rate");
+    check(|c| c.frame_rate = 5000.0, "frame");
+    check(|c| c.frontend.sampling_rate = 0, "sample rate");
+    check(|c| c.encoder.stack = 3, "frame");
+    check(|c| c.encoder.output_dims = 0, "output_dims");
+    check(|c| c.lm.layer.context = 0, "lm.context");
+    check(|c| c.lm.layer.head_dim = 3, "lm.head_dim");
+}

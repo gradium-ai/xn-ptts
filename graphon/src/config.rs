@@ -32,6 +32,12 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn validate(&self) -> xn::Result<()> {
+        self.trunk.validate()?;
+        let frame = self.gemimi.checked_frame_size()?;
+        validate_timing(self.sample_rate, self.frame_rate, self.delay_steps, frame)
+    }
+
     pub fn load(path: &std::path::Path) -> xn::Result<Self> {
         read_json(path)
     }
@@ -51,6 +57,28 @@ impl Config {
     pub fn frame_size(&self) -> usize {
         (self.sample_rate as f64 / self.frame_rate).round() as usize
     }
+}
+
+/// Sessions count time in whole frames and flush with a second of silence past the delay.
+pub(crate) fn validate_timing(
+    sample_rate: usize,
+    frame_rate: f64,
+    delay_steps: usize,
+    encoder_frame: usize,
+) -> xn::Result<()> {
+    if sample_rate == 0 || !frame_rate.is_finite() || frame_rate <= 0.0 {
+        xn::bail!("sample rate and frame_rate must be finite and positive")
+    }
+    let frame = (sample_rate as f64 / frame_rate).round();
+    if frame < 1.0 || frame >= usize::MAX as f64 || frame as usize != encoder_frame {
+        xn::bail!(
+            "the encoder makes one frame per {encoder_frame} samples, frame_rate implies {frame}"
+        )
+    }
+    if delay_steps.checked_add(frame_rate.ceil() as usize).is_none() {
+        xn::bail!("delay_steps plus frame_rate overflows the flush length")
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -82,6 +110,21 @@ pub struct LayerConfig {
     pub qk_norm_eps: f32,
 }
 
+impl LayerConfig {
+    pub(crate) fn validate(&self, name: &str) -> xn::Result<()> {
+        if self.context == 0 {
+            xn::bail!("{name}.context must be positive")
+        }
+        if self.dim == 0 || self.num_heads == 0 || self.ffn_hidden == 0 {
+            xn::bail!("{name} needs positive dim, num_heads and ffn_hidden")
+        }
+        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
+            xn::bail!("{name}.head_dim must be positive and even for rotary embeddings")
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TrunkConfig {
     #[serde(flatten)]
@@ -90,6 +133,16 @@ pub struct TrunkConfig {
     pub num_layers: usize,
     #[serde(default)]
     pub text_emb_low_rank: Option<usize>,
+}
+
+impl TrunkConfig {
+    pub(crate) fn validate(&self) -> xn::Result<()> {
+        self.layer.validate("trunk")?;
+        if self.num_kv_heads != self.layer.num_heads {
+            xn::bail!("grouped-query attention is not supported ({} kv heads)", self.num_kv_heads)
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -125,4 +178,31 @@ pub struct GemimiConfig {
     /// Encoder-transformer frames concatenated into one latent frame.
     pub latent_stack: usize,
     pub latent_dim: usize,
+}
+
+impl GemimiConfig {
+    pub(crate) fn checked_frame_size(&self) -> xn::Result<usize> {
+        let (d, heads) = (self.transformer_d_model, self.transformer_num_heads);
+        if d == 0 || heads == 0 || !d.is_multiple_of(heads) || !(d / heads).is_multiple_of(2) {
+            xn::bail!(
+                "gemimi.transformer_d_model must split into nonempty, even-width attention heads"
+            )
+        }
+        if self.transformer_context == 0 {
+            xn::bail!("gemimi.transformer_context must be positive")
+        }
+        if self.kernel_size == 0
+            || self.last_kernel_size == 0
+            || (self.n_residual_layers > 0 && self.residual_kernel_size == 0)
+        {
+            xn::bail!("gemimi convolution kernel sizes must be positive")
+        }
+        if self.latent_stack == 0 || self.ratios.contains(&0) {
+            xn::bail!("gemimi.latent_stack and ratios must be positive")
+        }
+        self.ratios
+            .iter()
+            .try_fold(self.latent_stack, |n, &r| n.checked_mul(r))
+            .ok_or_else(|| xn::Error::msg("gemimi ratios and latent_stack overflow the frame size"))
+    }
 }

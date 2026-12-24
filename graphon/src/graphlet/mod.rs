@@ -68,22 +68,50 @@ impl Config {
     /// Values the code cannot run with, which would otherwise panic or hang later.
     fn validate(&self) -> Result<()> {
         let (e, f, lm) = (&self.encoder, &self.frontend, &self.lm);
-        let bad = if e.context_left < 2 {
-            "encoder.context_left is below 2"
-        } else if e.subsampling_channels.len() != 2 {
-            "encoder.subsampling_channels needs two entries"
-        } else if e.stack == 0 || e.schedule.is_empty() || lm.schedule.is_empty() {
-            "encoder.stack and both schedules must not be empty"
-        } else if e.hyper_streams == 0 || lm.hyper_streams == 0 {
-            "hyper_streams must be at least 1"
-        } else if e.num_heads == 0 || e.hidden % e.num_heads != 0 || lm.layer.head_dim % 2 != 0 {
-            "encoder.hidden must split into its heads and lm.head_dim must be even"
-        } else if f.frame_length > f.fft_length || f.feature_size % 4 != 0 {
-            "frontend.frame_length is over fft_length or feature_size is not a multiple of 4"
-        } else {
-            return Ok(());
-        };
-        xn::bail!("graphlet config: {bad}")
+        lm.layer.validate("lm")?;
+        if f.frame_length == 0 || f.hop_length == 0 || f.hop_length > f.frame_length {
+            xn::bail!(
+                "graphlet config: frontend.hop_length must be positive and no larger than frame_length"
+            )
+        }
+        if e.context_left < 2 {
+            xn::bail!("graphlet config: encoder.context_left is below 2")
+        }
+        if e.subsampling_channels.len() != 2 {
+            xn::bail!("graphlet config: encoder.subsampling_channels needs two entries")
+        }
+        if e.stack == 0 || e.schedule.is_empty() || lm.schedule.is_empty() {
+            xn::bail!("graphlet config: encoder.stack and both schedules must not be empty")
+        }
+        if e.hyper_streams == 0 || lm.hyper_streams == 0 {
+            xn::bail!("graphlet config: hyper_streams must be at least 1")
+        }
+        if e.hidden == 0
+            || e.num_heads == 0
+            || !e.hidden.is_multiple_of(e.num_heads)
+            || !e.hidden.is_multiple_of(2)
+        {
+            xn::bail!(
+                "graphlet config: encoder.hidden must be even and split into its attention heads"
+            )
+        }
+        if e.output_dims == 0 || e.subsampling_channels.contains(&0) {
+            xn::bail!(
+                "graphlet config: encoder.output_dims and subsampling_channels must be positive"
+            )
+        }
+        if f.frame_length > f.fft_length || f.feature_size == 0 || !f.feature_size.is_multiple_of(4)
+        {
+            xn::bail!(
+                "graphlet config: frontend.frame_length exceeds fft_length or feature_size is not a positive multiple of 4"
+            )
+        }
+        // Two stride-2 convolutions, then one latent per stack of encoder frames.
+        let frame =
+            f.hop_length.checked_mul(4).and_then(|n| n.checked_mul(e.stack)).ok_or_else(|| {
+                xn::Error::msg("graphlet hop_length and stack overflow the frame size")
+            })?;
+        crate::config::validate_timing(self.sample_rate(), self.frame_rate, self.delay_steps, frame)
     }
 
     /// Steps of silence a stream needs at its end for its last words to come out, as for

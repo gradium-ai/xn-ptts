@@ -89,6 +89,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         gemimi: &std::path::Path,
         device: Q::B,
     ) -> Result<Self> {
+        config.validate()?;
         let gemimi = checkpoint::weights(gemimi, &device)?;
         let model = checkpoint::weights(model, &device)?;
         Self::load_weights(config, &model, &gemimi, device)
@@ -102,6 +103,7 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
         gemimi: Vec<u8>,
         device: Q::B,
     ) -> Result<Self> {
+        config.validate()?;
         let gemimi = checkpoint::weights_from_bytes(gemimi, &device)?;
         let model = checkpoint::weights_from_bytes(model, &device)?;
         Self::load_weights(config, &model, &gemimi, device)
@@ -122,13 +124,6 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphon<Q, C> {
             }
             None => None,
         };
-        if gemimi.frame_size() != config.frame_size() {
-            xn::bail!(
-                "the encoder makes one frame per {} samples, the config steps every {}",
-                gemimi.frame_size(),
-                config.frame_size()
-            )
-        }
         Ok(Self { config, gemimi, trunk, vad, device })
     }
 

@@ -41,9 +41,7 @@ impl<Q: BackendQ> Trunk<Q> {
         card: usize,
         latent_dim: usize,
     ) -> Result<Self> {
-        if cfg.num_kv_heads != cfg.layer.num_heads {
-            xn::bail!("grouped-query attention is not supported ({} kv heads)", cfg.num_kv_heads)
-        }
+        cfg.validate()?;
         let io = TextIo::load(vb, &cfg.layer, card, latent_dim, cfg.text_emb_low_rank)?;
         let layers = (0..cfg.num_layers)
             .map(|i| Layer::load(&vb.pp("transformer").pp("layers").pp(i), &cfg.layer))

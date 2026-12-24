@@ -113,3 +113,38 @@ fn tiny_weights() -> Vec<u8> {
         ("downsample.proj.weight", &[8, 16]),
     ])
 }
+
+#[test]
+fn invalid_graphon_configs_fail_before_loading_weights() {
+    use graphon::Graphon;
+    let base: Config = serde_json::from_value(serde_json::json!({
+        "sample_rate": 100, "frame_rate": 12.5, "delay_steps": 1,
+        "text": {"card": 8, "padding_id": 3, "end_of_padding_id": 0},
+        "gemimi": tiny_config(),
+        "trunk": {
+            "dim": 12, "num_heads": 2, "num_kv_heads": 2, "head_dim": 4,
+            "num_layers": 1, "ffn_hidden": 16, "context": 8, "max_period": 10000.0,
+            "norm_eps": 1e-5, "qk_norm_eps": 1e-5
+        }
+    }))
+    .unwrap();
+    let check = |change: fn(&mut Config), field: &str| {
+        let mut cfg = base.clone();
+        change(&mut cfg);
+        let missing = std::path::Path::new("missing");
+        let file = Graphon::<F32>::load_files(cfg.clone(), missing, missing, xn::CPU);
+        let bytes = Graphon::<F32>::load_bytes(cfg, vec![], vec![], xn::CPU);
+        for result in [file, bytes] {
+            let err = result.err().unwrap().to_string();
+            assert!(err.contains(field), "{err}");
+        }
+    };
+    check(|c| c.trunk.layer.context = 0, "trunk.context");
+    check(|c| c.trunk.layer.head_dim = 3, "trunk.head_dim");
+    check(|c| c.gemimi.transformer_num_heads = 0, "attention heads");
+    check(|c| c.gemimi.transformer_context = 0, "transformer_context");
+    check(|c| c.gemimi.ratios = vec![usize::MAX, 2], "overflow");
+    check(|c| c.gemimi.latent_stack = 0, "latent_stack");
+    check(|c| c.frame_rate = 25.0, "frame");
+    check(|c| c.delay_steps = usize::MAX, "delay_steps");
+}
