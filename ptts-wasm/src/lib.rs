@@ -109,6 +109,7 @@ impl Settings {
         }
         let cfg: TTSConfig = serde_json::from_slice(config_json)
             .map_err(|e| xn::Error::msg(format!("cannot parse config.json: {e}")))?;
+        cfg.validate()?;
         // Such a checkpoint speaks only its own voices, each with its own conditioning, and
         // voices here come from files.
         if !cfg.voices.is_empty() {
@@ -873,6 +874,15 @@ mod tests {
         let conditions: Vec<String> = conditions.iter().map(|c| c.to_string()).collect();
         let settings = Settings::parse(config, "en", None, &conditions).unwrap();
         settings.conditions.get(VOICE_CONDITIONER).cloned()
+    }
+
+    #[test]
+    fn invalid_timing_is_rejected_when_parsing_settings() {
+        let mut cfg: serde_json::Value = serde_json::from_slice(&table_config(None)).unwrap();
+        cfg["mimi"]["frame_rate"] = 0.into();
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        let err = Settings::parse(&bytes, "en", None, &[]).err().unwrap();
+        assert!(err.to_string().contains("frame_rate"), "{err}");
     }
 
     #[test]

@@ -1830,6 +1830,7 @@ impl SynthBuilder {
     /// Load the checkpoint, choosing the device and weight format from
     /// [`Self::device`] and [`Self::quant`].
     pub fn build(mut self) -> Result<Synth> {
+        self.config.validate().map_err(Error::invalid_data)?;
         if let Some(warning) = self.normalize.language_warning(&self.config.languages) {
             tracing::warn!("{warning}");
         }

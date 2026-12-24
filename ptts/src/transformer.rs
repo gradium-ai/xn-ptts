@@ -612,6 +612,32 @@ pub enum Kind {
     },
 }
 
+impl Kind {
+    pub(crate) fn head_dim(self, d_model: usize, num_heads: usize) -> Result<usize> {
+        if d_model == 0 {
+            xn::bail!("d_model must be positive")
+        }
+        let (attn_dim, num_kv_heads) = match self {
+            Kind::Mimi => (d_model, num_heads),
+            Kind::FlowLm { attn_dim, num_kv_heads } => (attn_dim, num_kv_heads),
+        };
+        if attn_dim == 0 || num_heads == 0 || !attn_dim.is_multiple_of(num_heads) {
+            xn::bail!("the config's {num_heads} attention heads do not divide its width {attn_dim}")
+        }
+        if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+            xn::bail!(
+                "the config's {num_kv_heads} key/value heads do not divide its {num_heads} \
+                 attention heads"
+            )
+        }
+        let head_dim = attn_dim / num_heads;
+        if !head_dim.is_multiple_of(2) {
+            xn::bail!("rotary embeddings need an even head dimension, got {head_dim}")
+        }
+        Ok(head_dim)
+    }
+}
+
 /// FFN activation. `erf` is the exact GELU; Pocket TTS uses `gelu(approximate="tanh")`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -823,20 +849,7 @@ impl<Q: BackendQ> StreamingTransformer<Q> {
         max_period: f32,
         kind: Kind,
     ) -> Result<Self> {
-        let (attn_dim, num_kv_heads) = match kind {
-            Kind::Mimi => (d_model, num_heads),
-            Kind::FlowLm { attn_dim, num_kv_heads } => (attn_dim, num_kv_heads),
-        };
-        if num_heads == 0 || !attn_dim.is_multiple_of(num_heads) {
-            xn::bail!("the config's {num_heads} attention heads do not divide its width {attn_dim}")
-        }
-        if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
-            xn::bail!(
-                "the config's {num_kv_heads} key/value heads do not divide its {num_heads} \
-                 attention heads"
-            )
-        }
-        let head_dim = attn_dim / num_heads;
+        let head_dim = kind.head_dim(d_model, num_heads)?;
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             layers.push(StreamingTransformerLayer::load(

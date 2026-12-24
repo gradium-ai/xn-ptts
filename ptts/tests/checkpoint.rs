@@ -147,6 +147,23 @@ fn only_tokenizer_json_is_selected() {
 }
 
 #[test]
+fn invalid_timing_is_reported_before_missing_weights() {
+    let f = Fixture::new();
+    let mut config = ptts::checkpoint::read_config(f.0.join("config.json")).unwrap();
+    config.mimi.frame_rate = 0.0;
+    f.write("config.json", &serde_json::to_vec(&config).unwrap());
+    let err = Checkpoint::open(&f.0).unwrap_err();
+    assert!(matches!(err, Error::InvalidData(_)), "{err}");
+    assert!(err.to_string().contains("frame_rate"), "{err}");
+    let builder = ptts::synth::SynthBuilder::new(
+        config,
+        f.0.join("missing"),
+        ptts::preprocess::Normalize::OFF,
+    );
+    assert!(matches!(builder.build(), Err(Error::InvalidData(_))));
+}
+
+#[test]
 fn malformed_configs_fail_without_a_fallback() {
     let f = Fixture::new();
     f.write("config.json", b"{}");

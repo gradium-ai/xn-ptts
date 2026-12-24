@@ -145,6 +145,15 @@ pub struct FlowLMConfig {
     pub num_kv_heads: Option<usize>,
 }
 
+impl FlowLMConfig {
+    pub(crate) fn attention(&self) -> crate::transformer::Kind {
+        crate::transformer::Kind::FlowLm {
+            attn_dim: self.attn_dim.unwrap_or(self.d_model),
+            num_kv_heads: self.num_kv_heads.unwrap_or(self.num_heads),
+        }
+    }
+}
+
 /// The flow net's sampler.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -260,10 +269,7 @@ impl<Q: BackendQ> FlowLM<Q> {
             cfg.dim_feedforward,
             None,
             cfg.max_period,
-            crate::transformer::Kind::FlowLm {
-                attn_dim: cfg.attn_dim.unwrap_or(cfg.d_model),
-                num_kv_heads: cfg.num_kv_heads.unwrap_or(cfg.num_heads),
-            },
+            cfg.attention(),
         )?;
         transformer.set_gelu(cfg.gelu.unwrap_or_else(|| config.default_gelu()));
 

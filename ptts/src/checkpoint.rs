@@ -191,6 +191,7 @@ pub fn read_config(path: impl AsRef<Path>) -> Result<TTSConfig> {
     })?;
     let config: TTSConfig = serde_json::from_str(&text)
         .map_err(|e| Error::InvalidData(format!("cannot parse config {path:?}: {e}")))?;
+    config.validate().map_err(|e| Error::InvalidData(format!("invalid config {path:?}: {e}")))?;
     Ok(config.with_table_voices())
 }
 

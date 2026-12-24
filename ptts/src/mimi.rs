@@ -52,7 +52,68 @@ pub struct MimiConfig {
     pub gelu: Option<crate::transformer::Gelu>,
 }
 
+/// The encoder and decoder must agree on how many samples one latent represents.
+pub(crate) struct Timing {
+    frame_size: usize,
+    stride: Option<usize>,
+}
+
 impl MimiConfig {
+    pub(crate) fn validate(&self) -> Result<Timing> {
+        if self.sample_rate == 0 || !self.frame_rate.is_finite() || self.frame_rate <= 0.0 {
+            xn::bail!("sample_rate and frame_rate must be finite and positive")
+        }
+        if self.transformer_context == 0 {
+            xn::bail!("transformer_context must be positive")
+        }
+        crate::transformer::Kind::Mimi
+            .head_dim(self.transformer_d_model, self.transformer_num_heads)?;
+        if self.channels == 0
+            || self.n_filters == 0
+            || self.dimension == 0
+            || self.decoder_dimension == Some(0)
+            || self.encoder_latent_dim() == 0
+        {
+            xn::bail!("codec dimensions must be positive")
+        }
+        if self.kernel_size == 0
+            || self.last_kernel_size == 0
+            || (self.n_residual_layers > 0 && self.residual_kernel_size == 0)
+        {
+            xn::bail!("convolution kernel sizes must be positive")
+        }
+        // SEANet doubles its channel width once per ratio, even for a stride of one.
+        self.ratios
+            .iter()
+            .try_fold(self.n_filters, |width, _| width.checked_mul(2))
+            .ok_or_else(|| xn::Error::msg("ratios overflow the SEANet channel width"))?;
+        let hop = self
+            .ratios
+            .iter()
+            .try_fold(1usize, |n, &r| n.checked_mul(r))
+            .ok_or_else(|| xn::Error::msg("ratios overflow the encoder hop length"))?;
+        if hop == 0 {
+            xn::bail!("ratios must be positive")
+        }
+        // Keep the checkpoint loader's tolerance for a codec without resampling.
+        let rate = self.sample_rate as f64 / hop as f64;
+        let stride =
+            ((rate - self.frame_rate).abs() > 0.01).then(|| (rate / self.frame_rate) as usize);
+        let frame_size = (self.sample_rate as f64 / self.frame_rate).round() as usize;
+        // The resampling and SEANet convolutions use kernels twice their stride.
+        if self.ratios.iter().chain(&stride).any(|s| s.checked_mul(2).is_none()) {
+            xn::bail!("codec stride overflows its convolution kernel size")
+        }
+        if frame_size == 0 || hop.checked_mul(stride.unwrap_or(1)) != Some(frame_size) {
+            xn::bail!(
+                "frame_rate {} at {} Hz is incompatible with the encoder hop of {hop} samples",
+                self.frame_rate,
+                self.sample_rate
+            )
+        }
+        Ok(Timing { frame_size, stride })
+    }
+
     /// Width of the latents [`MimiEncoder::encode_to_latent`] returns.
     pub fn encoder_latent_dim(&self) -> usize {
         self.inner_dim.unwrap_or(self.dimension)
@@ -91,6 +152,7 @@ pub struct MimiDecoderState<T: WithDTypeF, B: Backend> {
 
 impl<Q: BackendQ> MimiEncoder<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &MimiConfig) -> Result<Self> {
+        let Timing { frame_size, stride } = cfg.validate()?;
         let pad_mode = crate::conv::PadMode::Constant;
 
         let encoder = SEANetEncoder::load(
@@ -123,23 +185,17 @@ impl<Q: BackendQ> MimiEncoder<Q> {
         )?;
         encoder_transformer.transformer.set_gelu(cfg.gelu.unwrap_or_default());
 
-        let hop_length: usize = cfg.ratios.iter().product();
-        let encoder_frame_rate = cfg.sample_rate as f64 / hop_length as f64;
-
-        let downsample = if (encoder_frame_rate - cfg.frame_rate).abs() > 0.01 {
-            let downsample_stride = (encoder_frame_rate / cfg.frame_rate) as usize;
-            let ds = ConvDownsample1d::load(
-                &vb.pp("downsample"),
-                downsample_stride,
-                cfg.dimension,
-                cfg.encoder_latent_dim(),
-                cfg.downsample_channel_wise,
-            )?;
-            Some(ds)
-        } else {
-            None
-        };
-        let frame_size = (cfg.sample_rate as f64 / cfg.frame_rate).round() as usize;
+        let downsample = stride
+            .map(|stride| {
+                ConvDownsample1d::load(
+                    &vb.pp("downsample"),
+                    stride,
+                    cfg.dimension,
+                    cfg.encoder_latent_dim(),
+                    cfg.downsample_channel_wise,
+                )
+            })
+            .transpose()?;
         Ok(Self { encoder, encoder_transformer, downsample, frame_size })
     }
 
@@ -200,6 +256,7 @@ impl<B: Backend> MimiDecoder<Unquantized<f32, B>> {
 
 impl<Q: BackendQ> MimiDecoder<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &MimiConfig) -> Result<Self> {
+        let Timing { stride, .. } = cfg.validate()?;
         let pad_mode = crate::conv::PadMode::Constant;
         let decoder_dimension = cfg.decoder_dimension.unwrap_or(cfg.dimension);
 
@@ -237,16 +294,9 @@ impl<Q: BackendQ> MimiDecoder<Q> {
             cfg.transformer_dim_feedforward,
         )?;
         decoder_transformer.transformer.set_gelu(cfg.gelu.unwrap_or_default());
-        let hop_length: usize = cfg.ratios.iter().product();
-        let encoder_frame_rate = cfg.sample_rate as f64 / hop_length as f64;
-
-        let upsample = if (encoder_frame_rate - cfg.frame_rate).abs() > 0.01 {
-            let downsample_stride = (encoder_frame_rate / cfg.frame_rate) as usize;
-            let us = ConvTrUpsample1d::load(&vb.pp("upsample"), downsample_stride, cfg.dimension)?;
-            Some(us)
-        } else {
-            None
-        };
+        let upsample = stride
+            .map(|stride| ConvTrUpsample1d::load(&vb.pp("upsample"), stride, cfg.dimension))
+            .transpose()?;
         Ok(Self {
             decoder,
             decoder_transformer,
@@ -300,6 +350,17 @@ mod tests {
     use xn::nn::VB;
 
     type F32 = Unquantized<f32, CpuDevice>;
+
+    #[test]
+    fn both_codec_directions_use_the_same_frame_timing() {
+        let mut cfg = crate::test_config().mimi;
+        let timing = cfg.validate().unwrap();
+        assert_eq!((timing.frame_size, timing.stride), (1920, Some(16)));
+        // A 120-sample hop at 24 kHz already produces 200 frames per second.
+        cfg.frame_rate = 200.0;
+        let timing = cfg.validate().unwrap();
+        assert_eq!((timing.frame_size, timing.stride), (120, None));
+    }
 
     /// An encoder with random weights: 8 samples per frame, two SEANet steps per frame, a
     /// transformer context of 6 steps, and 6-wide latents.
