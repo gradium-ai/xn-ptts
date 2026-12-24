@@ -70,6 +70,10 @@ const EN: &[(&str, &str)] = &[
     ("W/o", "Without"),
 ];
 
+/// French abbreviations: "vs." is "contre", which the model otherwise reads as letters or a word
+/// ("vers").
+const FR: &[(&str, &str)] = &[("vs.", "contre"), ("vs", "contre")];
+
 /// Swedish abbreviations as Svenska Akademiens ordlista gives them, each with whether it can end
 /// a list and so a sentence, which keeps its point: "osv." is as often the end of a sentence as
 /// not, "t.ex." never is.
@@ -189,6 +193,15 @@ pub(super) fn so_called(prev: Option<&str>, word: &str, lang: Lang) -> Option<St
 pub(super) fn abbreviations(word: &str, lang: Lang) -> Option<String> {
     if matches!(lang, Lang::Sv | Lang::No) {
         return nordic(word, lang);
+    }
+    if lang == Lang::Fr {
+        let (body, suffix) = split_suffix(word);
+        let (abbreviation, suffix) = match suffix.strip_prefix('.') {
+            Some(rest) => (&word[..body.len() + 1], rest),
+            None => (body, suffix),
+        };
+        let (_, expansion) = FR.iter().find(|(short, _)| *short == abbreviation)?;
+        return Some(format!("{expansion}{suffix}"));
     }
     if lang != Lang::En {
         return None;
@@ -329,6 +342,11 @@ mod tests {
             assert_eq!(abbreviations(input, Lang::En).as_deref(), expected, "{input:?}");
         }
         assert_eq!(abbreviations("Lt.", Lang::Fr), None);
+        assert_eq!(abbreviations("vs.", Lang::Fr).as_deref(), Some("contre"));
+        assert_eq!(abbreviations("vs", Lang::Fr).as_deref(), Some("contre"));
+        assert_eq!(abbreviations("vs.,", Lang::Fr).as_deref(), Some("contre,"));
+        assert_eq!(abbreviations("VS", Lang::Fr), None);
+        assert_eq!(abbreviations("vs.", Lang::De), None);
         let nordic_cases = [
             (Lang::Sv, "t.ex.", Some("till exempel")),
             (Lang::Sv, "T.ex.,", Some("Till exempel,")),

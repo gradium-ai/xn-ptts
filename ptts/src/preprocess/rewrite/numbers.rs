@@ -185,6 +185,46 @@ pub(super) fn after(prev: Option<&str>, word: &str) -> Option<String> {
     Some(format!("{unit}{end}"))
 }
 
+/// A French decade, "années 60": its tens in words, "années soixante", which the model otherwise
+/// reads as a year, "années mille neuf cent soixante". Only the twenties to the nineties, the
+/// decades written with two digits.
+pub(super) fn french_decade(prev: Option<&str>, word: &str) -> Option<String> {
+    if !prev.is_some_and(|p| p.to_lowercase() == "années") {
+        return None;
+    }
+    let (body, end) = split_suffix(word);
+    let tens = match body {
+        "20" => "vingt",
+        "30" => "trente",
+        "40" => "quarante",
+        "50" => "cinquante",
+        "60" => "soixante",
+        "70" => "soixante-dix",
+        "80" => "quatre-vingt",
+        "90" => "quatre-vingt-dix",
+        _ => return None,
+    };
+    Some(format!("{tens}{end}"))
+}
+
+/// The minutes of a French time written with a spaced "h", "11 h 05" or "11 h 00", when they
+/// start with a zero: the number without it, or `None` for the full hour ("11 h 00" is "11 h"),
+/// with the punctuation after them. A digit run with a leading zero is otherwise a code, read
+/// digit by digit: "11 h zéro cinq".
+pub(super) fn french_minutes<'a>(
+    hour: Option<&str>,
+    h: Option<&str>,
+    word: &'a str,
+) -> Option<(Option<&'a str>, &'a str)> {
+    let hour = hour.filter(|_| h == Some("h"))?;
+    if hour.is_empty() || hour.len() > 2 || !all_digits(hour) || hour.parse::<u8>().ok()? > 24 {
+        return None;
+    }
+    let (body, end) = split_suffix(word);
+    let minute = body.strip_prefix('0').filter(|m| m.len() == 1 && all_digits(m))?;
+    Some(((minute != "0").then_some(minute), end))
+}
+
 /// A ratio, "16:9", "1:25,000": a colon before a single digit or a grouped number, which no time
 /// has, read "16 to 9".
 fn ratio(body: &str) -> Option<String> {

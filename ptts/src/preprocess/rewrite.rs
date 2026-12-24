@@ -400,6 +400,27 @@ pub(super) fn rewrite_text(
             i += 1;
             continue;
         }
+        if lang == Lang::Fr
+            && rules.has("numbers")
+            && let Some(read) = numbers::french_decade(prev, words[i])
+        {
+            out.push(read);
+            i += 1;
+            continue;
+        }
+        if lang == Lang::Fr
+            && rules.has("numbers")
+            && let Some((minutes, end)) =
+                numbers::french_minutes(i.checked_sub(2).map(|j| words[j]), prev, words[i])
+        {
+            match minutes {
+                Some(minutes) => out.push(format!("{minutes}{end}")),
+                // The full hour: only the punctuation is left, after the "h".
+                None => out.last_mut().into_iter().for_each(|h| h.push_str(end)),
+            }
+            i += 1;
+            continue;
+        }
         if lang == Lang::En
             && rules.has("numbers")
             && let Some(read) = numbers::after(prev, words[i])
