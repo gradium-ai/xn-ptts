@@ -1,18 +1,10 @@
-//! Locating the text-to-speech checkpoint on disk or on the Hub, and loading it into a
-//! [`Synth`].
-//!
-//! Everything about *how* speech is generated lives in `ptts::synth`. What is
-//! left here is deciding which files to load, which voices to register, and
-//! holding the result for the request handlers.
+//! Register the server's voices and hold the loaded model and request defaults.
 
 use crate::compat::{Aliases, Compat};
 use anyhow::{Context as _, Result};
-use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::comp::{GainConfig, LimiterConfig, ModuleConfig};
-use ptts::hub::HubSource;
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
-use ptts::voice_catalog::DEFAULT_VOICE_CATALOG;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -57,29 +49,6 @@ impl std::ops::Deref for TtsApp {
     }
 }
 
-/// Resolve `model`, `hf://owner/name[@revision]` or a local checkpoint folder or `config.json`
-/// in one, with the name it is reported by and where it is from.
-async fn locate(model: &str, quant: Quant) -> Result<(Checkpoint, String, String)> {
-    let hub = HubSource::parse(model)?;
-    let source = model.to_string();
-    // The blocking Hub client runs its own runtime, which cannot be started inside this one.
-    let checkpoint = tokio::task::spawn_blocking(move || {
-        Checkpoint::locate(&source, ResolveOptions { quant, weights: None })
-    })
-    .await??;
-    if let Some(hub) = hub {
-        return Ok((checkpoint, hub.repo.clone(), hub.url()));
-    }
-    let absolute = std::fs::canonicalize(model)?;
-    let dir = if absolute.is_dir() {
-        absolute.as_path()
-    } else {
-        absolute.parent().context("config has a parent directory")?
-    };
-    let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    Ok((checkpoint, name, env!("CARGO_PKG_REPOSITORY").to_string()))
-}
-
 /// The audio modules that apply `--gain-db`: none at 0 dB, a gain alone when it lowers the
 /// level, and a gain followed by a limiter at -1 dBFS when it raises it, so that peaks the gain
 /// pushes over the ceiling are turned down rather than clipped.
@@ -118,57 +87,13 @@ pub async fn load(
     compat: &Compat,
 ) -> Result<TtsApp> {
     let post_process = output_level(gain_db)?;
-    anyhow::ensure!(
-        max_concurrent_requests.get() <= tokio::sync::Semaphore::MAX_PERMITS,
-        "--max-concurrent-requests must be at most {}",
-        tokio::sync::Semaphore::MAX_PERMITS
-    );
-    quant.check_device(device)?;
-    let (m, model_name, model_url) = locate(model, quant).await?;
-    let mut extra_voices = if let Some(voice_dir) = voice_dir {
-        let found = ptts::loader::voices_in(voice_dir);
-        if found.is_empty() {
-            tracing::warn!(?voice_dir, "no voice files found in --voice-dir");
-        }
-        found
-    } else {
-        Vec::new()
-    };
-    // Whether a voice that may have been there failed to load, as it can offline.
-    let mut voices_missing = false;
-    let mut catalog_aliases = Vec::new();
-    let mut voice_languages = HashMap::new();
-    if let Some(catalog) = voice_catalog {
-        let read = if m.config.closed_voices() {
-            let built_in = m.config.voices.iter().map(|v| v.name.clone()).collect();
-            catalog::built_in_names(catalog, built_in).await.map(|names| catalog_aliases = names)
-        } else {
-            let files = catalog::voices(catalog, normalize.as_str(), &m.config.languages).await;
-            files.map(|(voices, failed)| {
-                for (voice, path) in voices {
-                    if let Some(language) = voice.language {
-                        voice_languages.insert(voice.name.clone(), language);
-                    }
-                    extra_voices.push((voice.name, path));
-                }
-                voices_missing |= failed > 0;
-            })
-        };
-        match read {
-            Ok(()) => {}
-            // Offline, a server that needs no catalog voice still starts.
-            Err(e) if catalog == DEFAULT_VOICE_CATALOG => {
-                tracing::warn!(error = %e, "the default voice catalog could not be read");
-                voices_missing = true;
-            }
-            Err(e) => return Err(e.context(format!("voice catalog {catalog}"))),
-        }
-    }
+    let (m, source) =
+        crate::startup::locate_tts(model, quant, device, max_concurrent_requests).await?;
+    let extra = catalog::discover(&m.config, normalize.as_str(), voice_dir, voice_catalog).await?;
     let frame_rate = m.config.mimi.frame_rate;
     let mut builder = m
         .builder(normalize)
         .device(device)
-        .quant(quant)
         .temperature(temperature)
         .concurrent_generations(max_concurrent_requests.get());
     for (name, value) in conditions {
@@ -177,13 +102,21 @@ pub async fn load(
     let mut synth = builder.post_process(post_process).build()?;
     m.register_voices(&mut synth);
     // Additional user voices remain optional and override names from the checkpoint.
-    for (name, path) in extra_voices {
+    let mut voices_missing = extra.missing;
+    let mut voice_languages = HashMap::new();
+    let files = extra.files.into_iter().map(|(voice, path)| {
+        if let Some(language) = voice.language {
+            voice_languages.insert(voice.name.clone(), language);
+        }
+        (voice.name, path)
+    });
+    for (name, path) in extra.directory.into_iter().chain(files) {
         if let Err(e) = synth.add_voice_file(&name, &path) {
             tracing::warn!(voice = %name, error = %e, "failed to load additional voice embedding");
             voices_missing = true;
         }
     }
-    for (entry, voice) in catalog_aliases {
+    for (entry, voice) in extra.aliases {
         synth.add_voice_alias(&entry.name, &voice)?;
     }
 
@@ -205,8 +138,8 @@ pub async fn load(
     Ok(TtsApp(Arc::new(Inner {
         synth,
         requests: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests.get())),
-        model_name,
-        model_url,
+        model_name: source.name().to_owned(),
+        model_url: source.url(),
         normalize,
         rewrites,
         voice_languages: voice_languages.into_iter().filter(|(v, _)| voices.contains(v)).collect(),
@@ -292,6 +225,7 @@ mod tests {
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
+    use ptts::checkpoint::{Checkpoint, ResolveOptions};
 
     #[tokio::test]
     #[ignore = "requires PTTS_TEST_MODEL pointing to a private q8 checkpoint"]
@@ -329,6 +263,7 @@ mod checkpoint_tests {
         std::fs::remove_dir_all(extra_dir).unwrap();
         let state = loaded.unwrap();
         assert!(!state.voices.iter().any(|v| v == "invalid"));
+        assert_eq!(state.synth.quant(), checkpoint.quant);
         assert_eq!(state.sample_rate, checkpoint.config.mimi.sample_rate as u32);
         let audio = state.synth.say("Hello from Phonon.").unwrap();
         assert!(audio.len() > state.sample_rate as usize / 4);

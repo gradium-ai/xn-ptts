@@ -1,54 +1,93 @@
 //! Voice catalog discovery for both Phonon servers. Each server registers the voices it loads.
 
 use anyhow::Result;
-use ptts::voice_catalog::{CatalogVoice, VoiceCatalog};
+use ptts::tts_model::TTSConfig;
+use ptts::voice_catalog::{CatalogVoice, DEFAULT_VOICE_CATALOG, VoiceCatalog};
 use std::path::PathBuf;
 
-/// Include every language the checkpoint lists and the server's own. With `--lang none`,
-/// serve the whole catalog. Untagged voices are always included. Return successful fetches
-/// in catalog order and the number of failed fetches for offline fallback.
-pub async fn voices(
-    source: &str,
+const TARGET: &str = concat!(env!("CARGO_CRATE_NAME"), "::tts_model");
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Voices {
+    pub directory: Vec<(String, PathBuf)>,
+    pub files: Vec<(CatalogVoice, PathBuf)>,
+    pub aliases: Vec<(CatalogVoice, String)>,
+    pub missing: bool,
+}
+
+pub async fn discover(
+    config: &TTSConfig,
     lang: &'static str,
-    listed: &[String],
-) -> Result<(Vec<(CatalogVoice, PathBuf)>, usize)> {
+    voice_dir: Option<&PathBuf>,
+    catalog: Option<&str>,
+) -> Result<Voices> {
+    let directory = voice_dir.map_or_else(Vec::new, |voice_dir| {
+        let files = ptts::loader::voices_in(voice_dir);
+        if files.is_empty() {
+            tracing::warn!(target: TARGET, ?voice_dir, "no voice files found in --voice-dir");
+        }
+        files
+    });
+    let found = match catalog {
+        Some(source) => catalog_or_offline(source, read(source, config, lang).await)?,
+        None => Voices::default(),
+    };
+    Ok(Voices { directory, ..found })
+}
+
+// Offline, a server that needs no default catalog voice can still start.
+fn catalog_or_offline(source: &str, result: Result<Voices>) -> Result<Voices> {
+    match result {
+        Err(e) if source == DEFAULT_VOICE_CATALOG => {
+            tracing::warn!(target: TARGET, error = %e, "the default voice catalog could not be read");
+            Ok(Voices { missing: true, ..Voices::default() })
+        }
+        Err(e) => Err(e.context(format!("voice catalog {source}"))),
+        Ok(voices) => Ok(voices),
+    }
+}
+
+async fn read(source: &str, config: &TTSConfig, lang: &'static str) -> Result<Voices> {
     let source = source.to_owned();
-    let listed = listed.to_vec();
+    let listed = config.languages.clone();
+    let built_in = config
+        .closed_voices()
+        .then(|| config.voices.iter().map(|v| v.name.clone()).collect::<Vec<_>>());
     // The blocking Hub client runs its own runtime, which cannot be started inside this one.
     tokio::task::spawn_blocking(move || {
         let catalog = VoiceCatalog::new(&source)?;
-        let mut voices = Vec::new();
-        let mut failed = 0;
-        let wanted =
-            |language: &String| lang == "none" || language == lang || listed.contains(language);
+        let mut found = Voices::default();
+        if let Some(names) = built_in {
+            found.aliases = catalog.built_in_names(&names)?;
+            return Ok(found);
+        }
+        // Keep catalog order, including untagged voices and every language the checkpoint lists.
+        let wanted = |language: &String| lang == "none" || language == lang || listed.contains(language);
         for voice in catalog.voices()? {
             if !voice.language.as_ref().is_none_or(wanted) {
                 continue;
             }
             match catalog.fetch(voice) {
-                Ok(path) => voices.push((voice.clone(), path)),
+                Ok(path) => found.files.push((voice.clone(), path)),
                 Err(e) => {
-                    tracing::warn!(
-                        target: concat!(env!("CARGO_CRATE_NAME"), "::tts_model"),
-                        voice = %voice.name, error = %e, "failed to fetch catalog voice"
-                    );
-                    failed += 1;
+                    tracing::warn!(target: TARGET, voice = %voice.name, error = %e, "failed to fetch catalog voice");
+                    found.missing = true;
                 }
             }
         }
-        Ok((voices, failed))
+        Ok(found)
     })
     .await?
 }
 
-/// Built-in voices need only an alias, with no voice file to download.
-pub async fn built_in_names(
-    source: &str,
-    voices: Vec<String>,
-) -> Result<Vec<(CatalogVoice, String)>> {
-    let source = source.to_owned();
-    tokio::task::spawn_blocking(move || Ok(VoiceCatalog::new(&source)?.built_in_names(&voices)?))
-        .await?
+#[test]
+fn only_the_default_catalog_is_optional() {
+    let offline = || Err(anyhow::anyhow!("offline"));
+    assert!(catalog_or_offline(DEFAULT_VOICE_CATALOG, offline()).unwrap().missing);
+    assert_eq!(
+        catalog_or_offline("other", offline()).unwrap_err().to_string(),
+        "voice catalog other"
+    );
 }
 
 #[tokio::test]
@@ -63,22 +102,36 @@ async fn catalog_selection_preserves_order_metadata_and_fetch_failures() -> Resu
 {"name":"Mine","filename":"c.safetensors"}
 "#,
     )?;
-    let source = dir.to_str().unwrap();
-    let (en, failed) = voices(source, "en", &[]).await?;
-    assert_eq!(failed, 0);
-    assert_eq!(en.iter().map(|(v, _)| &v.name).collect::<Vec<_>>(), ["Zoey", "Mine"]);
-    let (all, failed) = voices(source, "en", &["de".into()]).await?;
-    assert_eq!(failed, 1);
-    assert_eq!(all.iter().map(|(v, _)| &v.name).collect::<Vec<_>>(), ["Zoey", "Annika", "Mine"]);
-    assert_eq!(voices(source, "none", &[]).await?, (all.clone(), failed));
-    assert_eq!(voices(source, "en", &["en".into()]).await?, (en, 0));
-    let (voice, path) = &all[1];
+    let source = Some(dir.to_str().unwrap());
+    let mut cfg: TTSConfig =
+        serde_json::from_str(include_str!("../ptts/tests/fixtures/config.json"))?;
+    std::fs::write(dir.join("local.safetensors"), b"")?;
+    let local = discover(&cfg, "en", Some(&dir), None).await?;
+    assert_eq!(local.directory, [("local".into(), dir.join("local.safetensors"))]);
+    assert!(local.files.is_empty() && local.aliases.is_empty() && !local.missing);
+    let en = discover(&cfg, "en", None, source).await?;
+    assert!(!en.missing);
+    assert_eq!(en.files.iter().map(|(v, _)| &v.name).collect::<Vec<_>>(), ["Zoey", "Mine"]);
+    let all = discover(&cfg, "none", None, source).await?;
+    assert!(all.missing);
+    assert_eq!(
+        all.files.iter().map(|(v, _)| &v.name).collect::<Vec<_>>(),
+        ["Zoey", "Annika", "Mine"]
+    );
+    cfg.languages = vec!["en".into()];
+    assert_eq!(discover(&cfg, "en", None, source).await?, en);
+    cfg.languages = vec!["de".into()];
+    assert_eq!(discover(&cfg, "en", None, source).await?, all);
+    let (voice, path) = &all.files[1];
     assert_eq!(voice.language.as_deref(), Some("de"));
     assert_eq!(voice.voice_id.as_deref(), Some("b2"));
     assert_eq!(*path, dir.join("voices/b.safetensors"));
-    let aliases = built_in_names(source, vec!["b2.encoder".into()]).await?;
-    assert_eq!(aliases, [(voice.clone(), "b2.encoder".into())]);
+    cfg.voices =
+        serde_json::from_str(r#"[{"name":"b2.encoder","conditions":{"voice_name":"b2"}}]"#)?;
+    let built_in = discover(&cfg, "en", None, source).await?;
+    assert!(built_in.files.is_empty() && !built_in.missing);
+    assert_eq!(built_in.aliases, [(voice.clone(), "b2.encoder".into())]);
     std::fs::remove_dir_all(&dir)?;
-    assert!(voices(source, "en", &[]).await.is_err());
+    assert!(discover(&cfg, "en", None, source).await.is_err());
     Ok(())
 }

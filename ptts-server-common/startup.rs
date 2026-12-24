@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use graphon::checkpoint::{Checkpoint, Weights};
 use graphon::transcriber::Transcriber;
 use ptts::hub::HubSource;
-use ptts::synth::DeviceKind;
+use ptts::synth::{DeviceKind, Quant};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
@@ -41,7 +41,13 @@ impl ModelSource {
         if let Some(hub) = HubSource::parse(model)? {
             return Ok(Self::Hub(hub));
         }
-        let dir = std::fs::canonicalize(model)?;
+        let path = std::fs::canonicalize(model)?;
+        // Phonon also accepts a path to the config inside the checkpoint folder.
+        let dir = if path.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().context("config has a parent directory")?
+        };
         Ok(Self::Local(dir.file_name().unwrap_or_default().to_string_lossy().into_owned()))
     }
 
@@ -51,6 +57,28 @@ impl ModelSource {
             Self::Local(name) => name,
         }
     }
+}
+
+/// Check the requested device and concurrency before any download.
+pub async fn locate_tts(
+    model: &str,
+    quant: Quant,
+    device: DeviceKind,
+    limit: std::num::NonZeroUsize,
+) -> Result<(ptts::checkpoint::Checkpoint, ModelSource)> {
+    use ptts::checkpoint::{Checkpoint, ResolveOptions};
+    anyhow::ensure!(
+        limit.get() <= tokio::sync::Semaphore::MAX_PERMITS,
+        "--max-concurrent-requests must be at most {}",
+        tokio::sync::Semaphore::MAX_PERMITS
+    );
+    quant.check_device(device)?;
+    let path = model.to_owned();
+    let checkpoint = tokio::task::spawn_blocking(move || {
+        Checkpoint::locate(&path, ResolveOptions { quant, weights: None })
+    })
+    .await??;
+    Ok((checkpoint, ModelSource::resolve(model)?))
 }
 
 /// Load the export `model` names, `hf://owner/name[@revision]` or a local folder, with its
@@ -97,6 +125,8 @@ mod tests {
         assert_eq!(hub.name(), "owner/export");
         let local = ModelSource::resolve(concat!(env!("CARGO_MANIFEST_DIR"), "/src/."))?;
         assert_eq!(local.name(), "src");
+        let file = ModelSource::resolve(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))?;
+        assert_eq!(file.name(), local.name());
         Ok(())
     }
 
