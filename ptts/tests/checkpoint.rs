@@ -147,6 +147,17 @@ fn only_tokenizer_json_is_selected() {
 }
 
 #[test]
+fn validate_the_final_config_before_opening_weights() {
+    let f = Fixture::new();
+    f.write("model.safetensors", b"invalid weights");
+    let mut ck = Checkpoint::open(&f.0).unwrap();
+    ck.config.mimi.frame_rate = 0.0;
+    let err = ck.builder(ptts::preprocess::Normalize::OFF).build().err().unwrap();
+    assert!(matches!(err, Error::InvalidData(_)), "{err}");
+    assert!(err.to_string().contains("frame_rate"), "{err}");
+}
+
+#[test]
 fn malformed_configs_fail_without_a_fallback() {
     let f = Fixture::new();
     f.write("config.json", b"{}");

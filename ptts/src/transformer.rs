@@ -612,6 +612,40 @@ pub enum Kind {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Attention {
+    kind: Kind,
+    d_model: usize,
+    num_heads: usize,
+    head_dim: usize,
+}
+
+impl Kind {
+    pub(crate) fn validate(self, d_model: usize, num_heads: usize) -> Result<Attention> {
+        if d_model == 0 {
+            xn::bail!("d_model must be positive")
+        }
+        let (attn_dim, num_kv_heads) = match self {
+            Kind::Mimi => (d_model, num_heads),
+            Kind::FlowLm { attn_dim, num_kv_heads } => (attn_dim, num_kv_heads),
+        };
+        if attn_dim == 0 || num_heads == 0 || !attn_dim.is_multiple_of(num_heads) {
+            xn::bail!("the config's {num_heads} attention heads do not divide its width {attn_dim}")
+        }
+        if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+            xn::bail!(
+                "the config's {num_kv_heads} key/value heads do not divide its {num_heads} \
+                 attention heads"
+            )
+        }
+        let head_dim = attn_dim / num_heads;
+        if !head_dim.is_multiple_of(2) {
+            xn::bail!("rotary embeddings need an even head dimension, got {head_dim}")
+        }
+        Ok(Attention { kind: self, d_model, num_heads, head_dim })
+    }
+}
+
 /// FFN activation. `erf` is the exact GELU; Pocket TTS uses `gelu(approximate="tanh")`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -823,20 +857,28 @@ impl<Q: BackendQ> StreamingTransformer<Q> {
         max_period: f32,
         kind: Kind,
     ) -> Result<Self> {
-        let (attn_dim, num_kv_heads) = match kind {
-            Kind::Mimi => (d_model, num_heads),
-            Kind::FlowLm { attn_dim, num_kv_heads } => (attn_dim, num_kv_heads),
-        };
-        if num_heads == 0 || !attn_dim.is_multiple_of(num_heads) {
-            xn::bail!("the config's {num_heads} attention heads do not divide its width {attn_dim}")
-        }
-        if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
-            xn::bail!(
-                "the config's {num_kv_heads} key/value heads do not divide its {num_heads} \
-                 attention heads"
-            )
-        }
-        let head_dim = attn_dim / num_heads;
+        let attention = kind.validate(d_model, num_heads)?;
+        Self::load_validated(
+            vb,
+            attention,
+            num_layers,
+            layer_scale,
+            dim_feedforward,
+            context,
+            max_period,
+        )
+    }
+
+    pub(crate) fn load_validated(
+        vb: &Path<Q::B>,
+        attention: Attention,
+        num_layers: usize,
+        layer_scale: Option<f64>,
+        dim_feedforward: usize,
+        context: Option<usize>,
+        max_period: f32,
+    ) -> Result<Self> {
+        let Attention { kind, d_model, num_heads, head_dim } = attention;
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             layers.push(StreamingTransformerLayer::load(
@@ -1090,6 +1132,16 @@ impl<Q: BackendQ> ProjectedTransformer<Q> {
             Kind::Mimi,
         )?;
 
+        Self::with_projections(vb, transformer, d_model, input_dimension, output_dimensions)
+    }
+
+    pub(crate) fn with_projections(
+        vb: &Path<Q::B>,
+        transformer: StreamingTransformer<Q>,
+        d_model: usize,
+        input_dimension: usize,
+        output_dimensions: &[usize],
+    ) -> Result<Self> {
         let input_proj = if d_model != input_dimension {
             Some(Linear::load(vb.pp("input_proj"), input_dimension, d_model)?)
         } else {

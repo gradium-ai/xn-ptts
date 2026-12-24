@@ -9,7 +9,7 @@ pub use crate::conditioners::{
     ConditionerConfig, ContinuousConditionerConfig, FuserConfig, LutConditionerConfig,
 };
 use crate::flow_lm::{FlowLM, FlowLMConfig, FlowLMState};
-use crate::mimi::{MimiConfig, MimiDecoder, MimiDecoderState, MimiEncoder};
+use crate::mimi::{MimiConfig, MimiDecoder, MimiDecoderState, MimiEncoder, ValidatedMimi};
 use std::collections::HashMap;
 use xn::nn::{Linear, var_builder::Path};
 use xn::{BackendQ, Result, Tensor, Unquantized};
@@ -92,16 +92,42 @@ pub struct TTSConfig {
     pub audio_delay: usize,
 }
 
+/// Checked dimensions tied to the config so they cannot outlive an edit to it.
+#[derive(Debug)]
+pub struct ValidatedConfig<'a> {
+    config: &'a TTSConfig,
+    flow: crate::transformer::Attention,
+    pub(crate) mimi: ValidatedMimi<'a>,
+    pub(crate) speaker: ValidatedMimi<'a>,
+}
+
 impl TTSConfig {
+    /// Check the dimensions and frame timing the model requires before opening its weights.
+    pub fn validate(&self) -> Result<ValidatedConfig<'_>> {
+        let flow = &self.flow_lm;
+        let attention = flow.attention().map_err(|e| xn::Error::msg(format!("flow_lm: {e}")))?;
+        if flow.ldim == 0 || flow.ldim != self.mimi.quantizer_dimension {
+            xn::bail!("flow_lm.ldim must be positive and match mimi.quantizer_dimension")
+        }
+        if self.mimi.quantizer_output_dimension != self.mimi.dimension {
+            xn::bail!("mimi.quantizer_output_dimension must match mimi.dimension")
+        }
+        let gelu = self.default_gelu();
+        let mimi = self.mimi.validate(gelu).map_err(|e| xn::Error::msg(format!("mimi: {e}")))?;
+        let speaker = match &self.speaker_mimi {
+            Some(s) => {
+                s.mimi.validate(gelu).map_err(|e| xn::Error::msg(format!("speaker_mimi: {e}")))?
+            }
+            None => mimi,
+        };
+        Ok(ValidatedConfig { config: self, flow: attention, mimi, speaker })
+    }
+
     /// The FFN activation when the config names none: tanh for Pocket TTS checkpoints (no
     /// `model_id`), erf otherwise.
     pub fn default_gelu(&self) -> crate::transformer::Gelu {
         use crate::transformer::Gelu;
         if self.model_id.is_some() { Gelu::Erf } else { Gelu::Tanh }
-    }
-
-    pub(crate) fn mimi_with_gelu(&self, mimi: &MimiConfig) -> MimiConfig {
-        MimiConfig { gelu: Some(mimi.gelu.unwrap_or_else(|| self.default_gelu())), ..mimi.clone() }
     }
 
     pub fn model_ext(&self) -> Option<String> {
@@ -250,8 +276,20 @@ impl<Q: BackendQ> TTSModel<Q> {
         cfg: &TTSConfig,
         conditions: &HashMap<String, String>,
     ) -> Result<Self> {
-        let flow_lm = FlowLM::load(&vb.pp("flow_lm"), tokenizer, cfg, conditions)?;
-        let mimi = MimiDecoder::load(&vb.pp("mimi"), &cfg.mimi_with_gelu(&cfg.mimi))?;
+        Self::load_validated(vb, tokenizer, &cfg.validate()?, conditions)
+    }
+
+    /// Load after checking the config before reading weights.
+    pub fn load_validated(
+        vb: &Path<Q::B>,
+        tokenizer: Box<dyn crate::Tokenizer + Send + Sync>,
+        checked: &ValidatedConfig<'_>,
+        conditions: &HashMap<String, String>,
+    ) -> Result<Self> {
+        let cfg = checked.config;
+        let flow_lm =
+            FlowLM::load_validated(&vb.pp("flow_lm"), tokenizer, cfg, conditions, checked.flow)?;
+        let mimi = MimiDecoder::load_validated(&vb.pp("mimi"), checked.mimi)?;
         let speaker_proj = crate::loader::load_speaker_proj(vb, cfg)?;
         let (mut speaker_sink, mut text_sink) = (None, None);
         for (name, sink) in cfg.prefix_sinks.iter() {
@@ -297,8 +335,16 @@ impl<Q: BackendQ> TTSModel<Q> {
 
     /// Run Mimi from weights in `vb`, on its device rather than the flow LM's.
     pub fn move_mimi_to(&mut self, vb: &Path<Q::B>, cfg: &TTSConfig) -> Result<()> {
-        self.mimi = MimiDecoder::load(&vb.pp("mimi"), &cfg.mimi_with_gelu(&cfg.mimi))?;
-        let ldim = cfg.flow_lm.ldim;
+        self.move_mimi_validated(vb, cfg.mimi.validate(cfg.default_gelu())?, cfg.flow_lm.ldim)
+    }
+
+    pub(crate) fn move_mimi_validated(
+        &mut self,
+        vb: &Path<Q::B>,
+        mimi: ValidatedMimi<'_>,
+        ldim: usize,
+    ) -> Result<()> {
+        self.mimi = MimiDecoder::load_validated(&vb.pp("mimi"), mimi)?;
         let emb_std = vb.tensor("flow_lm.emb_std", (ldim,))?;
         let emb_mean = vb.tensor("flow_lm.emb_mean", (ldim,))?;
         self.mimi_on = Some(MimiOn { device: vb.device().clone(), emb_std, emb_mean });
@@ -579,8 +625,15 @@ impl<Q: BackendQ> MimiEnc<Q> {
     /// voice embedding on their own, and conditioning on them makes the model babble or stop
     /// at once with no other symptom, so a missing weight is better caught here.
     pub fn load(vb: &Path<Q::B>, cfg: &TTSConfig) -> Result<Self> {
-        let mimi_cfg = cfg.mimi_with_gelu(cfg.speaker_mimi_cfg());
-        let mimi = MimiEncoder::load(&vb.pp(cfg.speaker_mimi_prefix()), &mimi_cfg)?;
+        Self::load_validated(vb, cfg, cfg.speaker_mimi_cfg().validate(cfg.default_gelu())?)
+    }
+
+    pub(crate) fn load_validated(
+        vb: &Path<Q::B>,
+        cfg: &TTSConfig,
+        speaker: ValidatedMimi<'_>,
+    ) -> Result<Self> {
+        let mimi = MimiEncoder::load_validated(&vb.pp(cfg.speaker_mimi_prefix()), speaker)?;
         if !vb.contains(crate::loader::SPEAKER_PROJ_WEIGHT) {
             xn::bail!(
                 "checkpoint has a speaker encoder under `{}` but no speaker projection \
@@ -593,7 +646,7 @@ impl<Q: BackendQ> MimiEnc<Q> {
         }
         let weights = vb.tensor(
             crate::loader::SPEAKER_PROJ_WEIGHT,
-            (cfg.flow_lm.d_model, mimi_cfg.encoder_latent_dim()),
+            (cfg.flow_lm.d_model, cfg.speaker_mimi_cfg().encoder_latent_dim()),
         )?;
         Ok(Self { speaker_proj: Linear::new(weights), mimi })
     }
@@ -829,7 +882,7 @@ mod tests {
         let pocket = crate::test_config();
         assert!(pocket.model_id.is_none() && pocket.flow_lm.gelu.is_none());
         assert_eq!(pocket.default_gelu(), Gelu::Tanh);
-        assert_eq!(pocket.mimi_with_gelu(&pocket.mimi).gelu, Some(Gelu::Tanh));
+        assert_eq!(pocket.validate().unwrap().mimi.gelu, Gelu::Tanh);
 
         // A phonon export without the key (written before it existed) was trained with erf.
         let mut json = serde_json::to_value(crate::test_config()).unwrap();
@@ -837,16 +890,50 @@ mod tests {
         json.as_object_mut().unwrap().insert("model_id".into(), id);
         let phonon: TTSConfig = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(phonon.default_gelu(), Gelu::Erf);
-        assert_eq!(phonon.mimi_with_gelu(&phonon.mimi).gelu, Some(Gelu::Erf));
+        assert_eq!(phonon.validate().unwrap().mimi.gelu, Gelu::Erf);
 
         // A key in the config wins either way, and round-trips.
         json["flow_lm"]["gelu"] = serde_json::json!("tanh");
         json["mimi"]["gelu"] = serde_json::json!("tanh");
         let named: TTSConfig = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(named.flow_lm.gelu, Some(Gelu::Tanh));
-        assert_eq!(named.mimi_with_gelu(&named.mimi).gelu, Some(Gelu::Tanh));
+        assert_eq!(named.validate().unwrap().mimi.gelu, Gelu::Tanh);
         assert_eq!(serde_json::to_value(&named).unwrap()["mimi"]["gelu"], "tanh");
         assert_eq!(Gelu::default(), Gelu::Erf);
+    }
+
+    #[test]
+    fn invalid_model_dimensions_and_timing_fail_validation() {
+        let check = |change: fn(&mut TTSConfig), field: &str| {
+            let mut cfg = crate::test_config();
+            change(&mut cfg);
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains(field), "{err}");
+        };
+        check(|c| c.flow_lm.d_model = 0, "d_model");
+        check(|c| c.flow_lm.num_heads = 0, "flow_lm");
+        check(|c| c.flow_lm.num_kv_heads = Some(3), "key/value heads");
+        check(|c| c.flow_lm.attn_dim = Some(48), "even head");
+        check(|c| c.flow_lm.ldim += 1, "quantizer_dimension");
+        check(|c| c.mimi.quantizer_output_dimension += 1, "quantizer_output_dimension");
+        check(|c| c.mimi.sample_rate = 0, "sample_rate");
+        check(|c| c.mimi.frame_rate = f64::NAN, "frame_rate");
+        check(|c| c.mimi.frame_rate = 0.0, "frame_rate");
+        check(|c| c.mimi.frame_rate = 13.0, "frame_rate");
+        check(|c| c.mimi.frame_rate = 400.0, "frame_rate");
+        check(|c| c.mimi.ratios = vec![0], "ratios");
+        check(|c| c.mimi.ratios = vec![usize::MAX, 2], "overflow");
+        check(|c| c.mimi.ratios = vec![1; usize::BITS as usize], "channel width");
+        check(|c| c.mimi.transformer_context = 0, "transformer_context");
+        check(|c| c.mimi.transformer_num_heads = 3, "attention heads");
+        check(
+            |c| {
+                let mut mimi = c.mimi.clone();
+                mimi.frame_rate = -1.0;
+                c.speaker_mimi = Some(SpeakerMimiConfig { prefix: "speaker".into(), mimi });
+            },
+            "speaker_mimi",
+        );
     }
 
     #[test]
@@ -868,6 +955,7 @@ mod tests {
         json["flow_lm"]["num_kv_heads"] = json!(1);
         json["mimi"]["inner_dim"] = json!(32);
         let small: TTSConfig = serde_json::from_value(json.clone()).unwrap();
+        small.validate().unwrap();
         let f = &small.flow_lm;
         let keys = (f.flow_type, f.z_dim, f.attn_dim, f.num_kv_heads);
         assert_eq!(keys, (FlowType::Pointwise, Some(64), Some(192), Some(1)));

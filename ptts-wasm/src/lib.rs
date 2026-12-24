@@ -177,14 +177,10 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
     fn load(
         root: &Path<Q::B>,
         tokenizer: Box<dyn ptts::Tokenizer + Send + Sync>,
-        cfg: &TTSConfig,
+        cfg: &ptts::tts_model::ValidatedConfig<'_>,
         conditions: &HashMap<String, String>,
     ) -> Result<Self> {
-        let model = TTSModel::load(root, tokenizer, cfg, conditions).or_else(|err| {
-            // Preserve the browser's error order for checkpoints with several bad tensors.
-            load_speaker_proj(root, cfg)?;
-            Err(err)
-        })?;
+        let model = TTSModel::load_validated(root, tokenizer, cfg, conditions)?;
         Ok(Self { model, voice_states: vec![], gen_state: None })
     }
 
@@ -402,6 +398,7 @@ impl Loaded {
         let quant = Quant::parse(quant)?;
         let Settings { cfg, normalize, conditions } =
             Settings::parse(config_json, lang, rewrites, conditions)?;
+        let checked = cfg.validate()?;
         let tokenizer: Box<dyn ptts::Tokenizer + Send + Sync> =
             Box::new(Tok::from_bytes(tokenizer_json)?);
         let is_gguf = model_weights.len() >= 4 && &model_weights[..4] == b"GGUF";
@@ -413,9 +410,18 @@ impl Loaded {
         };
         let root = vb.root();
         let engine = match quant {
-            Quant::F32 => AnyEngine::CpuF32(Engine::load(&root, tokenizer, &cfg, &conditions)?),
-            Quant::Q8 => AnyEngine::CpuQ8(Engine::load(&root, tokenizer, &cfg, &conditions)?),
-        };
+            Quant::F32 => {
+                Engine::load(&root, tokenizer, &checked, &conditions).map(AnyEngine::CpuF32)
+            }
+            Quant::Q8 => {
+                Engine::load(&root, tokenizer, &checked, &conditions).map(AnyEngine::CpuQ8)
+            }
+        }
+        .or_else(|err| {
+            // Preserve the browser's error order for checkpoints with several bad tensors.
+            load_speaker_proj(&root, &cfg)?;
+            Err(err)
+        })?;
         Ok(Self { engine, cfg, normalize })
     }
 }
@@ -731,6 +737,7 @@ impl Preparer {
             rewrites.as_deref(),
             &conditions.unwrap_or_default(),
         )?;
+        cfg.validate()?;
         let tok = Tok::from_bytes(tokenizer_json)?;
         let vb = VB::from_bytes_with_key_map(vec![tensors], CPU, remap_key)?;
         let root = vb.root();
@@ -873,6 +880,16 @@ mod tests {
         let conditions: Vec<String> = conditions.iter().map(|c| c.to_string()).collect();
         let settings = Settings::parse(config, "en", None, &conditions).unwrap();
         settings.conditions.get(VOICE_CONDITIONER).cloned()
+    }
+
+    #[test]
+    fn invalid_timing_is_rejected_before_loading_weights() {
+        let mut cfg: serde_json::Value = serde_json::from_slice(&table_config(None)).unwrap();
+        cfg["mimi"]["frame_rate"] = 0.into();
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        let err =
+            super::Loaded::load(vec![], &[], &bytes, "f32", "en", None, &[], "cpu").err().unwrap();
+        assert!(err.to_string().contains("frame_rate"), "{err}");
     }
 
     #[test]

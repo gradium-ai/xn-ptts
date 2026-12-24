@@ -1984,13 +1984,14 @@ impl SynthBuilder {
         mimi_device: Option<Q::B>,
         inline_decode: bool,
     ) -> Result<SynthOf<Q>> {
+        let config = self.config.clone();
+        let checked = config.validate().map_err(Error::invalid_data)?;
         if !self.weights.is_file() {
             return Err(Error::not_found(format!(
                 "weights file not found: {}",
                 self.weights.display()
             )));
         }
-        let config = self.config.clone();
         let tokenizer = self.take_tokenizer()?;
 
         let vb = loader::load_weights::<Q>(&self.weights, &device)?;
@@ -2000,14 +2001,14 @@ impl SynthBuilder {
                 conditions.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
-        let model = TTSModel::<Q>::load(&vb, tokenizer, &config, &conditions)?;
+        let model = TTSModel::<Q>::load_validated(&vb, tokenizer, &checked, &conditions)?;
         let mut model = match self.eos_threshold {
             Some(threshold) => model.with_eos_threshold(threshold),
             None => model,
         };
         if let Some(mimi_device) = mimi_device {
             let mimi_vb = loader::load_weights::<Q>(&self.weights, &mimi_device)?;
-            model.move_mimi_to(&mimi_vb, &config)?;
+            model.move_mimi_validated(&mimi_vb, checked.mimi, config.flow_lm.ldim)?;
         }
         // After the move, so it quantizes the Mimi that decodes.
         if self.quantize_mimi {
@@ -2016,8 +2017,11 @@ impl SynthBuilder {
         // A dedicated speaker codec ships its encoder under its own prefix, so
         // probe there rather than assuming `mimi.encoder.*`.
         let probe = format!("{}.encoder.model.0.conv.weight", config.speaker_mimi_prefix());
-        let mimi_enc =
-            if vb.contains(&probe) { Some(MimiEnc::<Q>::load(&vb, &config)?) } else { None };
+        let mimi_enc = if vb.contains(&probe) {
+            Some(MimiEnc::<Q>::load_validated(&vb, &config, checked.speaker)?)
+        } else {
+            None
+        };
         let baked_voices = loader::load_config_voices(&vb, &config, model.speaker_proj())?;
         let conditioners =
             Conditioners::load(&vb.pp("flow_lm.condition_provider.conditioners"), &config)?;
