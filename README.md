@@ -127,6 +127,14 @@ Phonon 31m is public. Phonon 4.5m, 6.8m and 13m and the Phonon 40m models are ga
 
 To use another model, pass a Hugging Face repo as `hf://OWNER/MODEL`, adding a commit as `hf://OWNER/MODEL@COMMIT_SHA` for a repeatable version, or a local checkpoint folder. Private repos also need `HF_TOKEN` or a saved HF login. Local folders require no Hub access.
 
+### Community builds
+
+Builds made by people outside Gradium. They are not tested or supported by us; each one's own page describes how it was made and checked, and its license follows the model it was built from.
+
+| Build | Based on | What it is |
+|---|---|---|
+| [`edge37/phonon-31m-en-small`](https://huggingface.co/edge37/phonon-31m-en-small) | Phonon 31m | Mixed-precision weights, 43 MB instead of 64.5 MB, from [#328](https://github.com/gradium-ai/xn-ptts/issues/328) |
+
 ## Voices
 
 Each checkpoint comes with a default voice. The voice catalog
