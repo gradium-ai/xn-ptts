@@ -129,7 +129,7 @@ To use another model, pass a Hugging Face repo as `hf://OWNER/MODEL`, adding a c
 
 ### Community builds
 
-Builds made by people outside Gradium. They are not tested or supported by us; each one's own page describes how it was made and checked, and its license follows the model it was built from.
+Builds made by the community. We link them here but do not test or support them.
 
 | Build | Based on | What it is |
 |---|---|---|
