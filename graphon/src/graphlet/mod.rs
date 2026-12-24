@@ -62,7 +62,7 @@ impl Config {
 
     /// Audio samples per step.
     pub fn frame_size(&self) -> usize {
-        (self.sample_rate() as f64 / self.frame_rate).round() as usize
+        crate::config::samples_per_frame(self.sample_rate(), self.frame_rate) as usize
     }
 
     /// Values the code cannot run with, which would otherwise panic or hang later.
@@ -239,19 +239,22 @@ impl<Q: BackendQ, C: BackendQ<T = Q::T, B = Q::B>> Graphlet<Q, C> {
     }
 
     pub fn load_files(config: Config, model: &std::path::Path, device: Q::B) -> Result<Self> {
-        config.validate()?;
-        let vb = crate::checkpoint::weights(model, &device)?;
-        Self::load_weights(config, &vb, device)
+        Self::load_weights(config, model, device, crate::checkpoint::weights)
     }
 
     /// Load an export from its weights file's contents, a safetensors or a GGUF file.
     pub fn load_bytes(config: Config, model: Vec<u8>, device: Q::B) -> Result<Self> {
-        config.validate()?;
-        let vb = crate::checkpoint::weights_from_bytes(model, &device)?;
-        Self::load_weights(config, &vb, device)
+        Self::load_weights(config, model, device, crate::checkpoint::weights_from_bytes)
     }
 
-    fn load_weights(config: Config, vb: &Path<Q::B>, device: Q::B) -> Result<Self> {
+    fn load_weights<S>(
+        config: Config,
+        model: S,
+        device: Q::B,
+        read: impl FnOnce(S, &Q::B) -> Result<Path<Q::B>>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let vb = &read(model, &device)?;
         let e = &config.encoder;
         let encoder = Encoder::load(vb, e, &config.frontend)?;
         let lm = Lm::load(vb, &config.lm, config.text.card, e.output_dims * e.stack)?;

@@ -32,10 +32,11 @@ pub struct Config {
 }
 
 impl Config {
-    pub(crate) fn validate(&self) -> xn::Result<()> {
+    pub(crate) fn validate(&self) -> xn::Result<usize> {
         self.trunk.validate()?;
         let frame = self.gemimi.checked_frame_size()?;
-        validate_timing(self.sample_rate, self.frame_rate, self.delay_steps, frame)
+        validate_timing(self.sample_rate, self.frame_rate, self.delay_steps, frame)?;
+        Ok(frame)
     }
 
     pub fn load(path: &std::path::Path) -> xn::Result<Self> {
@@ -55,8 +56,13 @@ impl Config {
 
     /// Audio samples per step.
     pub fn frame_size(&self) -> usize {
-        (self.sample_rate as f64 / self.frame_rate).round() as usize
+        samples_per_frame(self.sample_rate, self.frame_rate) as usize
     }
+}
+
+// Keep the rounded value as a float until validation has checked for overflow.
+pub(crate) fn samples_per_frame(sample_rate: usize, frame_rate: f64) -> f64 {
+    (sample_rate as f64 / frame_rate).round()
 }
 
 /// Sessions count time in whole frames and flush with a second of silence past the delay.
@@ -69,7 +75,7 @@ pub(crate) fn validate_timing(
     if sample_rate == 0 || !frame_rate.is_finite() || frame_rate <= 0.0 {
         xn::bail!("sample rate and frame_rate must be finite and positive")
     }
-    let frame = (sample_rate as f64 / frame_rate).round();
+    let frame = samples_per_frame(sample_rate, frame_rate);
     if frame < 1.0 || frame >= usize::MAX as f64 || frame as usize != encoder_frame {
         xn::bail!(
             "the encoder makes one frame per {encoder_frame} samples, frame_rate implies {frame}"

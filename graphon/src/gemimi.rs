@@ -47,7 +47,14 @@ pub struct GemimiState<T: WithDTypeF, B: Backend> {
 
 impl<Q: BackendQ> Gemimi<Q> {
     pub fn load(vb: &Path<Q::B>, cfg: &GemimiConfig) -> Result<Self> {
-        let frame_size = cfg.checked_frame_size()?;
+        Self::load_validated(vb, cfg, cfg.checked_frame_size()?)
+    }
+
+    pub(crate) fn load_validated(
+        vb: &Path<Q::B>,
+        cfg: &GemimiConfig,
+        frame_size: usize,
+    ) -> Result<Self> {
         let seanet = SEANetEncoder::load(
             &vb.pp("encoder"),
             cfg.channels,

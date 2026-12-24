@@ -147,4 +147,14 @@ fn invalid_graphon_configs_fail_before_loading_weights() {
     check(|c| c.gemimi.latent_stack = 0, "latent_stack");
     check(|c| c.frame_rate = 25.0, "frame");
     check(|c| c.delay_steps = usize::MAX, "delay_steps");
+
+    // Loading either component directly still checks its own config.
+    let vb = VB::from_bytes(vec![tiny_weights()], xn::CPU).unwrap().root();
+    let mut cfg = base;
+    cfg.gemimi.transformer_num_heads = 0;
+    cfg.trunk.layer.context = 0;
+    let encoder = Gemimi::<F32>::load(&vb, &cfg.gemimi);
+    let trunk = graphon::trunk::Trunk::<F32>::load(&vb, &cfg.trunk, 8, 8);
+    assert!(encoder.err().unwrap().to_string().contains("attention heads"));
+    assert!(trunk.err().unwrap().to_string().contains("trunk.context"));
 }
