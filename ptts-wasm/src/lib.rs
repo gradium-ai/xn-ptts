@@ -485,7 +485,7 @@ impl Model {
     ///
     /// `rewrites` is optional and picks which word rewrites run on the
     /// normalized text: `"default"` (numbers, currency, dashed-digits, codes,
-    /// emails, urls, abbreviations, elongations, local-dates), `"all"` (those and phones, times,
+    /// emails, urls, abbreviations, elongations, local-dates, letters), `"all"` (those and phones, times,
     /// dates), `"none"`, or a comma-separated list of rule names.
     ///
     /// `conditions` is optional and sets the config's conditioners, each as `"NAME=VALUE"`,
