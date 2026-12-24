@@ -207,6 +207,15 @@ impl Args {
     }
 }
 
+impl startup::ModelSource {
+    fn url(&self) -> String {
+        match self {
+            Self::Hub(hub) => hub.url(),
+            Self::Local(_) => env!("CARGO_PKG_REPOSITORY").to_string(),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
@@ -322,14 +331,10 @@ async fn load_asr(args: &Args) -> Result<Option<asr_model::AsrApp>> {
     let (transcriber, model) = startup::load_asr(source, &args.asr_quant, device)
         .await
         .with_context(|| format!("--asr-model {source}"))?;
-    let model_url = match &model {
-        startup::ModelSource::Hub(hub) => hub.url(),
-        startup::ModelSource::Local(_) => env!("CARGO_PKG_REPOSITORY").to_string(),
-    };
     Ok(Some(asr_model::AsrApp::new(
         transcriber,
         model.name().to_owned(),
-        model_url,
+        model.url(),
         args.max_concurrent_requests.get(),
     )))
 }
