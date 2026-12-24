@@ -18,6 +18,8 @@ mod decoder;
 pub mod gemimi;
 pub mod graphlet;
 pub mod quantize;
+#[cfg(test)]
+mod test_weights;
 pub mod tokenizer;
 pub mod transcriber;
 pub mod trunk;

@@ -157,10 +157,11 @@ steps per encoder call, as a caller holding buffered audio could.
 
 ## Test
 
+`cargo test -p graphon` checks Graphon's ring-buffer encoder transformer against ptts's Mimi
+transformer and verifies that Graphlet's streaming encoder gives the same latent frames however
+the audio is cut into pieces. Both checks use small, deterministic weights generated in memory
+by default, including in CI. Set either variable to run that check on an export instead.
+
 ```
 GRAPHON_MODEL=<graphon export> GRAPHLET_MODEL=<graphlet export> cargo test -r -p graphon
 ```
-
-checks Graphon's ring-buffer encoder transformer against ptts's Mimi transformer on the export's
-weights, and that Graphlet's streaming encoder gives the same latent frames however the audio is
-cut into pieces. Each test is skipped when its variable is not set.

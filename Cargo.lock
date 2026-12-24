@@ -1406,6 +1406,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ptts",
+ "safetensors",
  "serde",
  "serde_json",
  "tracing",
