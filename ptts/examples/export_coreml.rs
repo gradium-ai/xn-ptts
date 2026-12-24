@@ -178,10 +178,11 @@ fn main() -> Result<()> {
         let (name, value) = condition.split_once('=').context("--condition takes NAME=VALUE")?;
         given.insert(name.to_string(), value.to_string());
     }
-    let conditions = |values: &HashMap<String, String>| -> Result<Vec<f32>> {
-        Ok(match ptts::loader::load_conditions::<f32, _>(&vb, cfg, values)? {
-            Some(sum) => sum.to_vec()?,
-            None => vec![0f32; dims.d],
+    let resolved = ptts::loader::load_voice_conditions::<f32, _>(&vb, cfg, &given)?;
+    let condition_bytes = |sum: Option<xn::Tensor<f32, xn::CpuDevice>>| -> Result<Vec<u8>> {
+        Ok(match sum {
+            Some(sum) => sum.to_vec()?.into_iter().flat_map(f32::to_le_bytes).collect(),
+            None => vec![0; dims.d * size_of::<f32>()],
         })
     };
 
@@ -209,21 +210,12 @@ fn main() -> Result<()> {
             "this checkpoint has baked-in voices and supports no other voice"
         );
         let baked = ptts::loader::load_config_voices(&vb, cfg, speaker_proj.as_ref())?;
-        for (voice, (name, emb)) in cfg.voices.iter().zip(baked) {
-            // The voice's own values win, as in `SynthBuilder::build`.
-            let mut values = given.clone();
-            values.extend(voice.conditions.clone());
-            voices.push((name, emb, Some(conditions(&values)?)));
+        for ((name, emb), sum) in baked.into_iter().zip(resolved.voices) {
+            voices.push((name, emb, Some(condition_bytes(sum)?)));
         }
     }
     anyhow::ensure!(!voices.is_empty(), "no voices: pass --voices <dir>");
-    // Of built-in voices, the one a request that names none speaks in, as `Synth` picks it: the
-    // one a given `voice_name` condition names, else the first the config lists. A built-in
-    // voice with no prompt is written with an empty `emb`.
-    let given_voice = given.get(ptts::tts_model::VOICE_CONDITIONER);
-    let default_voice = given_voice
-        .filter(|value| cfg.voices.iter().any(|v| v.name == **value))
-        .or(cfg.voices.first().map(|v| &v.name));
+    let default_voice = resolved.selected_voice.as_ref().or(cfg.voices.first().map(|v| &v.name));
     std::fs::create_dir_all(args.out.join("voices"))?;
     let mut vlen = 0;
     for (name, emb, voice_conditions) in &voices {
@@ -236,10 +228,8 @@ fn main() -> Result<()> {
         vlen = vlen.max(shape[1]);
         let bytes: Vec<u8> = emb.to_vec()?.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut views = vec![("emb", TensorView::new(Dtype::F32, shape, &bytes)?)];
-        let cond_bytes: Vec<u8> =
-            voice_conditions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        if voice_conditions.is_some() {
-            views.push(("conditions", TensorView::new(Dtype::F32, vec![dims.d], &cond_bytes)?));
+        if let Some(bytes) = voice_conditions {
+            views.push(("conditions", TensorView::new(Dtype::F32, vec![dims.d], bytes)?));
         }
         safetensors::serialize_to_file(
             views,
@@ -275,12 +265,7 @@ fn main() -> Result<()> {
     )?;
 
     // The host-side tensors, f32, and the conditioning a voice without its own is spoken with.
-    // A baked-in voice's values fill in for any not given, as in `SynthBuilder::build`.
     let get = |n: &str| wt.get(n).map_err(anyhow::Error::msg);
-    let mut defaults = given.clone();
-    for (name, value) in cfg.voices.first().map(|v| &v.conditions).into_iter().flatten() {
-        defaults.entry(name.clone()).or_insert_with(|| value.clone());
-    }
     let mut host: Vec<(&str, Vec<usize>, Vec<u8>)> = Vec::new();
     // The text table at the model's width: a low-rank one through its `output_proj`, as ptts
     // projects it at load.
@@ -309,11 +294,7 @@ fn main() -> Result<()> {
         let (shape, data) = get(n)?;
         host.push((n, shape.to_vec(), data.iter().flat_map(|v| v.to_le_bytes()).collect()));
     }
-    host.push((
-        "flow_lm.conditions",
-        vec![dims.d],
-        conditions(&defaults)?.iter().flat_map(|v| v.to_le_bytes()).collect(),
-    ));
+    host.push(("flow_lm.conditions", vec![dims.d], condition_bytes(resolved.default)?));
     let views: HashMap<&str, TensorView> = host
         .iter()
         .map(|(n, s, b)| Ok((*n, TensorView::new(Dtype::F32, s.clone(), b)?)))

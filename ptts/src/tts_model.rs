@@ -286,6 +286,16 @@ impl<Q: BackendQ> TTSModel<Q> {
         checked: &ValidatedConfig<'_>,
         conditions: &HashMap<String, String>,
     ) -> Result<Self> {
+        let sum = crate::loader::load_conditions(vb, checked.config, conditions)?;
+        Self::load_with_sum(vb, tokenizer, checked, sum)
+    }
+
+    pub(crate) fn load_with_sum(
+        vb: &Path<Q::B>,
+        tokenizer: Box<dyn crate::Tokenizer + Send + Sync>,
+        checked: &ValidatedConfig<'_>,
+        conditions: Option<Tensor<Q::T, Q::B>>,
+    ) -> Result<Self> {
         let cfg = checked.config;
         let flow_lm =
             FlowLM::load_validated(&vb.pp("flow_lm"), tokenizer, cfg, conditions, checked.flow)?;

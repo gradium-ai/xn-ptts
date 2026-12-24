@@ -1,5 +1,5 @@
 use crate::Tokenizer;
-use crate::tts_model::TTSConfig;
+use crate::tts_model::{TTSConfig, VOICE_CONDITIONER};
 use std::collections::HashMap;
 use xn::nn::{Linear, var_builder::Path};
 use xn::{Backend, Result, Tensor, WithDTypeF};
@@ -61,12 +61,11 @@ fn default_condition(name: &str) -> Option<&'static str> {
     }
 }
 
-pub fn load_summed_conditions<T: WithDTypeF, B: Backend>(
-    vb: &Path<B>,
-    config: &TTSConfig,
-    values: &HashMap<String, String>,
-) -> Result<Option<Tensor<T, B>>> {
-    Conditioners::load(vb, config)?.sum(values)
+/// Resolved in config order, so each baked voice pairs with its embedding.
+pub struct VoiceConditions<T: WithDTypeF, B: Backend> {
+    pub default: Option<Tensor<T, B>>,
+    pub voices: Vec<Option<Tensor<T, B>>>,
+    pub selected_voice: Option<String>,
 }
 
 enum Condition<T: WithDTypeF, B: Backend> {
@@ -74,6 +73,7 @@ enum Condition<T: WithDTypeF, B: Backend> {
     Continuous { cfg: ContinuousConditionerConfig, proj: Option<Linear<T, B>> },
 }
 
+/// The checkpoint's immutable conditioner tables and projections.
 pub struct Conditioners<T: WithDTypeF, B: Backend> {
     conditions: Vec<(String, Condition<T, B>)>,
     device: B,
@@ -81,6 +81,11 @@ pub struct Conditioners<T: WithDTypeF, B: Backend> {
 
 impl<T: WithDTypeF, B: Backend> Conditioners<T, B> {
     pub fn load(vb: &Path<B>, config: &TTSConfig) -> Result<Self> {
+        Self::from_flow_lm(&vb.pp("flow_lm"), config)
+    }
+
+    pub(crate) fn from_flow_lm(vb: &Path<B>, config: &TTSConfig) -> Result<Self> {
+        let vb = vb.pp("condition_provider.conditioners");
         let output_dim = config.flow_lm.d_model;
         let mut conditions = Vec::with_capacity(config.conditioners.len());
         for cfg in config.conditioners.iter() {
@@ -104,7 +109,29 @@ impl<T: WithDTypeF, B: Backend> Conditioners<T, B> {
         Ok(Self { conditions, device: vb.device().clone() })
     }
 
-    pub fn sum(&self, values: &HashMap<String, String>) -> Result<Option<Tensor<T, B>>> {
+    pub fn resolve(
+        &self,
+        cfg: &TTSConfig,
+        given: &HashMap<String, String>,
+    ) -> Result<VoiceConditions<T, B>> {
+        // The first voice fills gaps in the default. Each baked voice overrides the caller.
+        let mut defaults = cfg.voices.first().map(|v| v.conditions.clone()).unwrap_or_default();
+        defaults.extend(given.clone());
+        let default = self.sum(&defaults)?;
+        let mut voices = Vec::with_capacity(cfg.voices.len());
+        for voice in &cfg.voices {
+            let mut values = given.clone();
+            values.extend(voice.conditions.clone());
+            voices.push(if values == defaults { default.clone() } else { self.sum(&values)? });
+        }
+        let selected_voice = given
+            .get(VOICE_CONDITIONER)
+            .filter(|value| cfg.voices.iter().any(|v| v.name == **value))
+            .cloned();
+        Ok(VoiceConditions { default, voices, selected_voice })
+    }
+
+    pub(crate) fn sum(&self, values: &HashMap<String, String>) -> Result<Option<Tensor<T, B>>> {
         if let Some(name) = values.keys().find(|k| !self.conditions.iter().any(|(n, _)| n == *k)) {
             xn::bail!("no conditioner named {name:?} in this checkpoint")
         }
