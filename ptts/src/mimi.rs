@@ -104,7 +104,7 @@ impl MimiConfig {
         // Keep the checkpoint loader's tolerance for a codec without resampling.
         let rate = self.sample_rate as f64 / hop as f64;
         let stride =
-            ((rate - self.frame_rate).abs() > 0.01).then(|| (rate / self.frame_rate) as usize);
+            ((rate - self.frame_rate).abs() > 0.01).then_some((rate / self.frame_rate) as usize);
         let frame_size = (self.sample_rate as f64 / self.frame_rate).round() as usize;
         // The resampling and SEANet convolutions use kernels twice their stride.
         if self.ratios.iter().chain(&stride).any(|s| s.checked_mul(2).is_none()) {
