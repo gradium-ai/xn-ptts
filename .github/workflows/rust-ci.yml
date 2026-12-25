@@ -78,11 +78,14 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         rust: [stable, nightly]
         include:
-          # The October 9 nightly crashes while compiling numpy on Windows.
-          # Use the compiler that passed this job until the regression is fixed.
+          # The October 9 nightly crashes while compiling numpy on Windows, and the regression
+          # reached stable in 1.101. Use the compilers that passed this job until it is fixed.
           - os: windows-latest
             rust: nightly
             toolchain: nightly-2026-10-08
+          - os: windows-latest
+            rust: stable
+            toolchain: "1.100.1"
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
