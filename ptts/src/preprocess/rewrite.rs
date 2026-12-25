@@ -10,6 +10,7 @@ mod dashed_digits;
 mod dates;
 mod elongations;
 mod emails;
+mod french;
 mod hindi;
 mod japanese;
 mod letters;
@@ -444,6 +445,9 @@ pub(super) fn rewrite_text(
             continue;
         }
         let span = None
+            .or_else(|| {
+                (lang == Lang::Fr).then(|| french::span(&words[..i], &words[i..], rules)).flatten()
+            })
             .or_else(|| {
                 rules.has("currency").then(|| currency::scaled(&words[i..], lang)).flatten()
             })

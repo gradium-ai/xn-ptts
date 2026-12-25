@@ -273,7 +273,7 @@ const ROMAN_AFTER: &[&str] = &[
 
 /// The value of a Roman numeral up to 89 written the usual way, "IV", "XIV"; a single letter only
 /// for "I", "V" and "X".
-fn roman(s: &str) -> Option<u32> {
+pub(super) fn roman(s: &str) -> Option<u32> {
     let value = |c| match c {
         'I' => Some(1),
         'V' => Some(5),

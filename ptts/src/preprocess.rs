@@ -620,6 +620,15 @@ impl Lang {
     /// number changes with the number (Polish).
     pub(crate) fn area_unit(self, unit: &str, n: &str) -> Option<&'static str> {
         let row: [&'static str; 7] = match self {
+            Lang::Fr => [
+                "mètres carrés",
+                "kilomètres carrés",
+                "centimètres carrés",
+                "millimètres carrés",
+                "miles carrés",
+                "mètres cubes",
+                "centimètres cubes",
+            ],
             Lang::Sv => [
                 "kvadratmeter",
                 "kvadratkilometer",
@@ -1347,6 +1356,21 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
                 };
                 let of = (empty > 0).then_some(full + empty + usize::from(half));
                 res.push_spoken(&lang.stars(&n, of));
+            }
+            // French fractions: "1 ½" is "1 et demi", "les ¾" "les trois quarts".
+            '½' | '¼' | '¾' if lang == Lang::Fr => {
+                let after_number = res
+                    .buffer
+                    .iter()
+                    .rev()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(char::is_ascii_digit);
+                let (alone, after) = match c {
+                    '½' => ("un demi", "et demi"),
+                    '¼' => ("un quart", "et quart"),
+                    _ => ("trois quarts", "et trois quarts"),
+                };
+                res.push_spoken(if after_number { after } else { alone });
             }
             '°' | 'º' if res.ends_with_n() => {
                 let word = lang.number_sign();
@@ -2118,6 +2142,48 @@ mod tests {
                 "input: {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn french_amounts_dates_codes_and_abbreviations() {
+        let fr = |s| normalize_text(s, Lang::Fr, Rules::DEFAULT);
+        assert_eq!(
+            fr("Le total s'élève à 3,5 M€."),
+            "Le total s'élève à 3 virgule 5 millions d'euros."
+        );
+        assert_eq!(
+            fr("Le rapport couvre la période du 01/07 au 30/09."),
+            "Le rapport couvre la période du premier juillet au 30 septembre."
+        );
+        assert_eq!(
+            fr("Prenez 1-2 comprimés toutes les 4-6 heures."),
+            "Prenez 1 à 2 comprimés toutes les 4 à 6 heures."
+        );
+        assert_eq!(
+            fr("Le numéro de facture est INV-2026-144."),
+            "Le numéro de facture est I N V, 2 0 2 6, 1 4 4."
+        );
+        assert_eq!(
+            fr("La version 10.0.19045 correspond à Windows 10."),
+            "La version 10 point 0 point 19045 correspond à Windows 10."
+        );
+        assert_eq!(fr("Le jardin fait 120 m²."), "Le jardin fait 120 mètres carrés.");
+        assert_eq!(
+            fr("Utilisez les ¾ de la bouteille."),
+            "Utilisez les trois quarts de la bouteille."
+        );
+        assert_eq!(fr("Ajoutez 1 ½ tasse de farine."), "Ajoutez 1 et demi tasse de farine.");
+        assert_eq!(fr("L'échelle est de 1:25 000."), "L'échelle est de un sur 25000.");
+        assert_eq!(fr("au XVe siècle, sous Louis XIV"), "au quinzième siècle, sous Louis 14");
+        assert_eq!(
+            fr("Le magasin se trouve bd Victor-Hugo."),
+            "Le magasin se trouve boulevard Victor-Hugo."
+        );
+        assert_eq!(fr("Mettez 2 c. à c. de sel."), "Mettez 2 cuillères à café de sel.");
+        assert_eq!(
+            fr("L'équipe a gagné 3-2 après prolongation."),
+            "L'équipe a gagné 3-2 après prolongation."
+        );
     }
 
     #[test]
