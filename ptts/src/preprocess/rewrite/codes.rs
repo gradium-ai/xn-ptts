@@ -26,7 +26,11 @@ pub(super) fn codes(word: &str, lang: Lang) -> Option<String> {
         }
         _ => body,
     };
-    let read = file(body, lang).or_else(|| code(body, lang))?;
+    let read = match (lang, body) {
+        (Lang::Pl, "x64" | "X64") => "iks sześćdziesiąt cztery".to_string(),
+        (Lang::Pl, "x86" | "X86") => "iks osiemdziesiąt sześć".to_string(),
+        _ => file(body, lang).or_else(|| code(body, lang))?,
+    };
     Some(format!("{read}{suffix}"))
 }
 
@@ -325,6 +329,26 @@ mod tests {
         for input in ["e.g.", "3.14", "example.com", "it.Now", "and/or", "a/b.Pdf"] {
             assert_eq!(codes(input, Lang::Fi), None, "{input:?}");
         }
+    }
+
+    #[test]
+    fn polish_architecture_labels() {
+        use crate::preprocess::normalize_text;
+
+        for (input, expected) in [
+            ("x64", "iks sześćdziesiąt cztery"),
+            ("X64.", "iks sześćdziesiąt cztery."),
+            ("x86", "iks osiemdziesiąt sześć"),
+            ("X86, x64", "iks osiemdziesiąt sześć, iks sześćdziesiąt cztery"),
+            ("REAPER x64 31 z 63", "REAPER iks sześćdziesiąt cztery 31 z 63"),
+        ] {
+            assert_eq!(normalize_text(input, Lang::Pl, Rules::DEFAULT), expected, "{input:?}");
+        }
+        for input in ["64x64", "x640", "x86_64", "prefix64", "x7"] {
+            assert_eq!(codes(input, Lang::Pl), None, "{input:?}");
+        }
+        assert_eq!(codes("x64", Lang::Fi), None);
+        assert_eq!(normalize_text("x64", Lang::Pl, Rules::NONE), "x64");
     }
 
     #[test]
