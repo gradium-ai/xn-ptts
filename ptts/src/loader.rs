@@ -4,6 +4,8 @@
 //! rename the same checkpoint keys, skip the same unused tensors and unpack voice files the same
 //! way. Keeping that here means a checkpoint layout change is one edit rather than four.
 
+use crate::conditioners::Conditioners;
+pub use crate::conditioners::VoiceConditions;
 use crate::tts_model::TTSConfig;
 use crate::{Error, Result};
 use std::collections::HashMap;
@@ -296,15 +298,22 @@ fn voice_emb_from_vb<B: Backend>(
 /// its value in `values`, `[1, 1, d_model]`, or `None` for a checkpoint with no conditioners.
 /// A conditioner `values` leaves out takes its default, and one with no default is an error.
 ///
-/// [`crate::synth`] builds one per voice. This is the same computation for a frontend that
-/// keeps the vector itself, such as the Core ML export.
+/// For baked voices, use [`load_voice_conditions`] to apply their overrides.
 pub fn load_conditions<T: WithDTypeF, B: Backend>(
     vb: &Path<B>,
     cfg: &TTSConfig,
     values: &HashMap<String, String>,
 ) -> Result<Option<Tensor<T, B>>> {
-    let vb = vb.pp("flow_lm.condition_provider.conditioners");
-    Ok(crate::conditioners::load_summed_conditions(&vb, cfg, values)?)
+    Ok(Conditioners::load(vb, cfg)?.sum(values)?)
+}
+
+/// Resolve the default and all baked voices from one set of conditioner weights.
+pub fn load_voice_conditions<T: WithDTypeF, B: Backend>(
+    vb: &Path<B>,
+    cfg: &TTSConfig,
+    values: &HashMap<String, String>,
+) -> Result<VoiceConditions<T, B>> {
+    Ok(Conditioners::load(vb, cfg)?.resolve(cfg, values)?)
 }
 
 pub fn load_config_voices<B: Backend>(

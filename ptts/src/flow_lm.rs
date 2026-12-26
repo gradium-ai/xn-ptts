@@ -229,14 +229,16 @@ impl<Q: BackendQ> FlowLM<Q> {
         config: &TTSConfig,
         conditions: &HashMap<String, String>,
     ) -> Result<Self> {
-        Self::load_validated(vb, tokenizer, config, conditions, config.flow_lm.attention()?)
+        let attention = config.flow_lm.attention()?;
+        let weights = crate::conditioners::Conditioners::from_flow_lm(vb, config)?;
+        Self::load_validated(vb, tokenizer, config, weights.sum(conditions)?, attention)
     }
 
     pub(crate) fn load_validated(
         vb: &Path<Q::B>,
         tokenizer: Box<dyn crate::Tokenizer + Send + Sync>,
         config: &TTSConfig,
-        conditions: &HashMap<String, String>,
+        condition_providers: Option<Tensor<Q::T, Q::B>>,
         attention: Attention,
     ) -> Result<Self> {
         let cfg = &config.flow_lm;
@@ -246,11 +248,6 @@ impl<Q: BackendQ> FlowLM<Q> {
             Some(tokenizer),
             cfg.lut_dim,
             cfg.d_model,
-        )?;
-        let condition_providers = crate::conditioners::load_summed_conditions(
-            &vb.pp("condition_provider.conditioners"),
-            config,
-            conditions,
         )?;
 
         let dim = cfg.z_dim.unwrap_or(cfg.d_model);

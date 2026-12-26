@@ -65,9 +65,7 @@ use crate::mimi::MimiDecoderState;
 use crate::plan::{self, Chunk, EosPolicy, FadeIn};
 use crate::preprocess::Normalize;
 use crate::step_graph::{GRAPH_SIZES, GraphPool, StepGraph};
-use crate::tts_model::{
-    MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState, VOICE_CONDITIONER,
-};
+use crate::tts_model::{MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path as FsPath, PathBuf};
@@ -338,13 +336,6 @@ struct Voice<Q: BackendQ> {
     emb: Tensor<Q::T, Q::B>,
     null_emb: Option<Tensor<Q::T, Q::B>>,
     conditions: Option<Tensor<Q::T, Q::B>>,
-}
-
-/// The built-in voice a [`VOICE_CONDITIONER`] value given as a condition names, which a request
-/// that names no voice then speaks in: a built-in voice's own conditions win over those given.
-fn conditioned_voice(cfg: &TTSConfig, given: &HashMap<String, String>) -> Option<String> {
-    let value = given.get(VOICE_CONDITIONER)?;
-    cfg.voices.iter().any(|v| v.name == *value).then(|| value.clone())
 }
 
 /// A loaded model, with the weight format fixed at compile time. Always reached through
@@ -776,25 +767,13 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn set_conditions(&mut self, conditions: HashMap<String, String>) -> Result<()> {
-        let mut values = conditions.clone();
-        if let Some(voice) = self.cfg.voices.first() {
-            for (k, v) in voice.conditions.iter() {
-                values.entry(k.clone()).or_insert_with(|| v.clone());
+        let resolved = self.conditioners.resolve(&self.cfg, &conditions)?;
+        for (voice, sum) in self.cfg.voices.iter().zip(resolved.voices) {
+            if let Some(v) = self.voices.get_mut(&voice.name) {
+                v.conditions = sum;
             }
         }
-        let default = self.conditioners.sum(&values)?;
-        let mut baked = Vec::with_capacity(self.cfg.voices.len());
-        for voice in self.cfg.voices.iter() {
-            let mut values = conditions.clone();
-            values.extend(voice.conditions.clone());
-            baked.push((voice.name.clone(), self.conditioners.sum(&values)?));
-        }
-        for (name, c) in baked {
-            if let Some(voice) = self.voices.get_mut(&name) {
-                voice.conditions = c;
-            }
-        }
-        self.conditions = default;
+        self.conditions = resolved.default;
         self.primed.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         Ok(())
     }
@@ -1958,13 +1937,10 @@ impl SynthBuilder {
         let tokenizer = self.take_tokenizer()?;
 
         let vb = loader::load_weights::<Q>(&self.weights, &device)?;
-        let mut conditions = self.conditions.clone();
-        if let Some(voice) = config.voices.first() {
-            for (k, v) in voice.conditions.iter() {
-                conditions.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-        }
-        let model = TTSModel::<Q>::load_validated(&vb, tokenizer, &checked, &conditions)?;
+        let conditioners = Conditioners::load(&vb, &config)?;
+        let resolved = conditioners.resolve(&config, &self.conditions)?;
+        let model =
+            TTSModel::<Q>::load_with_sum(&vb, tokenizer, &checked, resolved.default.clone())?;
         let mut model = match self.eos_threshold {
             Some(threshold) => model.with_eos_threshold(threshold),
             None => model,
@@ -1986,8 +1962,6 @@ impl SynthBuilder {
             None
         };
         let baked_voices = loader::load_config_voices(&vb, &config, model.speaker_proj())?;
-        let conditioners =
-            Conditioners::load(&vb.pp("flow_lm.condition_provider.conditioners"), &config)?;
         vb.check_all_used_with_ignore(loader::is_unused_by_tts_model)?;
 
         let mut synth = SynthOf {
@@ -1999,10 +1973,7 @@ impl SynthBuilder {
             aliases: BTreeMap::new(),
             primed: Mutex::new(Recent::new()),
             defaults: Defaults {
-                voice: self
-                    .voice
-                    .clone()
-                    .or_else(|| conditioned_voice(&self.config, &self.conditions)),
+                voice: self.voice.or(resolved.selected_voice),
                 temperature: self.temperature,
                 seed: self.seed,
                 cfg_coef: self.cfg_coef,
@@ -2011,12 +1982,12 @@ impl SynthBuilder {
                 normalize: self.normalize,
             },
             conditioners,
-            conditions: None,
+            conditions: resolved.default,
             inline_decode,
             graphs: Arc::default(),
         };
 
-        for (name, emb) in baked_voices {
+        for ((name, emb), conditions) in baked_voices.into_iter().zip(resolved.voices) {
             // A voice without a prompt has no frames, and some backends cannot convert an empty
             // tensor.
             let emb = if emb.elem_count() == 0 {
@@ -2024,9 +1995,8 @@ impl SynthBuilder {
             } else {
                 emb.to::<Q::T>()?
             };
-            synth.voices.insert(name, Voice { emb, null_emb: None, conditions: None });
+            synth.voices.insert(name, Voice { emb, null_emb: None, conditions });
         }
-        synth.set_conditions(self.conditions.clone())?;
         for (name, path) in self.voices.iter() {
             synth.add_voice_file(name, path)?;
         }
