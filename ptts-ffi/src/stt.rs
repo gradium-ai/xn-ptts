@@ -403,7 +403,9 @@ mod tests {
             ptts_stt_free(h);
             // Two words, the second still open when the audio ends.
             let pcm = audio(&[PAD, 999, 7, PAD, 999, 8, 9], SAMPLE_RATE);
-            for piece in pcm.chunks(1000) {
+            // The final push completes a split frame and carries several whole ones.
+            let (head, tail) = pcm.split_at(3 * FRAME_SIZE + 1);
+            for piece in head.chunks(1000).chain([tail]) {
                 assert!(ptts_stt_push(s, piece.as_ptr(), piece.len(), collect, user));
             }
             assert!(ptts_stt_push(s, std::ptr::null(), 0, collect, user));
