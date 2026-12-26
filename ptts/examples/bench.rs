@@ -335,11 +335,7 @@ impl Bench<'_> {
         // what a server does per request, so the measurement is of generation rather than of
         // repeated voice conditioning.
         let voice_len = voice_emb.dim(1usize)?;
-        let seq_budget = chunks
-            .iter()
-            .map(|chunk| voice_len + chunk.tokens.len() + chunk.frame_budget)
-            .max()
-            .unwrap_or(voice_len);
+        let seq_budget = model.voice_prompt_len(voice_len) + ptts::plan::chunk_budget(&chunks);
         let t_voice = Instant::now();
         let mut base_state = model.init_flow_lm_state(1, seq_budget)?;
         match voice_len {

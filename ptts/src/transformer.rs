@@ -53,6 +53,24 @@ impl RingSlots {
 }
 
 impl<T: WithDTypeF, B: Backend> StreamingMHAState<T, B> {
+    /// Copy the filled rows without replacing the destination buffers. Recorded
+    /// graphs keep their addresses, while a new session owns fresh storage.
+    pub(crate) fn copy_prefix_from(&mut self, src: &Self) -> Result<()> {
+        let used = src.current_end;
+        if used > 0 {
+            let full = used == src.k_cache.dim(1usize)?;
+            for (dst, rows) in [(&self.k_cache, &src.k_cache), (&self.v_cache, &src.v_cache)] {
+                if full {
+                    dst.slice_set(rows, 1usize, 0)?;
+                } else {
+                    dst.slice_set(&rows.narrow(1, 0..used)?.contiguous()?, 1usize, 0)?;
+                }
+            }
+        }
+        self.current_end = used;
+        Ok(())
+    }
+
     pub fn device(&self) -> &B {
         self.k_cache.device()
     }
@@ -427,6 +445,18 @@ pub struct StreamingTransformerState<T: WithDTypeF, B: Backend> {
 }
 
 impl<T: WithDTypeF, B: Backend> StreamingTransformerState<T, B> {
+    pub(crate) fn flow_cache(&self) -> Option<&StreamingMHAState<T, B>> {
+        self.layer_states.iter().find_map(|layer| match layer {
+            LayerAttentionState::FlowLm(mha) => Some(mha),
+            LayerAttentionState::Mimi(_) => None,
+        })
+    }
+
+    /// The next flow-LM position. All its layers advance together.
+    pub fn flow_position(&self) -> usize {
+        self.flow_cache().map_or(0, |mha| mha.current_end)
+    }
+
     /// Count `n` more filled positions in every flow-LM layer, after a step that wrote them
     /// without moving the host-side position (see [`DeviceStep`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -460,31 +490,15 @@ impl<T: WithDTypeF, B: Backend> StreamingTransformerState<T, B> {
                     }
                     let (b, _, h, d) = mha.k_cache.dims4()?;
                     let dev = mha.device();
-                    let k_cache = Tensor::zeros((b, seq_budget, h, d), dev)?;
-                    let v_cache = Tensor::zeros((b, seq_budget, h, d), dev)?;
-                    if used > 0 {
-                        if used == mha.k_cache.dim(1usize)? {
-                            k_cache.slice_set(&mha.k_cache, 1usize, 0)?;
-                            v_cache.slice_set(&mha.v_cache, 1usize, 0)?;
-                        } else {
-                            k_cache.slice_set(
-                                &mha.k_cache.narrow(1, 0..used)?.contiguous()?,
-                                1usize,
-                                0,
-                            )?;
-                            v_cache.slice_set(
-                                &mha.v_cache.narrow(1, 0..used)?.contiguous()?,
-                                1usize,
-                                0,
-                            )?;
-                        }
-                    }
-                    LayerAttentionState::FlowLm(StreamingMHAState {
-                        k_cache,
-                        v_cache,
-                        current_end: used,
+                    let shape = (b, seq_budget, h, d);
+                    let mut dst = StreamingMHAState {
+                        k_cache: Tensor::zeros(shape, dev)?,
+                        v_cache: Tensor::zeros(shape, dev)?,
+                        current_end: 0,
                         ring: None,
-                    })
+                    };
+                    dst.copy_prefix_from(mha)?;
+                    LayerAttentionState::FlowLm(dst)
                 }
             };
             layer_states.push(copied);
@@ -1236,7 +1250,7 @@ mod with_seq_budget_tests {
         let small = filled_state(4, 3);
         let big = small.with_seq_budget(10).unwrap();
         let LayerAttentionState::FlowLm(mha) = &big.layer_states[0] else { panic!() };
-        assert_eq!(mha.current_end, 3);
+        assert_eq!(big.flow_position(), 3);
         assert_eq!(mha.k_cache.dims(), &[1, 10, 2, 3]);
         let k = flat(&mha.k_cache);
         for pos in 0..3 {
@@ -1257,9 +1271,22 @@ mod with_seq_budget_tests {
     }
 
     #[test]
+    fn reloading_a_shorter_prefix_resets_the_cursor_in_place() {
+        let mut dst = filled_state(6, 5);
+        let src = filled_state(4, 2);
+        let LayerAttentionState::FlowLm(cache) = &mut dst.layer_states[0] else { panic!() };
+        let original = cache.k_cache.clone();
+        let zero = Tensor::zeros((1, 2, 2, 3), &CpuDevice).unwrap();
+        original.slice_set(&zero, 1usize, 0).unwrap();
+        cache.copy_prefix_from(src.flow_cache().unwrap()).unwrap();
+        assert_eq!(dst.flow_position(), 2);
+        assert_eq!(flat(&original)[3], 100.0);
+    }
+
+    #[test]
     fn the_copy_does_not_share_storage_with_the_source() {
         // The whole reason this exists rather than `Clone`.
-        let small = filled_state(4, 2);
+        let small = filled_state(2, 2);
         let big = small.with_seq_budget(8).unwrap();
         let LayerAttentionState::FlowLm(dst) = &big.layer_states[0] else { panic!() };
         let LayerAttentionState::FlowLm(src) = &small.layer_states[0] else { panic!() };

@@ -124,12 +124,8 @@ mod cuda {
 
     /// The filled length of a flow-LM state and the shape of its caches, `[b, kv, h, d]`.
     fn cache<Q: BackendQ>(state: &TTSState<Q>) -> Option<(usize, [usize; 4])> {
-        state.flow_lm_state.transformer_state.layer_states.iter().find_map(|l| match l {
-            LayerAttentionState::FlowLm(mha) => {
-                Some((mha.current_end, mha.k_cache.dims().try_into().ok()?))
-            }
-            LayerAttentionState::Mimi(_) => None,
-        })
+        let mha = state.flow_lm_state.transformer_state.flow_cache()?;
+        Some((mha.current_end, mha.k_cache.dims().try_into().ok()?))
     }
 
     /// The flow LM's recorded step, with a state of its own that every generation it serves
@@ -298,12 +294,7 @@ mod cuda {
             let (LayerAttentionState::FlowLm(d), LayerAttentionState::FlowLm(s)) = (d, s) else {
                 xn::bail!("loading a prefix into a Mimi layer")
             };
-            let used = s.current_end;
-            if used > 0 {
-                d.k_cache.slice_set(&s.k_cache.narrow(1, 0..used)?.contiguous()?, 1usize, 0)?;
-                d.v_cache.slice_set(&s.v_cache.narrow(1, 0..used)?.contiguous()?, 1usize, 0)?;
-            }
-            d.current_end = used;
+            d.copy_prefix_from(s)?;
         }
         Ok(())
     }
