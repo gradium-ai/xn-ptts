@@ -360,6 +360,44 @@ test('every kernel generates for both reduction styles', () => {
   assert.equal(K.ringRope({ D: 512 }), K.ringRope());
 });
 
+test('wide Apple steps without subgroups merge attention once into the idle output buffer', (t) => {
+  if (!globalThis.GPUBufferUsage) {
+    globalThis.GPUBufferUsage = { STORAGE: 1, COPY_DST: 2, COPY_SRC: 4 };
+    t.after(() => { delete globalThis.GPUBufferUsage; });
+  }
+  const device = { createBuffer: spec => spec };
+  const flow = { ada: { rows: 4096 }, cond: {}, inproj: {}, blocks: [], final: {} };
+  const layer = { qkv: {}, out: {}, fc1: {}, fc2: {} };
+  const w = { layers: [layer], flow, top: { inLinear: {} } };
+  for (const [D, apple, subgroups, separate] of [
+    [256, true, false, false], [384, true, false, true], [512, true, false, true],
+    [512, true, true, false], [512, false, false, false],
+  ]) {
+    const flowLm = { ...PHONON_31M.flow_lm, d_model: D, num_heads: D / 64 };
+    const lm = new GpuLM(device, w, null, { flowLm, apple, subgroups });
+    const steps = [];
+    lm.addLists({
+      layout: name => name,
+      pipe: name => name,
+      add(list, name, grid, params, buffers) {
+        if (list === 'step') steps.push({ name, grid, buffers });
+      },
+    });
+    const out = steps.findIndex(x => x.name === 'lm-out');
+    if (separate) {
+      assert.equal(steps[out - 2].name, 'lm-attn');
+      assert.deepEqual(steps[out - 1], { name: 'lm-merge', grid: [1], buffers: [lm.PART, lm.TOUT, lm.st] });
+      assert.equal(steps[out].buffers[0], lm.TOUT);
+      const shader = K.mergeAttention(D);
+      assert.match(shader, /if \(st\[ST_STOP\]/);
+      assert.ok(shader.includes(`e < ${D / 4}u`));
+    } else {
+      assert.equal(steps[out - 1].name, 'lm-attn');
+      assert.equal(steps[out].buffers[4], lm.PART);
+    }
+  }
+});
+
 test('partial codec chunks use live input rows at every upsampling rate', (t) => {
   const usage = globalThis.GPUBufferUsage;
   if (!usage) {

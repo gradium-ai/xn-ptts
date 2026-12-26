@@ -254,6 +254,42 @@ export function gemvGroups(N) {
   return Math.ceil(N / (rw * groups));
 }
 
+// Quad e is channels 4e .. 4e + 3 of the merged attention, head e / 16.
+// Keep the same split order in the standalone and fused projections.
+function mergeLoop(K, WG, out) {
+  return `for (var e = lid; e < ${K / 4}u; e += ${WG}u) {
+    let h = e >> 4u;
+    var mx = SENT;
+    for (var s = 0u; s < ${SPLITS}u; s++) { mx = max(mx, part[(h * ${SPLITS}u + s) * ${PART_STRIDE / 4}u + 16u].x); }
+    var num = vec4<f32>(0.0);
+    var den = 0.0;
+    for (var s = 0u; s < ${SPLITS}u; s++) {
+      let at = (h * ${SPLITS}u + s) * ${PART_STRIDE / 4}u;
+      let ml = part[at + 16u];
+      let f = exp(ml.x - mx);
+      num += f * part[at + (e & 15u)];
+      den += f * ml.y;
+    }
+    ${out}[e] = num / den;
+  }`;
+}
+
+/** A single workgroup merges all heads for the output projection. */
+export function mergeAttention(D) {
+  const head = header(false, [
+    ['ro', 'part', 'vec4<f32>'],
+    ['rw', 'merged', 'vec4<f32>'],
+    ['ro', 'st', 'u32'],
+  ]);
+  return `${head}
+@compute @workgroup_size(128)
+fn main(${MAIN}) {
+  ${STOPPED}
+  ${mergeLoop(D, 128, 'merged')}
+}
+`;
+}
+
 /**
  * y = act(W x^ + b), then a residual: one row of the LM step through a q8 or f16 matrix, with
  * the input prologue (as is, LayerNorm with optional affine / adaLN modulation, or the merge of
@@ -348,23 +384,7 @@ export function gemv({ sg, dp4a = false, K, N, wmode, pro = 'none', affine = fal
     }
     if (store) b.push(`if (wg.x == 0u && lid < 32u) {\n    ${X.map(({ v, q, i }) => (part(i) ? `if (ok${i}) { aux[${q}] = ${v}; }` : `aux[${q}] = ${v};`)).join('\n    ')}\n  }`);
   } else {
-    // The split-KV merge, once per workgroup: quad e is channels 4e .. 4e + 3, head e / 16.
-    b.push(`for (var e = lid; e < ${K / 4}u; e += ${WG}u) {
-    let h = e >> 4u;
-    var mx = SENT;
-    for (var s = 0u; s < ${SPLITS}u; s++) { mx = max(mx, part[(h * ${SPLITS}u + s) * ${PART_STRIDE / 4}u + 16u].x); }
-    var num = vec4<f32>(0.0);
-    var den = 0.0;
-    for (var s = 0u; s < ${SPLITS}u; s++) {
-      let at = (h * ${SPLITS}u + s) * ${PART_STRIDE / 4}u;
-      let ml = part[at + 16u];
-      let f = exp(ml.x - mx);
-      num += f * part[at + (e & 15u)];
-      den += f * ml.y;
-    }
-    xs[e] = num / den;
-  }
-  workgroupBarrier();`);
+    b.push(mergeLoop(K, WG, 'xs'), 'workgroupBarrier();');
     for (const { v, q, i } of X) b.push(`let ${v} = ${part(i) ? live(i, `xs[min(${q}, ${K / 4 - 1}u)]`) : `xs[${q}]`};`);
   }
   if (streamK) {

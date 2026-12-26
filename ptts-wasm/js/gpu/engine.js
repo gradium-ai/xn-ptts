@@ -14,12 +14,10 @@
 //   load resolves). Recording is setPipeline / setBindGroup / dispatchWorkgroups only.
 //
 //   step       one LM frame: per layer, a LayerNorm-fused QKV GEMV, split-KV attention that
-//              also writes the new key and value (f16 cache), the out-projection GEMV merging
-//              the attention splits, LayerNorm-fused FC1 and FC2; then the flow head (the
-//              conditioning GEMV, one GEMV for all the adaLN modulations, the noise drawn on the
-//              GPU into the input projection, two GEMVs per residual block) and a fused finish
-//              kernel (final layer + EOS logit, state update, next input row). 6 x 5 + 16 = 46
-//              dispatches for the 6-layer model, 61 for the 9-layer one.
+//              also writes the new key and value (f16 cache), a fused or separate merge of the
+//              attention splits, the out-projection GEMV and the two feed-forward projections.
+//              The flow head computes conditioning, adaLN modulations, noise projection and
+//              residual blocks, then a fused finish updates the state and next input row.
 //   prompt     each layer runs eight dispatches except the last, which stops after LayerNorm,
 //              QKV and the RoPE cache write. One dispatch advances the position. This takes
 //              44 dispatches for six layers or 68 for nine, regardless of the number of rows.
@@ -93,10 +91,10 @@ const READBACK_BYTES = STATE_BYTES + CHUNKS[CHUNKS.length - 1] * FRAME * 4;
 export class GpuEngine {
   /**
    * @param {GPUDevice} device
-   * @param {{ gguf: Uint8Array, config: object, conditions: Float32Array, subgroups: boolean }} o
+   * @param {{ gguf: Uint8Array, config: object, conditions: Float32Array, subgroups: boolean, apple?: boolean }} o
    *   `conditions` is the Rust `Preparer`'s conditioner sum.
    */
-  static async create(device, { gguf, config, conditions, subgroups }) {
+  static async create(device, { gguf, config, conditions, subgroups, apple }) {
     const why = unsupportedConfig(config);
     if (why) throw new Error(why);
     const g = parseGguf(gguf);
@@ -113,7 +111,7 @@ export class GpuEngine {
     device.queue.writeBuffer(W, 0, words);
     device.queue.writeBuffer(W, w.top.cond * 4, conditions);
     const dp4a = globalThis.navigator?.gpu?.wgslLanguageFeatures?.has('packed_4x8_integer_dot_product') ?? false;
-    const lm = new GpuLM(device, w, W, { subgroups, dp4a, eosThreshold: config.eos_threshold ?? 4, flowLm: config.flow_lm });
+    const lm = new GpuLM(device, w, W, { subgroups, apple, dp4a, eosThreshold: config.eos_threshold ?? 4, flowLm: config.flow_lm });
     const codec = new GpuCodec(lm, w.codec, { subgroups, mimi: config.mimi });
     const b = new DispatchBuilder(device);
     lm.addLists(b);

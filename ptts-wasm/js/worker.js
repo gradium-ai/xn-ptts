@@ -232,6 +232,7 @@ async function initGpu(options, adapter, files, deviceReason) {
       config: parseConfig(config),
       conditions: new Float32Array(preparer.conditions()),
       subgroups: reductions.subgroups,
+      apple: adapter.info?.vendor === 'apple',
     });
     const error = await device.popErrorScope();
     if (error) throw new Error(`WebGPU rejected the engine: ${error.message}`);

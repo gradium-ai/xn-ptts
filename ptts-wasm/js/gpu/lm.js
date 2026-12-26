@@ -19,7 +19,7 @@ export class GpuLM {
    * @param {GPUDevice} device
    * @param {object} w from `buildWeights`
    * @param {GPUBuffer} W the weight blob on the device
-   * @param {{ subgroups: boolean, eosThreshold: number, flowLm: object }} o `flowLm` is the
+   * @param {{ subgroups: boolean, apple?: boolean, eosThreshold: number, flowLm: object }} o `flowLm` is the
    *   config's `flow_lm` section, already checked by support.js.
    */
   constructor(device, w, W, o) {
@@ -76,7 +76,11 @@ export class GpuLM {
     const layerWords = S_MAX * this.D / 2;
     const gv = (key, o) => b.pipe(`lm-${key}`, L.gemv, K.gemv({ sg, dp4a, ...o }));
     const gQKV = gv('qkv', { K: D, N: 3 * D, wmode: 'q8', pro: 'ln', affine: true });
-    const gOUT = gv('out', { K: D, N: D, wmode: 'q8', pro: 'combine', res: 'add' });
+    // On wider Apple projections without subgroups, avoid repeating the same
+    // softmax merge in every output workgroup. TOUT is free until gCOND.
+    const separate = this.o.apple && !sg && D > 256;
+    const merge = separate ? b.pipe('lm-merge', b.layout('merge', ['ro', 'rw', 'ro']), K.mergeAttention(D)) : null;
+    const gOUT = gv('out', { K: D, N: D, wmode: 'q8', pro: separate ? 'none' : 'combine', res: 'add' });
     const gFC1 = gv('fc1', { K: D, N: FFD, wmode: 'q8', pro: 'ln', affine: true, actv: 'gelu' });
     const gFC2 = gv('fc2', { K: FFD, N: D, wmode: 'q8', res: 'add' });
     const gCOND = gv('cond', { K: D, N: F, wmode: 'f16', pro: 'ln', affine: true, store: true, bias: true, actv: 'silu' });
@@ -92,7 +96,8 @@ export class GpuLM {
     w.layers.forEach((Ly, l) => {
       b.add('step', gQKV, geo(3 * D), { wo: Ly.qkv.wo, so: Ly.qkv.so, lg: Ly.n1w, lb: Ly.n1b }, bind(X, QKV));
       b.add('step', aATT, [K.SPLITS, H], { ko: l * layerWords }, [QKV, KC, VC, PART, st]);
-      b.add('step', gOUT, geo(D), { wo: Ly.out.wo, so: Ly.out.so }, bind(DR, X, { part: PART }));
+      if (separate) b.add('step', merge, [1], {}, [PART, TOUT, st]);
+      b.add('step', gOUT, geo(D), { wo: Ly.out.wo, so: Ly.out.so }, separate ? bind(TOUT, X) : bind(DR, X, { part: PART }));
       b.add('step', gFC1, geo(FFD), { wo: Ly.fc1.wo, so: Ly.fc1.so, lg: Ly.n2w, lb: Ly.n2b }, bind(X, FF));
       b.add('step', gFC2, geo(D), { wo: Ly.fc2.wo, so: Ly.fc2.so }, bind(FF, X));
     });
