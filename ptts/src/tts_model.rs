@@ -675,9 +675,9 @@ pub const MAX_TOKENS_PER_CHUNK: usize = 50;
 
 /// Split text into sentence-aligned chunks that fit within a token budget.
 ///
-/// This mirrors the Python `split_into_best_sentences` function: it prepares the text,
-/// tokenizes it, finds sentence boundaries (after the tokens of [`SENTENCE_ENDS`]), then
-/// greedily groups sentences into chunks of at most `max_tokens` tokens each.
+/// This mirrors the Python `split_into_best_sentences` function: it prepares the text, cuts it
+/// into sentences ([`sentences`]), then greedily groups them into chunks of at most
+/// `max_tokens` tokens each. A sentence longer than that stays one chunk.
 pub fn split_into_best_sentences(
     tokenizer: &dyn crate::Tokenizer,
     text: &str,
@@ -685,75 +685,75 @@ pub fn split_into_best_sentences(
 ) -> Result<Vec<String>> {
     let max_tokens = max_tokens.unwrap_or(MAX_TOKENS_PER_CHUNK);
     let (prepared, _) = prepare_text_prompt(text);
-    let prepared = prepared.trim().to_string();
-    let tokens = tokenizer.encode(&prepared)?;
-
-    // A token ends a sentence when its piece is one of the marks, which the tokenizers keep as
-    // pieces of their own, and which a tokenizer without a piece for a mark never produces.
-    let mut pieces = std::collections::HashMap::new();
-    let mut is_eos = |token: u32| -> Result<bool> {
-        Ok(match pieces.get(&token) {
-            Some(&eos) => eos,
-            None => {
-                let eos = SENTENCE_ENDS.contains(&tokenizer.decode(&[token])?.trim());
-                pieces.insert(token, eos);
-                eos
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current_tokens = 0;
+    for sentence in sentences(&prepared) {
+        let nb_tokens = tokenizer.encode(sentence)?.len();
+        match chunks.last_mut() {
+            Some(chunk) if current_tokens + nb_tokens <= max_tokens => {
+                chunk.push(' ');
+                chunk.push_str(sentence);
+                current_tokens += nb_tokens;
             }
-        })
-    };
-
-    // Find sentence boundary indices: positions where a non-EOS token follows one or more EOS tokens.
-    let mut sentence_boundaries = vec![0usize];
-    let mut prev_was_eos = false;
-
-    for (idx, &token) in tokens.iter().enumerate() {
-        if is_eos(token)? {
-            prev_was_eos = true;
-        } else {
-            if prev_was_eos {
-                sentence_boundaries.push(idx);
+            _ => {
+                chunks.push(sentence.to_string());
+                current_tokens = nb_tokens;
             }
-            prev_was_eos = false;
         }
     }
-    sentence_boundaries.push(tokens.len());
+    Ok(chunks)
+}
 
-    // Build (token_count, sentence_text) pairs by decoding each token sub-range.
-    let mut sentences = Vec::new();
-    for window in sentence_boundaries.windows(2) {
-        let (start, end) = (window[0], window[1]);
-        let text = tokenizer.decode(&tokens[start..end])?;
-        sentences.push((end - start, text));
-    }
+/// Abbreviations whose point never ends a sentence: titles before a name ("Dr. Miller"), and
+/// those that always lead on to more ("e.g.", "i.e."). Matched in any case.
+const NEVER_ENDS: &[&str] = &["Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Rev.", "vs.", "e.g.", "i.e."];
 
-    // Greedily group sentences into chunks that stay under max_tokens.
-    let mut chunks = Vec::new();
-    let mut current_chunk = String::new();
-    let mut current_token_count = 0;
-
-    for (nb_tokens, sentence) in sentences {
-        if current_chunk.is_empty() {
-            current_chunk = sentence;
-            current_token_count = nb_tokens;
+/// `text` cut into sentences, in the text as written rather than in tokens, so a point inside a
+/// word or a number ("a.m.", "U.S.A.", "3.14", "www.example.org") is never a cut and nothing is
+/// put between the pieces. A sentence ends after a mark of [`SENTENCE_ENDS`] and any closing
+/// quotes or brackets, when a space or the end of the text follows, unless the word is one of
+/// [`NEVER_ENDS`], or a dotted abbreviation or "etc." before a lowercase word ("6 a.m.
+/// tomorrow", "the U.S.A. had"); and
+/// after `。`, `！` and `？` wherever they are, since the scripts that use them need no space.
+fn sentences(text: &str) -> Vec<&str> {
+    const CLOSERS: &[char] = &['"', '\'', '”', '’', ')', ']', '»', '」', '』'];
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if i < start {
             continue;
         }
-
-        if current_token_count + nb_tokens > max_tokens {
-            chunks.push(current_chunk.trim().to_string());
-            current_chunk = sentence;
-            current_token_count = nb_tokens;
-        } else {
-            current_chunk.push(' ');
-            current_chunk.push_str(&sentence);
-            current_token_count += nb_tokens;
+        let mark_end = i + c.len_utf8();
+        let rest = text[mark_end..].trim_start_matches(CLOSERS);
+        let end = text.len() - rest.len();
+        let cut = match c {
+            '。' | '！' | '？' => true,
+            '.' | '!' | '?' | '।' | '؟' => {
+                let next = rest.trim_start();
+                let word = text[start..mark_end].split_whitespace().next_back().unwrap_or("");
+                // "a.m.", "U.S.A." and "etc." can end a sentence, but go on into a lowercase word.
+                let goes_on =
+                    word.trim_end_matches('.').contains('.') || word.eq_ignore_ascii_case("etc.");
+                rest.is_empty()
+                    || (rest.starts_with(char::is_whitespace)
+                        && !(goes_on && next.starts_with(char::is_lowercase))
+                        && !NEVER_ENDS.iter().any(|a| a.eq_ignore_ascii_case(word)))
+            }
+            _ => false,
+        };
+        if cut {
+            let sentence = text[start..end].trim();
+            if !sentence.is_empty() {
+                out.push(sentence);
+            }
+            start = end;
         }
     }
-
-    if !current_chunk.is_empty() {
-        chunks.push(current_chunk.trim().to_string());
+    let last = text[start..].trim();
+    if !last.is_empty() {
+        out.push(last);
     }
-
-    Ok(chunks)
+    out
 }
 
 /// The marks a sentence ends with: `.`, `!`, `...` and `?`, then `。`, `！` and `？` in Japanese
@@ -804,6 +804,38 @@ pub fn prepare_text_prompt(text: &str) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sentences_end_at_marks_in_the_text() {
+        let cases: &[(&str, &[&str])] = &[
+            ("One two. Three four! Five?", &["One two.", "Three four!", "Five?"]),
+            // Points inside a word or a number, and dotted abbreviations before lowercase.
+            ("See www.example.org. Pi is 3.14.", &["See www.example.org.", "Pi is 3.14."]),
+            ("Leave at 6 a.m., then rest.", &["Leave at 6 a.m., then rest."]),
+            ("At 6 a.m. tomorrow we go. Then home.", &["At 6 a.m. tomorrow we go.", "Then home."]),
+            (
+                "The U.S.A. had won. Visit the U.S.A. Next.",
+                &["The U.S.A. had won.", "Visit the U.S.A.", "Next."],
+            ),
+            ("Ask Dr. Miller. He knows.", &["Ask Dr. Miller.", "He knows."]),
+            ("Fruit, e.g. Apples, i.e. Pears.", &["Fruit, e.g. Apples, i.e. Pears."]),
+            ("E.g. apples work.", &["E.g. apples work."]),
+            (
+                "Pears, etc. are fruit. Pears, etc. Then go.",
+                &["Pears, etc. are fruit.", "Pears, etc.", "Then go."],
+            ),
+            ("one two. three four.", &["one two.", "three four."]),
+            ("Wait... What?! \"Stop.\" Go.", &["Wait...", "What?!", "\"Stop.\"", "Go."]),
+            // Marks that need no space after them, and spaced Japanese.
+            ("一二。三四。", &["一二。", "三四。"]),
+            ("一 二 。 三 四 。", &["一 二 。", "三 四 。"]),
+            ("नमस्ते। आप कैसे हैं?", &["नमस्ते।", "आप कैसे हैं?"]),
+            ("", &[]),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(sentences(text), *expected, "{text:?}");
+        }
+    }
 
     #[test]
     fn short_text_is_not_padded() {
