@@ -98,9 +98,6 @@ impl<Q: BackendQ> SourceEncoder<Q> {
 /// The flow LM's state after a voice prompt, which every session in that voice starts from.
 pub struct Voice<Q: BackendQ> {
     state: TTSState<Q>,
-    /// Positions the prompt fills: its frames, and the speaker sink's token if the checkpoint
-    /// has one.
-    len: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -167,28 +164,21 @@ impl<Q: BackendQ> SpeechToSpeech<Q> {
     /// Runs the voice prompt `voice`, a `[1, T, d_model]` embedding as
     /// [`crate::loader::load_voice_emb`] returns it.
     pub fn voice(&self, voice: &Tensor<f32, Q::B>) -> Result<Voice<Q>> {
-        let len = self.model.voice_prompt_len(voice.dim(1usize)?);
-        let mut state = self.model.init_flow_lm_state(1, len)?;
-        self.model.prompt_audio(&mut state, &voice.to::<Q::T>()?)?;
-        Ok(Voice { state, len })
+        Ok(Voice { state: self.model.voice_state(&voice.to::<Q::T>()?, None)? })
     }
 
     pub fn session(&self, voice: &Voice<Q>, opts: &SessionOptions) -> Result<Session<'_, Q>> {
         if opts.context < 3 {
             xn::bail!("a session needs a context of at least 3 frames, not {}", opts.context)
         }
-        let mut transformer_state = voice
-            .state
-            .flow_lm_state
-            .transformer_state
-            .with_seq_budget(voice.len + opts.context)?;
-        self.model.flow_lm.transformer.start_ring(&mut transformer_state)?;
-        let flow_lm_state = crate::flow_lm::FlowLMState::new(transformer_state, None);
+        let voice_len = voice.state.flow_lm_state.transformer_state.flow_position();
+        let mut flow = voice.state.fork_voice(voice_len + opts.context)?;
+        self.model.flow_lm.transformer.start_ring(&mut flow.flow_lm_state.transformer_state)?;
         let d_model = self.model.flow_lm.conditioner.output_dim;
         Ok(Session {
             s2s: self,
             encoder_state: self.source.init_state()?,
-            flow: TTSState { flow_lm_state },
+            flow,
             decoder_state: self.model.init_mimi_state(1)?,
             fade: FadeIn::new(self.model.sample_rate()),
             rng: NormalRng::new(opts.temperature, opts.seed)?,
@@ -197,7 +187,7 @@ impl<Q: BackendQ> SpeechToSpeech<Q> {
             pending: Vec::new(),
             steps: 0,
             in_view: 0,
-            voice_len: voice.len,
+            voice_len,
             context: opts.context,
             previous: None,
             last_condition: None,

@@ -424,7 +424,7 @@ impl<Q: BackendQ> SynthOf<Q> {
         let (base, cfg_base) =
             self.primed_state(settings.voice.as_deref(), seq_budget, settings.cfg_coef)?;
         Ok(SessionOf {
-            prompt_len: primed_len(&base),
+            prompt_len: base.flow_lm_state.transformer_state.flow_position(),
             in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             model: Arc::clone(&self.model),
             frame_rate: self.cfg.mimi.frame_rate,
@@ -511,7 +511,7 @@ impl<Q: BackendQ> SynthOf<Q> {
         let (prefix, null_prefix) = match cached {
             Some(hit) => hit,
             None => {
-                let fresh = self.prime(voice, cfg_coef.is_some(), frames)?;
+                let fresh = self.prime(voice, cfg_coef.is_some())?;
                 let out = (fresh.state.clone(), fresh.null_state.clone());
                 let mut primed =
                     self.primed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -520,9 +520,9 @@ impl<Q: BackendQ> SynthOf<Q> {
             }
         };
 
-        let state = grow(&prefix, seq_budget)?;
+        let state = prefix.fork_voice(seq_budget)?;
         let cfg_state = match (cfg_coef, null_prefix) {
-            (Some(coef), Some(null)) => Some((coef, grow(&null, seq_budget)?)),
+            (Some(coef), Some(null)) => Some((coef, null.fork_voice(seq_budget)?)),
             (None, _) => None,
             // A guidance-keyed entry always carries a null branch. Spelled out rather than
             // folded into a catch-all, which would silently generate without guidance.
@@ -555,49 +555,38 @@ impl<Q: BackendQ> SynthOf<Q> {
         Ok(state)
     }
 
-    /// Run the voice prompt, and with guidance on the null branch, into states just large
-    /// enough to hold them.
-    fn prime(&self, voice: &Voice<Q>, cfg_on: bool, frames: usize) -> Result<Primed<Q>> {
-        let conditions = voice.conditions.clone().or_else(|| self.conditions.clone());
-        let mut state = self.model.init_flow_lm_state(1, frames)?;
-        state.flow_lm_state.conditions = conditions.clone();
-        self.model.prompt_audio(&mut state, &voice.emb)?;
+    /// Reserve at least the standard prompt headroom for automatically sized sessions.
+    fn prompt_budget(&self, settings: &Defaults) -> Result<usize> {
+        let frames = match self.voice_for(settings.voice.as_deref())? {
+            Some((_, voice)) => voice.emb.dim(1usize)?,
+            None => 0,
+        };
+        Ok(self.model.voice_prompt_len(frames).max(plan::PROMPT_SEQ_HEADROOM))
+    }
 
+    fn prime(&self, voice: &Voice<Q>, cfg_on: bool) -> Result<Primed<Q>> {
+        let conditions = voice.conditions.clone().or_else(|| self.conditions.clone());
+        let state = self.model.voice_state(&voice.emb, conditions.clone())?;
         let null_state = if !cfg_on {
             None
+        } else if self.cfg.cfg_null_audio_empty {
+            let mut null = self.unprompted_state(self.model.voice_prompt_len(0).max(1))?;
+            null.flow_lm_state.conditions = conditions;
+            Some(null)
+        } else if let Some(emb) = &voice.null_emb {
+            Some(self.model.voice_state(emb, conditions)?)
+        } else if !self.cfg.voices.is_empty() {
+            return Err(Error::unsupported(
+                "this checkpoint has baked-in voices, which do not support CFG: \
+                 disable it (cfg_coef of 1.0 or unset)",
+            ));
         } else {
-            // Sized to what the null branch will consume, so the `emb`/`null_emb` length
-            // invariant stays local to registration rather than load-bearing here.
-            let null_frames = match voice.null_emb.as_ref() {
-                Some(null_emb) if !self.cfg.cfg_null_audio_empty => {
-                    self.model.voice_prompt_len(null_emb.dim(1usize)?)
-                }
-                _ => frames,
-            };
-            let mut null_state = self.model.init_flow_lm_state(1, null_frames)?;
-            null_state.flow_lm_state.conditions = conditions;
-            if self.cfg.cfg_null_audio_empty {
-                self.model.prompt_no_voice(&mut null_state)?;
-            } else {
-                match voice.null_emb.as_ref() {
-                    Some(null_emb) => self.model.prompt_audio(&mut null_state, null_emb)?,
-                    None if !self.cfg.voices.is_empty() => {
-                        return Err(Error::unsupported(
-                            "this checkpoint has baked-in voices, which do not support CFG: \
-                             disable it (cfg_coef of 1.0 or unset)",
-                        ));
-                    }
-                    None => {
-                        return Err(Error::unsupported(
-                            "this model conditions its CFG null branch on silence \
-                             (cfg_null_audio_empty=false), which needs the voice's source \
-                             audio. Register the voice with add_voice_from_pcm instead of a \
-                             precomputed embedding, or disable CFG.",
-                        ));
-                    }
-                }
-            }
-            Some(null_state)
+            return Err(Error::unsupported(
+                "this model conditions its CFG null branch on silence \
+                 (cfg_null_audio_empty=false), which needs the voice's source \
+                 audio. Register the voice with add_voice_from_pcm instead of a \
+                 precomputed embedding, or disable CFG.",
+            ));
         };
         Ok(Primed { state, null_state })
     }
@@ -801,11 +790,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     fn session_default(&self, opts: &SpeechOptions) -> Result<Session> {
         let settings = resolve(&self.defaults, opts)?;
         let tokens = settings.max_tokens_per_chunk.min(plan::MAX_FIT_TOKENS);
-        let prompt = match self.voice_for(settings.voice.as_deref())? {
-            Some((_, voice)) => voice.emb.dim(1usize)?,
-            None => 0,
-        };
-        let seq_budget = prompt.max(plan::PROMPT_SEQ_HEADROOM)
+        let seq_budget = self.prompt_budget(&settings)?
             + tokens
             + plan::frame_budget(tokens, self.cfg.mimi.frame_rate);
         Ok(Session(Box::new(self.session_at(&settings, seq_budget)?)))
@@ -832,16 +817,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
             settings.normalize,
             Some(plan::MAX_FIT_TOKENS),
         )?;
-        // A one-shot call is a session sized to this text and dropped afterwards,
-        // so there is one generation path rather than two. The voice prompt gets its
-        // real length, as the session's own check counts it, and never less than
-        // PROMPT_SEQ_HEADROOM: a reserve alone would leave a long prompt no room.
-        let prompt = match self.voice_for(settings.voice.as_deref())? {
-            Some((_, voice)) => voice.emb.dim(1usize)?,
-            None => 0,
-        };
-        let text = chunks.iter().map(|c| c.tokens.len() + c.frame_budget).max().unwrap_or(0);
-        let seq_budget = text + prompt.max(plan::PROMPT_SEQ_HEADROOM);
+        let seq_budget = self.prompt_budget(&settings)? + plan::chunk_budget(&chunks);
         self.session_at(&settings, seq_budget)?.stream_chunks(chunks, rng)
     }
 
@@ -873,13 +849,6 @@ fn record_step_graphs<Q: BackendQ>(synth: &SynthOf<Q>, extra: usize) -> Vec<Step
         }
     }
     steps
-}
-
-/// A fresh, independently-owned state at `seq_budget`, seeded with `prefix`'s filled positions.
-fn grow<Q: BackendQ>(prefix: &TTSState<Q>, seq_budget: usize) -> Result<TTSState<Q>> {
-    let transformer_state = prefix.flow_lm_state.transformer_state.with_seq_budget(seq_budget)?;
-    let conditions = prefix.flow_lm_state.conditions.clone();
-    Ok(TTSState { flow_lm_state: crate::flow_lm::FlowLMState::new(transformer_state, conditions) })
 }
 
 /// Split `text` into chunks and work out the budgets for each, cutting any chunk of more than
@@ -973,14 +942,7 @@ impl<Q: BackendQ> SessionOf<Q> {
         chunks: Vec<Chunk>,
         rng: Box<dyn crate::flow_lm::Rng + Send>,
     ) -> Result<SpeechStream> {
-        // `Chunk::seq_budget` reserves PROMPT_SEQ_HEADROOM for a voice prompt whose
-        // real length this session knows, so it over-states what is needed for
-        // a short prompt and under-states it for a long one.
-        let needed = chunks
-            .iter()
-            .map(|c| self.prompt_len + c.tokens.len() + c.frame_budget)
-            .max()
-            .unwrap_or(0);
+        let needed = self.prompt_len + plan::chunk_budget(&chunks);
         if needed > self.seq_budget {
             return Err(Error::SeqBudgetExceeded { needed, budget: self.seq_budget });
         }
@@ -1135,23 +1097,6 @@ impl<Q: BackendQ> SessionApi for SessionOf<Q> {
         let chunk = Chunk { text: String::new(), tokens, frames_after_eos, frame_budget };
         self.stream_chunks(vec![chunk], rng)
     }
-}
-
-/// Slots the primed state already occupies — the voice prompt's frames.
-///
-/// Read off the first flow-LM layer: every layer advances together, and a Mimi
-/// layer has no such position.
-fn primed_len<Q: BackendQ>(state: &TTSState<Q>) -> usize {
-    state
-        .flow_lm_state
-        .transformer_state
-        .layer_states
-        .iter()
-        .find_map(|layer| match layer {
-            crate::transformer::LayerAttentionState::FlowLm(mha) => Some(mha.current_end),
-            _ => None,
-        })
-        .unwrap_or(0)
 }
 
 /// Clears a session's in-flight flag when the generation that set it ends.

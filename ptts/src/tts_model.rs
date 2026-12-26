@@ -269,6 +269,15 @@ pub struct TTSState<Q: BackendQ> {
     pub flow_lm_state: FlowLMState<Q>,
 }
 
+impl<Q: BackendQ> TTSState<Q> {
+    /// Start a session from a voice prefix with independent writable KV storage.
+    pub(crate) fn fork_voice(&self, budget: usize) -> Result<Self> {
+        let flow = &self.flow_lm_state;
+        let cache = flow.transformer_state.with_seq_budget(budget)?;
+        Ok(Self { flow_lm_state: FlowLMState::new(cache, flow.conditions.clone()) })
+    }
+}
+
 impl<Q: BackendQ> TTSModel<Q> {
     pub fn load(
         vb: &Path<Q::B>,
@@ -410,65 +419,67 @@ impl<Q: BackendQ> TTSModel<Q> {
         Ok(TTSState { flow_lm_state: self.flow_lm.init_state(batch_size, sequence_length)? })
     }
 
+    fn text_prompt(&self, tokens: &[u32]) -> Result<Tensor<Q::T, Q::B>> {
+        let emb = self.flow_lm.conditioner.embed_tokens(tokens)?;
+        match &self.text_sink {
+            Some(sink) => Tensor::cat(&[sink.token(!tokens.is_empty()), &emb], 1),
+            None => Ok(emb),
+        }
+    }
+
     /// Run flow LM step with text tokens. Increments state.
     pub fn prompt_text(&self, state: &mut TTSState<Q>, text_tokens: &[u32]) -> Result<()> {
-        let text_embeddings = self.flow_lm.conditioner.embed_tokens(text_tokens)?;
-        let text_embeddings = match &self.text_sink {
-            Some(sink) => Tensor::cat(&[sink.token(!text_tokens.is_empty()), &text_embeddings], 1)?,
-            None => text_embeddings,
-        };
-        let dev = text_embeddings.device();
-        let empty_latents = Tensor::zeros((1, 0, self.flow_lm.ldim), dev)?;
-        self.run_backbone_and_increment(state, &text_embeddings, &empty_latents)?;
-        Ok(())
+        self.prefill(state, &self.text_prompt(text_tokens)?)
     }
 
     /// As [`Self::prompt_text`], folding the first frame's BOS position into the same batched
     /// prefill pass so the first [`Self::generate_step`] (`StepInput::Bos`) skips a full
     /// single-row pass over the transformer weights.
     pub fn prompt_text_and_bos(&self, state: &mut TTSState<Q>, text_tokens: &[u32]) -> Result<()> {
-        let text_embeddings = self.flow_lm.conditioner.embed_tokens(text_tokens)?;
-        let text_embeddings = match &self.text_sink {
-            Some(sink) => Tensor::cat(&[sink.token(!text_tokens.is_empty()), &text_embeddings], 1)?,
-            None => text_embeddings,
-        };
-        self.flow_lm.prompt_text_and_bos(&text_embeddings, &mut state.flow_lm_state)
+        self.flow_lm.prompt_text_and_bos(&self.text_prompt(text_tokens)?, &mut state.flow_lm_state)
     }
 
-    /// The CFG null branch's text: nothing with `cfg_null_text_empty`, as training's packed
-    /// prefix gives for a dropped transcript, else the text conditioner's learnt padding row.
-    pub fn prompt_text_null(&self, state: &mut TTSState<Q>) -> Result<()> {
+    /// A dropped transcript uses the sink, an empty prefix, or the learnt padding row.
+    fn null_text(&self) -> Result<Option<&Tensor<Q::T, Q::B>>> {
         if let Some(sink) = &self.text_sink {
-            let token = sink.token(false);
-            let empty_latents = Tensor::zeros((1, 0, self.flow_lm.ldim), token.device())?;
-            return self.run_backbone_and_increment(state, token, &empty_latents);
+            return Ok(Some(sink.token(false)));
         }
         if self.cfg_null_text_empty {
-            return Ok(());
+            return Ok(None);
         }
-        let empty_text = match self.flow_lm.conditioner.learnt_padding() {
+        match self.flow_lm.conditioner.learnt_padding() {
             None => xn::bail!("Model does not support null text prompt"),
-            Some(p) => p,
-        };
-        let dev = empty_text.device();
-        let empty_latents = Tensor::zeros((1, 0, self.flow_lm.ldim), dev)?;
-        self.run_backbone_and_increment(state, empty_text, &empty_latents)?;
+            Some(p) => Ok(Some(p)),
+        }
+    }
+
+    /// The CFG null branch's text, without BOS.
+    pub fn prompt_text_null(&self, state: &mut TTSState<Q>) -> Result<()> {
+        if let Some(text) = self.null_text()? {
+            self.prefill(state, text)?;
+        }
         Ok(())
     }
 
     /// As [`Self::prompt_text_null`], folding the first frame's BOS position into the prefill.
     pub fn prompt_text_null_and_bos(&self, state: &mut TTSState<Q>) -> Result<()> {
-        if let Some(sink) = &self.text_sink {
-            return self.flow_lm.prompt_text_and_bos(sink.token(false), &mut state.flow_lm_state);
-        }
-        if self.cfg_null_text_empty {
-            return self.flow_lm.prompt_text_and_bos(&self.empty_text()?, &mut state.flow_lm_state);
-        }
-        let empty_text = match self.flow_lm.conditioner.learnt_padding() {
-            None => xn::bail!("Model does not support null text prompt"),
-            Some(p) => p,
+        let text = match self.null_text()? {
+            Some(text) => text,
+            None => &self.empty_text()?,
         };
-        self.flow_lm.prompt_text_and_bos(empty_text, &mut state.flow_lm_state)
+        self.flow_lm.prompt_text_and_bos(text, &mut state.flow_lm_state)
+    }
+
+    /// Prime a single voice in a cache sized for exactly its filled positions.
+    pub fn voice_state(
+        &self,
+        emb: &Tensor<Q::T, Q::B>,
+        conditions: Option<Tensor<Q::T, Q::B>>,
+    ) -> Result<TTSState<Q>> {
+        let mut state = self.init_flow_lm_state(1, self.voice_prompt_len(emb.dim(1usize)?))?;
+        state.flow_lm_state.conditions = conditions;
+        self.prompt_audio(&mut state, emb)?;
+        Ok(state)
     }
 
     /// Positions [`Self::prompt_audio`] fills for a `frames`-long voice prompt.
@@ -490,8 +501,6 @@ impl<Q: BackendQ> TTSModel<Q> {
         state: &mut TTSState<Q>,
         audio_conditioning: &Tensor<Q::T, Q::B>,
     ) -> Result<()> {
-        let dev = audio_conditioning.device();
-        let empty_latents = Tensor::zeros((1, 0, self.flow_lm.ldim), dev)?;
         let text_embeddings = match &self.speaker_sink {
             Some(sink) => {
                 let present = audio_conditioning.dims3()?.1 > 0;
@@ -499,8 +508,7 @@ impl<Q: BackendQ> TTSModel<Q> {
             }
             None => Tensor::cat(&[&self.empty_text()?, audio_conditioning], 1)?,
         };
-        self.run_backbone_and_increment(state, &text_embeddings, &empty_latents)?;
-        Ok(())
+        self.prefill(state, &text_embeddings)
     }
 
     /// One autoregressive step, returning the latent and the *raw* eos logit.
@@ -596,21 +604,9 @@ impl<Q: BackendQ> TTSModel<Q> {
         self.mimi.init_state(batch_size, 0)
     }
 
-    fn run_backbone_and_increment(
-        &self,
-        state: &mut TTSState<Q>,
-        text_embeddings: &Tensor<Q::T, Q::B>,
-        backbone_input_latents: &Tensor<Q::T, Q::B>,
-    ) -> Result<()> {
+    fn prefill(&self, state: &mut TTSState<Q>, input: &Tensor<Q::T, Q::B>) -> Result<()> {
         state.flow_lm_state.pending_bos_out = None;
-        let input = if backbone_input_latents.dim(1usize)? == 0 {
-            text_embeddings.clone()
-        } else {
-            let lat = self.flow_lm.input_linear.forward(backbone_input_latents)?;
-            Tensor::cat(&[text_embeddings, &lat], 1)?
-        };
-        let _out =
-            self.flow_lm.transformer.forward(&input, &mut state.flow_lm_state.transformer_state)?;
+        self.flow_lm.transformer.forward(input, &mut state.flow_lm_state.transformer_state)?;
         Ok(())
     }
 

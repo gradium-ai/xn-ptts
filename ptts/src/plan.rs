@@ -53,6 +53,11 @@ pub fn seq_budget(num_tokens: usize, frame_budget: usize) -> usize {
     num_tokens + PROMPT_SEQ_HEADROOM + frame_budget
 }
 
+/// Text and audio slots after a known voice prefix. Chunks reuse the same storage.
+pub fn chunk_budget(chunks: &[Chunk]) -> usize {
+    chunks.iter().map(|c| c.tokens.len() + c.frame_budget).max().unwrap_or(0)
+}
+
 /// Tracks the tail of a generation: once the model reports EOS, a few more
 /// frames are still emitted so the codec can close out the utterance cleanly.
 ///
@@ -399,6 +404,9 @@ mod tests {
             chunks(&tok, "short one. and now a longer second sentence", Normalize::OFF, 4, 12.5)
                 .unwrap();
         assert_eq!(chunks.len(), 2);
+        let longer = &chunks[1];
+        assert_eq!(chunk_budget(&chunks), longer.tokens.len() + longer.frame_budget);
+        assert_eq!(chunk_budget(&[]), 0);
         for chunk in &chunks {
             let (prepared, frames_after_eos) = prepare_text_prompt(&chunk.text);
             assert_eq!(chunk.tokens, tok.encode(&prepared).unwrap());
