@@ -333,6 +333,8 @@ where
             "transcribe" | "audio-start" | "audio-chunk" | "audio-stop" => {
                 let Some(asr) = &server.asr else { continue };
                 if listening.is_none() || kind == "transcribe" {
+                    // Release the previous session's permit before waiting for a new one.
+                    drop(listening.take());
                     listening = Some(listen(asr).await?);
                 }
                 let Some(state) = &mut listening else { continue };
@@ -813,6 +815,20 @@ mod tests {
         }
         task.await.unwrap().unwrap();
         received
+    }
+
+    #[tokio::test]
+    async fn restarting_transcription_releases_the_previous_slot() {
+        // The server has one slot. A new request can replace an unfinished one.
+        let events = [
+            event("transcribe", json!({})),
+            event("transcribe", json!({})),
+            event("audio-stop", json!({})),
+        ];
+        let received = tokio::time::timeout(Duration::from_secs(5), transcribe(&events))
+            .await
+            .expect("the replacement waited for its own slot");
+        assert_eq!(received.last().unwrap().kind, "transcript");
     }
 
     #[tokio::test(flavor = "multi_thread")]
