@@ -118,7 +118,11 @@ export class GpuCodec {
       const T = 16 * C;
       const list = `codec${C}`;
       const addGemm = (M, o, params, bind) => {
-        const tile = pickTile(M, o.N, o.K, o.phases ?? 1);
+        const staged = pickTile(M, o.N, o.K, o.phases ?? 1);
+        // Keep the unrolled one-slab kernel. Switching the K=32 residual
+        // projection to the direct loop changes PCM bits on Apple WebGPU.
+        const direct = lm.o?.apple && !sg && staged === '32x32' && o.K !== 32;
+        const tile = direct ? 'direct' : staged;
         const grid = tiles(M, o.N, tile);
         if (o.phases > 1) grid.push(o.phases);
         b.add(list, g({ ...o, tile }), grid, { ...params, rowsPerFrame: M / C }, bind);

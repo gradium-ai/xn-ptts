@@ -32,12 +32,8 @@
 //               channels of 8 keys; the partials are merged in the out-projection's prologue.
 //               The prompt's attention works the same way; Mimi's, over 256-byte f32 keys,
 //               gives each key to 8 invocations instead (attentionBySlice).
-//   gemm        a 64 x 64 output tile per workgroup. Tiles of more than 32 rows stage A and W
-//               in 32-wide K slabs (64 x 32 floats each, the whole 16 KiB), each invocation
-//               computing 4 rows x 4 columns; tiles of up to 16 or 32 rows stage only A, in
-//               slabs of 256 or 128, and read W straight into registers, the invocations
-//               dividing K for each group of 2 or 4 columns and summing through workgroup
-//               memory; a GEMM of at most 4 columns gives each row to 4 invocations.
+//   gemm        tiled matrix products stage A and W in workgroup memory, or read packed
+//               rows directly into registers. The final convolution splits K four ways.
 
 /** Word indices of the state buffer `st` (engine.js describes each slot). */
 export const ST = { pos: 0, frame: 1, end: 2, stop: 3, seed: 4, scale: 5, after: 6, limit: 7, cpos: 8, rows: 9 };
@@ -1093,19 +1089,12 @@ fn main(${MAIN}) {
 const gemmCache = new Map();
 
 /**
- * Y = epilogue(act(A^ W^T + b)) for a 64 x 64 tile of outputs per workgroup (and phase z), A
- * rows read from float `ab` with stride `arow` (overlapping rows express convolutions), ELU'd
- * as they are read if `eluA`.
+ * Y = epilogue(act(A^ W^T + b)) for one output tile per workgroup (and phase z). A rows
+ * start at float ab with stride arow. Overlapping rows express convolutions.
  *
- * Tiles of 33 to 64 rows: K in slabs of 32, A (64 x 8 quads) and W (64 columns x 8 quads) staged
- * whole-vec4 by whole-vec4 and dequantized as they are; invocation (ty, tx) computes rows
- * ty + 16 i and columns 4 tx .. 4 tx + 3, as k-quads against the tiles. W rows are swizzled
- * (quad q of column c at q ^ ((c >> 2) & 7)) so that the 8 columns one load phase reads fall
- * in different banks. The next slab's loads are in flight while the current one is computed.
- *
- * Tiles of up to 16 (or 32) rows, the prompt's and the first chunks': only A is staged, 256 (or
- * 128) k at a time, so that W can be read straight from memory, many words in flight per
- * invocation (gemmNarrow). At most 4 columns (the final convolution): gemmThin.
+ * Staged tiles load 32 K values at a time, swizzling the weight rows to spread loads over
+ * banks. The next slab loads while the current one is computed. The direct tile reads
+ * packed weights without staging. At most 4 columns (the final convolution) use gemmThin.
  */
 export function gemm({ K, N, wmode = 'f16', dp4a = false, tile = 'auto', phases = 1, eluA = false, eluY = false, bias = false, act = 'none', res = 'none', rowsFromState = false, gate = false }) {
   if (wmode !== 'q8' && wmode !== 'f16' && wmode !== 'f16x4') throw new Error(`gemm: unknown weight format ${wmode}`);
@@ -1116,7 +1105,8 @@ export function gemm({ K, N, wmode = 'f16', dp4a = false, tile = 'auto', phases 
   if (!['none', 'gelu'].includes(act)) throw new Error(`gemm: unknown activation ${act}`);
   if (!['none', 'add', 'addy', 'ls'].includes(res)) throw new Error(`gemm: unknown residual ${res}`);
   const t = tile === 'auto' ? (N <= 4 ? 'thin' : N <= 32 ? '32x32' : '64x64') : tile;
-  if (!['thin', '64x64', '32x32', '32x16', '16x16'].includes(t)) throw new Error(`gemm: unknown tile ${t}`);
+  if (t === 'direct' && (wmode !== 'f16x4' || N % 4 !== 0)) throw new Error('direct GEMM needs packed four-column groups');
+  if (!['thin', 'direct', '64x64', '32x32', '32x16', '16x16'].includes(t)) throw new Error(`gemm: unknown tile ${t}`);
   const key = JSON.stringify([K, N, wmode, dp4a, t, phases, eluA, eluY, bias, act, res, rowsFromState, gate]);
   let code = gemmCache.get(key);
   if (code === undefined) {
@@ -1130,7 +1120,7 @@ export function gemm({ K, N, wmode = 'f16', dp4a = false, tile = 'auto', phases 
 export function gemmTileDims(tile) {
   if (tile === '16x16') return [16, 16];
   if (tile === '32x16') return [32, 16];
-  if (tile === '32x32') return [32, 32];
+  if (tile === '32x32' || tile === 'direct') return [32, 32];
   return [64, 64];
 }
 
@@ -1166,7 +1156,12 @@ fn ldS(n: u32, k: u32) -> f32 {
 
   const TILES = { '64x64': [64, 64, 256], '32x32': [32, 32, 128], '32x16': [32, 16, 128], '16x16': [16, 16, 64] };
   let smLen, wgSize, bodyFn, mainCall, bm;
-  if (tile === 'thin') {
+  if (tile === 'direct') {
+    const cols = N === 16 ? 4 : 8;
+    smLen = 0; wgSize = 8 * cols; bm = 32;
+    bodyFn = gemmDirect(cols);
+    mainCall = 'direct(lid, m0, 32u * wg.x, wg.z, M);';
+  } else if (tile === 'thin') {
     smLen = 256; wgSize = 256; bm = 64;
     bodyFn = gemmThin(o);
     mainCall = 'thin(lid, m0, wg.z, M);';
@@ -1183,7 +1178,7 @@ ${act === 'gelu' ? GELU : ''}
 ${eluA || eluY ? ELU : ''}
 ${loads}
 ${gemmPut(o, vecY)}
-var<workgroup> sm: array<vec4<f32>, ${smLen}>;
+${smLen ? `var<workgroup> sm: array<vec4<f32>, ${smLen}>;` : ''}
 ${bodyFn}
 @compute @workgroup_size(${wgSize})
 fn main(${MAIN}) {
@@ -1252,6 +1247,39 @@ function gemmThin({ N, q8 }) {
 }`;
 }
 
+// Both paths accumulate the same four products in the same order.
+const accumulateQuad = (i) => `  c${i} = fma(vec4<f32>(a${i}.x), t0, fma(vec4<f32>(a${i}.y), t1, fma(vec4<f32>(a${i}.z), t2, fma(vec4<f32>(a${i}.w), t3, c${i}))));`;
+
+/**
+ * Packed Mimi matrices on Apple GPUs. Each invocation owns four rows by four
+ * columns. Read eight K values at a time directly into registers, reusing the
+ * four weight words for all four rows without staging or workgroup barriers.
+ */
+function gemmDirect(cols) {
+  const rows = [0, 1, 2, 3];
+  const quad = (offset, unpack) => [
+    '{',
+    ...rows.map(j => `  let t${j} = ${unpack}(w${j});`),
+    ...rows.flatMap(i => [
+      `  let a${i} = ldA(m + ${8 * i}u, k + ${offset}u, M);`,
+      accumulateQuad(i),
+    ]),
+    '}',
+  ].join('\n    ');
+  return `fn direct(lid: u32, m0: u32, n0: u32, ph: u32, M: u32) {
+  let m = m0 + lid / ${cols}u;
+  let n = n0 + 4u * (lid % ${cols}u);
+  if (m >= M || n >= N) { return; }
+  ${rows.map(i => `var c${i} = vec4<f32>(0.0);`).join('\n  ')}
+  for (var k = 0u; k < K; k += 8u) {
+    ${rows.map(j => `let w${j} = ldW(n + ${j}u, k, ph);`).join('\n    ')}
+    ${quad(0, 'hlo')}
+    ${quad(4, 'hhi')}
+  }
+  ${rows.map(i => `if (m + ${8 * i}u < M) { put(m + ${8 * i}u, ph, n, c${i}); }`).join('\n  ')}
+}`;
+}
+
 /**
  * Staged BM x BN GEMM tile (32 k per slab, `wg` invocations): A and W both staged in `sm`.
  * Covers 64x64 (wg=256), 32x32 (wg=128), 32x16 (wg=128), and 16x16 (wg=64) with one generator.
@@ -1285,7 +1313,7 @@ function gemmTiled(bm, bn, wg, { K, q8, packed }) {
     ...I4.map((k) => packed ? `  let t${k} = w${k};` : `  let t${k} = vec4<f32>(w0.${XYZW[k]}, w1.${XYZW[k]}, w2.${XYZW[k]}, w3.${XYZW[k]});`),
     ...Cs.flatMap((i) => [
       `  let a${i} = sm[ab + ${8 * tRows * i + q}u];`,
-      `  c${i} = fma(vec4<f32>(a${i}.x), t0, fma(vec4<f32>(a${i}.y), t1, fma(vec4<f32>(a${i}.z), t2, fma(vec4<f32>(a${i}.w), t3, c${i}))));`,
+      accumulateQuad(i),
     ]),
     '}',
   ];
