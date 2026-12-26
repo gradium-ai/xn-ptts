@@ -9,6 +9,27 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+/// How long a client may stop reading before its response is ended and its slot freed.
+pub const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Bound the wait for room in a streaming response so a stalled reader cannot keep a slot.
+pub async fn send_within<T>(
+    tx: &tokio::sync::mpsc::Sender<T>,
+    item: T,
+    timeout: std::time::Duration,
+) -> bool {
+    match tokio::time::timeout(timeout, tx.send(item)).await {
+        Ok(sent) => sent.is_ok(),
+        Err(_) => {
+            tracing::warn!(
+                "client stopped reading for {}s; ending the response",
+                timeout.as_secs()
+            );
+            false
+        }
+    }
+}
+
 /// The models this server serves: its text-to-speech checkpoint with the languages its config
 /// declares, and its speech-to-text export with the language it was made for.
 pub async fn models(State((tts, asr)): State<(Option<TtsApp>, Option<AsrApp>)>) -> Response {

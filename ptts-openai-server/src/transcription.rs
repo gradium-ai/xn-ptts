@@ -8,7 +8,7 @@
 //! `transcript.text.delta` as each word comes and `transcript.text.done` at the end, as OpenAI
 //! streams its own models' transcripts.
 
-use crate::api::{busy, error, json, not_served};
+use crate::api::{SEND_TIMEOUT, busy, error, json, not_served, send_within};
 use crate::asr_model::AsrApp;
 use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, State};
@@ -113,6 +113,10 @@ async fn read(mut multipart: Multipart, languages: &[String]) -> Result<Upload, 
 
 pub async fn transcriptions(State(app): State<Option<AsrApp>>, multipart: Multipart) -> Response {
     let Some(app) = app else { return not_served("speech-to-text", "--asr-model") };
+    transcribe(app, multipart, SEND_TIMEOUT).await
+}
+
+async fn transcribe(app: AsrApp, multipart: Multipart, timeout: std::time::Duration) -> Response {
     let upload = match read(multipart, &app.languages()).await {
         Ok(upload) => upload,
         Err((param, message)) => return error(StatusCode::BAD_REQUEST, param, message),
@@ -178,14 +182,15 @@ pub async fn transcriptions(State(app): State<Option<AsrApp>>, multipart: Multip
                 let delta = if text.is_empty() { word.clone() } else { format!(" {word}") };
                 text.push_str(&delta);
                 let event = serde_json::json!({ "type": "transcript.text.delta", "delta": delta });
-                if out.send(Ok(sse(&event))).await.is_err() {
+                if !send_within(&out, Ok(sse(&event)), timeout).await {
+                    // Dropping rx unblocks the worker even if its word queue is full.
                     return;
                 }
             }
             match done.await {
                 Ok(Ok(_)) => {
                     let event = serde_json::json!({ "type": "transcript.text.done", "text": text });
-                    let _ = out.send(Ok(sse(&event))).await;
+                    send_within(&out, Ok(sse(&event)), timeout).await;
                 }
                 Ok(Err(e)) => tracing::warn!(error = %e, "transcription failed after it started"),
                 Err(e) => tracing::warn!(error = %e, "transcription task failed"),
