@@ -164,13 +164,17 @@ impl Transcriber {
         if info.frame_size == 0 {
             xn::bail!("a model's frame size must be positive")
         }
-        let rate = options.sample_rate.unwrap_or(info.sample_rate);
-        if rate == 0 {
-            xn::bail!("a session's sample rate must be positive")
-        }
+        let model_rate = info.sample_rate;
+        let rate = options.input_rate(model_rate)?;
         let mut session = Session {
             sample_rate: rate,
-            resample: Resample::new(rate, info.sample_rate)?,
+            #[cfg(feature = "audio")]
+            resampler: if rate == model_rate {
+                None
+            } else {
+                // Use 10 ms chunks to keep the delay small on a live stream.
+                Some(Box::new(ptts::audio::Resampler::new(rate, model_rate, rate.div_ceil(100))?))
+            },
             inactivity: vec![],
             model: self.model.clone(),
             stream: self.model.stream()?,
@@ -188,13 +192,7 @@ impl Transcriber {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load<Q: BackendQ>(checkpoint: &Checkpoint, device: Q::B) -> Result<Arc<dyn Model>>
-where
-    Graphon<Q>: Send + Sync,
-    Graphlet<Q>: Send + Sync,
-    crate::Stream<Q, Q>: Send,
-    crate::graphlet::Stream<Q, Q>: Send,
-{
+fn load<Q: BackendQ>(checkpoint: &Checkpoint, device: Q::B) -> Result<Arc<dyn Model>> {
     let pieces = Pieces::load(&checkpoint.tokenizer)?;
     Ok(match checkpoint.arch {
         Arch::Graphon => graphon(Graphon::<Q>::load(checkpoint, device)?, pieces),
@@ -202,13 +200,9 @@ where
     })
 }
 
-fn load_in_memory<Q: BackendQ<B = xn::CpuDevice>>(files: InMemory) -> Result<Arc<dyn Model>>
-where
-    Graphon<Q>: Send + Sync,
-    Graphlet<Q>: Send + Sync,
-    crate::Stream<Q, Q>: Send,
-    crate::graphlet::Stream<Q, Q>: Send,
-{
+fn load_in_memory<Q: BackendQ<B = xn::CpuDevice, LinearQ: Send + Sync>>(
+    files: InMemory,
+) -> Result<Arc<dyn Model>> {
     let InMemory { config, tokenizer, weights, encoder } = files;
     let pieces = Pieces::from_bytes(&tokenizer)?;
     Ok(match Arch::from_config(&config)? {
@@ -276,7 +270,7 @@ struct Loaded<F> {
 impl<F, S> Model for Loaded<F>
 where
     F: Fn() -> Result<S> + Send + Sync,
-    S: SpeechStream + Send + 'static,
+    Steps<S>: ModelStream + 'static,
 {
     fn info(&self) -> &ModelInfo {
         &self.info
@@ -291,19 +285,27 @@ where
     }
 }
 
-/// A [`SpeechStream`] read a step at a time.
+/// The session has already assembled an exact frame.
 struct Steps<S>(S);
 
-impl<S: SpeechStream + Send> ModelStream for Steps<S> {
+impl<Q: BackendQ> ModelStream for Steps<crate::Stream<Q, Q>>
+where
+    Self: Send,
+{
     fn push(&mut self, frame: &[f32]) -> Result<Vec<StepOut>> {
+        let token = self.0.step(frame)?;
+        Ok(vec![StepOut { token, inactivity: self.0.inactivity().to_vec() }])
+    }
+}
+
+impl<Q: BackendQ> ModelStream for Steps<crate::graphlet::Stream<Q, Q>>
+where
+    Self: Send,
+{
+    fn push(&mut self, frame: &[f32]) -> Result<Vec<StepOut>> {
+        // Graphlet needs lookahead and has no voice activity heads.
         let tokens = self.0.push(frame)?;
-        // The heads' output is the last step's, so it belongs to the last token.
-        let last = tokens.len().saturating_sub(1);
-        let steps = tokens.into_iter().enumerate().map(|(i, token)| StepOut {
-            token,
-            inactivity: if i == last { self.0.inactivity().to_vec() } else { vec![] },
-        });
-        Ok(steps.collect())
+        Ok(tokens.into_iter().map(|token| StepOut { token, inactivity: vec![] }).collect())
     }
 }
 
@@ -325,6 +327,21 @@ impl Default for SessionOptions {
     }
 }
 
+impl SessionOptions {
+    fn input_rate(&self, model_rate: usize) -> Result<usize> {
+        let rate = self.sample_rate.unwrap_or(model_rate);
+        if rate == 0 {
+            xn::bail!("a session's sample rate must be positive")
+        }
+        if !cfg!(feature = "audio") && rate != model_rate {
+            xn::bail!(
+                "audio at {rate} Hz for a model that reads {model_rate} Hz: resampling needs the `audio` feature"
+            )
+        }
+        Ok(rate)
+    }
+}
+
 /// What a session reports, in the order it happens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -340,7 +357,8 @@ pub enum Event {
 /// One stream of audio, at [`Session::sample_rate`].
 pub struct Session {
     sample_rate: usize,
-    resample: Resample,
+    #[cfg(feature = "audio")]
+    resampler: Option<Box<ptts::audio::Resampler>>,
     /// The last step's voice activity, as `(window_s, probability)`.
     inactivity: Vec<(f32, f32)>,
     model: Arc<dyn Model>,
@@ -376,31 +394,29 @@ impl Session {
     /// Feed the caller's audio, at [`Session::sample_rate`], in pieces of any length; `emit`
     /// gets what the steps it completes give.
     pub fn push(&mut self, pcm: &[f32], emit: &mut dyn FnMut(Event)) -> Result<()> {
-        match self.resample.push(pcm)? {
-            Some(pcm) => self.feed(&pcm, false, emit),
-            None => self.feed(pcm, false, emit),
+        #[cfg(feature = "audio")]
+        if let Some(resampler) = &mut self.resampler {
+            let samples = resampler.push(pcm)?;
+            return self.feed(&samples, false, emit);
         }
+        self.feed(pcm, false, emit)
     }
 
     /// Bring out every word of the audio pushed so far: complete its last step and run the
     /// flush's silence, then close the word in progress. The session carries on after it.
     pub fn flush(&mut self, emit: &mut dyn FnMut(Event)) -> Result<()> {
-        // What the resampler still holds of the caller's audio comes first.
-        let rest = self.resample.flush()?;
-        self.feed(&rest, false, emit)?;
+        #[cfg(feature = "audio")]
+        if let Some(resampler) = &mut self.resampler {
+            let rest = resampler.flush()?;
+            self.feed(&rest, false, emit)?;
+        }
         let frame = self.info().frame_size as u64;
         let end = self.timeline.pushed + self.flush_steps * frame;
         let silence = vec![0f32; frame as usize];
         let mut fed = 0;
         while self.steps * frame < end {
-            // The flush's silence, then to the end of its last frame, then a frame at a time,
-            // until a model that reads past a step's frame has run them all.
-            let pushed = self.timeline.pushed;
-            let len = if pushed < end {
-                ((end - pushed) as usize).min(frame as usize)
-            } else {
-                frame as usize - self.frame.len()
-            };
+            // Complete the pending frame, then feed whole frames until lookahead is satisfied.
+            let len = frame as usize - self.frame.len();
             self.feed(&silence[..len], true, emit)?;
             fed += 1;
             if fed >= self.flush_steps + 64 {
@@ -419,13 +435,25 @@ impl Session {
     }
 
     /// Run `pcm` through the model, the session's own silence when `blank`.
-    fn feed(&mut self, pcm: &[f32], blank: bool, emit: &mut dyn FnMut(Event)) -> Result<()> {
+    fn feed(&mut self, mut pcm: &[f32], blank: bool, emit: &mut dyn FnMut(Event)) -> Result<()> {
         let frame = self.info().frame_size;
         self.timeline.push(pcm.len() as u64, blank);
-        self.frame.extend_from_slice(pcm);
-        while self.frame.len() >= frame {
-            let samples: Vec<f32> = self.frame.drain(..frame).collect();
-            for step in self.stream.push(&samples)? {
+        while !pcm.is_empty() {
+            let (part, rest) = pcm.split_at((frame - self.frame.len()).min(pcm.len()));
+            pcm = rest;
+            // Borrow whole frames. Only samples split across pushes need buffering.
+            let samples = if part.len() == frame {
+                part
+            } else {
+                self.frame.extend_from_slice(part);
+                if self.frame.len() < frame {
+                    break;
+                }
+                &self.frame
+            };
+            let steps = self.stream.push(samples);
+            self.frame.clear();
+            for step in steps? {
                 self.step(step, emit)?;
             }
         }
@@ -472,51 +500,6 @@ impl Session {
         let info = self.info();
         let at = step.saturating_sub(info.delay_steps) * info.frame_size as u64;
         self.timeline.seconds(at, info.sample_rate)
-    }
-}
-
-/// The caller's audio on its way to the model's rate.
-#[derive(Default)]
-struct Resample {
-    /// `None` when it comes at the model's rate.
-    #[cfg(feature = "audio")]
-    resampler: Option<Box<ptts::audio::Resampler>>,
-}
-
-impl Resample {
-    fn new(from: usize, to: usize) -> Result<Self> {
-        if from == to {
-            return Ok(Self::default());
-        }
-        #[cfg(feature = "audio")]
-        {
-            // In 10 ms chunks: the delay a live stream gets, at little cost.
-            let resampler = ptts::audio::Resampler::new(from, to, from.div_ceil(100))?;
-            Ok(Self { resampler: Some(Box::new(resampler)) })
-        }
-        #[cfg(not(feature = "audio"))]
-        xn::bail!(
-            "audio at {from} Hz for a model that reads {to} Hz: resampling needs the `audio` feature"
-        )
-    }
-
-    /// The resampled audio, or `None` when `pcm` needs none.
-    fn push(&mut self, pcm: &[f32]) -> Result<Option<Vec<f32>>> {
-        #[cfg(feature = "audio")]
-        if let Some(resampler) = &mut self.resampler {
-            return Ok(Some(resampler.push(pcm)?));
-        }
-        let _ = pcm;
-        Ok(None)
-    }
-
-    /// The rest of the audio pushed so far, after which it starts afresh.
-    fn flush(&mut self) -> Result<Vec<f32>> {
-        #[cfg(feature = "audio")]
-        if let Some(resampler) = &mut self.resampler {
-            return resampler.flush();
-        }
-        Ok(vec![])
     }
 }
 
@@ -580,9 +563,10 @@ mod tests {
     #[cfg(not(feature = "audio"))]
     #[test]
     fn another_rate_needs_the_audio_feature() {
-        let error = Resample::new(16000, 24000).err().unwrap().to_string();
+        let opts = SessionOptions { sample_rate: Some(16000), ..Default::default() };
+        let error = opts.input_rate(24000).unwrap_err().to_string();
         assert!(error.contains("`audio` feature"), "{error}");
-        assert!(Resample::new(24000, 24000).is_ok());
+        assert_eq!(opts.input_rate(16000).unwrap(), 16000);
     }
 
     #[test]
