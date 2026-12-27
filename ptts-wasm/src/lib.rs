@@ -50,19 +50,6 @@ use xn::{Backend, BackendQ, CPU, CpuDevice, Result, Tensor, TypedTensor, Unquant
 /// an utterance starts from.
 type RawState<B> = StreamingTransformerState<f32, B>;
 
-/// Slots a voice state already occupies: the voice prompt's frames. Every flow-LM layer
-/// advances together, so the first one says it for all of them.
-fn raw_len<B: Backend>(state: &RawState<B>) -> usize {
-    state
-        .layer_states
-        .iter()
-        .find_map(|layer| match layer {
-            LayerAttentionState::FlowLm(mha) => Some(mha.current_end),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
 /// Quantization variants exposed to JS.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Quant {
@@ -205,10 +192,7 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
             self.model.speaker_proj(),
             self.model.device(),
         )?;
-        let frames = emb.dim(1usize)?;
-        let mut state = self.model.init_flow_lm_state(1, frames)?;
-        self.model.prompt_audio(&mut state, &emb)?;
-        Ok(state.flow_lm_state.transformer_state)
+        Ok(self.model.voice_state(&emb, None)?.flow_lm_state.transformer_state)
     }
 
     /// The state before any text with no voice prompt: empty, but for the voice sink's dropped
@@ -250,12 +234,7 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
         };
         let chunks = plan_chunks(tokenizer, text, normalize, cfg)?;
 
-        // The KV budget has to hold the voice prompt plus the longest chunk's text and audio.
-        // This is `plan::seq_budget` with the voice's real length in place of its
-        // `PROMPT_SEQ_HEADROOM` guess, the same bound `ptts::synth` checks a session against.
-        let voice_len = raw_len(voice);
-        let seq_budget =
-            chunks.iter().map(|c| voice_len + c.tokens.len() + c.frame_budget).max().unwrap_or(0);
+        let seq_budget = voice.flow_position() + plan::chunk_budget(&chunks);
         let base = voice.with_seq_budget(seq_budget)?;
 
         let num_chunks = chunks.len();
@@ -769,7 +748,7 @@ impl Preparer {
                 v.push(&js_sys::Float32Array::from(m.v_cache.flatten_all()?.to_vec()?.as_slice()));
             }
             set("kind", "kv".into())?;
-            set("frames", (raw_len(&state) as f64).into())?;
+            set("frames", (state.flow_position() as f64).into())?;
             set("k", k.into())?;
             set("v", v.into())?;
         } else {
