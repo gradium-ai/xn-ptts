@@ -744,6 +744,7 @@ fn sentences(text: &str) -> Vec<&str> {
                         !(goes_on && next.starts_with(char::is_lowercase))
                             && !NEVER_ENDS.iter().any(|a| a.eq_ignore_ascii_case(word))
                     })
+                    || (rest.starts_with(char::is_uppercase) && glued(&text[start..i], rest))
             }
             _ => false,
         };
@@ -760,6 +761,35 @@ fn sentences(text: &str) -> Vec<&str> {
         out.push(last);
     }
     out
+}
+
+/// Whether a mark with no space after it still ends a sentence, as in "calm things...Raindrops on
+/// roses": `before` and `after` are the text on either side of it. It does between two plain words
+/// standing alone, the second capitalized. Not in "U.S.A", "3.14" or "www.Example.com". Only
+/// called when `after` starts with an uppercase letter, which ends any run of marks, so each run
+/// is looked at once.
+fn glued(before: &str, after: &str) -> bool {
+    // Characters that join a word to the next, as in a domain, a path or an email.
+    let joins = |c: char| c.is_alphanumeric() || ".@/_-:".contains(c);
+    // Two letters or more, all lowercase but the first.
+    let plain_word = |word: &str| {
+        let mut chars = word.chars();
+        chars.next().is_some_and(char::is_alphabetic)
+            && chars.clone().next().is_some()
+            && chars.all(char::is_lowercase)
+    };
+    let before = before.trim_end_matches(['.', '!', '?']);
+    let lower = before.trim_end_matches(char::is_lowercase);
+    let start = lower.strip_suffix(char::is_uppercase).unwrap_or(lower).len();
+    let letters = after.len() - after.trim_start_matches(char::is_alphabetic).len();
+    let (word, rest) = after.split_at(letters);
+    let rest_joins = rest.starts_with(|c: char| ".@/_-:".contains(c))
+        && rest[1..].starts_with(char::is_alphanumeric);
+    plain_word(&before[start..])
+        && !before[..start].ends_with(joins)
+        && plain_word(word)
+        && !rest.starts_with(char::is_numeric)
+        && !rest_joins
 }
 
 /// The marks a sentence ends with: `.`, `!`, `...` and `?`, then `。`, `！` and `？` in Japanese
@@ -832,6 +862,17 @@ mod tests {
                 &["Pears, etc. are fruit.", "Pears, etc.", "Then go."],
             ),
             ("one two. three four.", &["one two.", "three four."]),
+            // No space after the mark: a sentence ends only between two plain words.
+            ("Calm things...Raindrops on roses.", &["Calm things...", "Raindrops on roses."]),
+            ("Stop!Now go.", &["Stop!", "Now go."]),
+            (
+                "The U.S.A won. Visit www.Example.com now.",
+                &["The U.S.A won.", "Visit www.Example.com now."],
+            ),
+            (
+                "Pi is 3.14.Then x.Y and file.Exe.gz stay.",
+                &["Pi is 3.14.Then x.Y and file.Exe.gz stay."],
+            ),
             ("Wait... What?! \"Stop.\" Go.", &["Wait...", "What?!", "\"Stop.\"", "Go."]),
             // Marks that need no space after them, and spaced Japanese.
             ("一二。三四。", &["一二。", "三四。"]),
