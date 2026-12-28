@@ -286,7 +286,7 @@ impl Tts {
         cfg_coef: Option<f32>,
     ) -> PyResult<Bound<'py, PyArray1<f32>>> {
         let opts = self.opts(voice, temperature, seed, cfg_coef);
-        let stream = self.start(py, text, &opts)?;
+        let stream = self.start(py, text, &opts, true)?;
         let pcm = drain(py, stream)?;
         Ok(PyArray1::from_vec(py, pcm))
     }
@@ -306,7 +306,7 @@ impl Tts {
         cfg_coef: Option<f32>,
     ) -> PyResult<f64> {
         let opts = self.opts(voice, temperature, seed, cfg_coef);
-        let stream = self.start(py, text, &opts)?;
+        let stream = self.start(py, text, &opts, true)?;
         let sample_rate = stream.sample_rate();
         let pcm = drain(py, stream)?;
         let seconds = pcm.len() as f64 / sample_rate as f64;
@@ -330,7 +330,7 @@ impl Tts {
         cfg_coef: Option<f32>,
     ) -> PyResult<AudioStream> {
         let opts = self.opts(voice, temperature, seed, cfg_coef);
-        let stream = self.start(py, text, &opts)?;
+        let stream = self.start(py, text, &opts, false)?;
         Ok(AudioStream { inner: Mutex::new(Some(stream)) })
     }
 
@@ -433,8 +433,15 @@ impl Tts {
 
     /// Start a generation with the lock taken *inside* `py.detach`. Holding it
     /// across a GIL reacquisition — which `drain` does per chunk — deadlocks
-    /// against any other Python thread calling in.
-    fn start(&self, py: Python<'_>, text: &str, opts: &SpeechOptions) -> PyResult<SpeechStream> {
+    /// against any other Python thread calling in. `whole` is for callers that keep all the
+    /// audio: see [`ptts::synth::SynthApi::stream_whole`].
+    fn start(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        opts: &SpeechOptions,
+        whole: bool,
+    ) -> PyResult<SpeechStream> {
         let inner = Arc::clone(&self.inner);
         let catalog = self.catalog.clone();
         let mut opts = opts.clone();
@@ -443,7 +450,8 @@ impl Tts {
             if let Some(name) = opts.voice.take() {
                 opts.voice = Some(known_voice(catalog.as_deref(), &mut synth, &name)?);
             }
-            synth.stream_with(text, &opts).py()
+            if whole { synth.stream_whole(text, &opts) } else { synth.stream_with(text, &opts) }
+                .py()
         })
     }
 }
