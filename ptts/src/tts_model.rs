@@ -672,7 +672,7 @@ pub const MAX_TOKENS_PER_CHUNK: usize = 50;
 /// Split text into sentence-aligned chunks that fit within a token budget.
 ///
 /// This mirrors the Python `split_into_best_sentences` function: it prepares the text, cuts it
-/// into sentences ([`sentences`]), then greedily groups them into chunks of at most
+/// into sentences (see `sentences`), then greedily groups them into chunks of at most
 /// `max_tokens` tokens each. A sentence longer than that stays one chunk.
 pub fn split_into_best_sentences(
     tokenizer: &dyn crate::Tokenizer,
