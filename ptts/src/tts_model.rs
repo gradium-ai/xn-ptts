@@ -671,9 +671,10 @@ pub const MAX_TOKENS_PER_CHUNK: usize = 50;
 
 /// Split text into sentence-aligned chunks that fit within a token budget.
 ///
-/// This mirrors the Python `split_into_best_sentences` function: it prepares the text, cuts it
-/// into sentences (see `sentences`), then greedily groups them into chunks of at most
-/// `max_tokens` tokens each. A sentence longer than that stays one chunk.
+/// Prepares the text, cuts it into sentences (see `sentences`), then greedily groups them into
+/// chunks of at most `max_tokens` tokens each, counted per sentence. A sentence longer than that
+/// stays one chunk. Each chunk is a slice of the prepared text, so its sentences keep the
+/// spacing they had there, none in unspaced Chinese or Japanese.
 pub fn split_into_best_sentences(
     tokenizer: &dyn crate::Tokenizer,
     text: &str,
@@ -681,23 +682,25 @@ pub fn split_into_best_sentences(
 ) -> Result<Vec<String>> {
     let max_tokens = max_tokens.unwrap_or(MAX_TOKENS_PER_CHUNK);
     let (prepared, _) = prepare_text_prompt(text);
-    let mut chunks: Vec<String> = Vec::new();
+    // Each chunk as its start and end in `prepared`.
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
     let mut current_tokens = 0;
     for sentence in sentences(&prepared) {
         let nb_tokens = tokenizer.encode(sentence)?.len();
+        let start = sentence.as_ptr() as usize - prepared.as_ptr() as usize;
+        let end = start + sentence.len();
         match chunks.last_mut() {
             Some(chunk) if current_tokens + nb_tokens <= max_tokens => {
-                chunk.push(' ');
-                chunk.push_str(sentence);
+                chunk.1 = end;
                 current_tokens += nb_tokens;
             }
             _ => {
-                chunks.push(sentence.to_string());
+                chunks.push((start, end));
                 current_tokens = nb_tokens;
             }
         }
     }
-    Ok(chunks)
+    Ok(chunks.into_iter().map(|(start, end)| prepared[start..end].to_string()).collect())
 }
 
 /// Abbreviations whose point never ends a sentence: titles before a name ("Dr. Miller"), and
@@ -725,15 +728,22 @@ fn sentences(text: &str) -> Vec<&str> {
         let cut = match c {
             '。' | '！' | '？' => true,
             '.' | '!' | '?' | '।' | '؟' => {
-                let next = rest.trim_start();
-                let word = text[start..mark_end].split_whitespace().next_back().unwrap_or("");
-                // "a.m.", "U.S.A." and "etc." can end a sentence, but go on into a lowercase word.
-                let goes_on =
-                    word.trim_end_matches('.').contains('.') || word.eq_ignore_ascii_case("etc.");
+                // The word is only looked at when a space follows: looking at it after every mark
+                // would take quadratic time on a long run of marks ("....", "1.2.3.4").
                 rest.is_empty()
-                    || (rest.starts_with(char::is_whitespace)
-                        && !(goes_on && next.starts_with(char::is_lowercase))
-                        && !NEVER_ENDS.iter().any(|a| a.eq_ignore_ascii_case(word)))
+                    || (rest.starts_with(char::is_whitespace) && {
+                        let next = rest.trim_start();
+                        let word = text[start..mark_end].split_whitespace().next_back();
+                        // "(Dr. Miller)": what opens the word is not part of it.
+                        let word =
+                            word.unwrap_or("").trim_start_matches(|c: char| !c.is_alphanumeric());
+                        // "a.m.", "U.S.A." and "etc." can end a sentence, but go on into a
+                        // lowercase word.
+                        let goes_on = word.trim_end_matches('.').contains('.')
+                            || word.eq_ignore_ascii_case("etc.");
+                        !(goes_on && next.starts_with(char::is_lowercase))
+                            && !NEVER_ENDS.iter().any(|a| a.eq_ignore_ascii_case(word))
+                    })
             }
             _ => false,
         };
@@ -814,6 +824,7 @@ mod tests {
                 &["The U.S.A. had won.", "Visit the U.S.A.", "Next."],
             ),
             ("Ask Dr. Miller. He knows.", &["Ask Dr. Miller.", "He knows."]),
+            ("(Dr. Miller) agrees. Fine.", &["(Dr. Miller) agrees.", "Fine."]),
             ("Fruit, e.g. Apples, i.e. Pears.", &["Fruit, e.g. Apples, i.e. Pears."]),
             ("E.g. apples work.", &["E.g. apples work."]),
             (
@@ -831,6 +842,34 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(sentences(text), *expected, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_long_run_of_marks_is_cut_in_linear_time() {
+        let text = ".".repeat(200_000);
+        let start = std::time::Instant::now();
+        assert_eq!(sentences(&text), [text.as_str()]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn grouped_sentences_keep_their_spacing() {
+        /// One token per character.
+        struct Chars;
+        impl crate::Tokenizer for Chars {
+            fn encode(&self, text: &str) -> xn::Result<Vec<u32>> {
+                Ok(text.chars().map(|c| c as u32).collect())
+            }
+            fn decode(&self, tokens: &[u32]) -> xn::Result<String> {
+                Ok(tokens.iter().filter_map(|&t| char::from_u32(t)).collect())
+            }
+        }
+        let chunks = split_into_best_sentences(&Chars, "一二。三四。", Some(50)).unwrap();
+        assert_eq!(chunks, ["一二。三四。"]);
+        let chunks = split_into_best_sentences(&Chars, "One two. Three four.", Some(50)).unwrap();
+        assert_eq!(chunks, ["One two. Three four."]);
+        let chunks = split_into_best_sentences(&Chars, "One two. Three four.", Some(10)).unwrap();
+        assert_eq!(chunks, ["One two.", "Three four."]);
     }
 
     #[test]
