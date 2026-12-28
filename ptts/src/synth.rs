@@ -773,7 +773,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
 
     fn say_with(&self, text: &str, opts: &SpeechOptions) -> Result<Vec<f32>> {
         let mut pcm = Vec::new();
-        for chunk in self.stream_with(text, opts)? {
+        for chunk in self.stream_whole(text, opts)? {
             pcm.extend_from_slice(&chunk?);
         }
         Ok(pcm)
@@ -799,7 +799,13 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     fn stream_with(&self, text: &str, opts: &SpeechOptions) -> Result<SpeechStream> {
         let settings = resolve(&self.defaults, opts)?;
         let rng = Box::new(NormalRng::new(settings.temperature, settings.seed)?);
-        self.stream_with_rng(text, opts, rng)
+        self.generate(text, opts, rng, false)
+    }
+
+    fn stream_whole(&self, text: &str, opts: &SpeechOptions) -> Result<SpeechStream> {
+        let settings = resolve(&self.defaults, opts)?;
+        let rng = Box::new(NormalRng::new(settings.temperature, settings.seed)?);
+        self.generate(text, opts, rng, true)
     }
 
     fn stream_with_rng(
@@ -807,6 +813,23 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         text: &str,
         opts: &SpeechOptions,
         rng: Box<dyn crate::flow_lm::Rng + Send>,
+    ) -> Result<SpeechStream> {
+        self.generate(text, opts, rng, false)
+    }
+
+    fn quant(&self) -> Quant {
+        self.quant
+    }
+}
+
+impl<Q: BackendQ> SynthOf<Q> {
+    /// Plan `text` and start generating it. `full_batches` is [`Decoder::full_batches`].
+    fn generate(
+        &self,
+        text: &str,
+        opts: &SpeechOptions,
+        rng: Box<dyn crate::flow_lm::Rng + Send>,
+        full_batches: bool,
     ) -> Result<SpeechStream> {
         let settings = resolve(&self.defaults, opts)?;
         let chunks = plan_chunks(
@@ -818,11 +841,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
             Some(plan::MAX_FIT_TOKENS),
         )?;
         let seq_budget = self.prompt_budget(&settings)? + plan::chunk_budget(&chunks);
-        self.session_at(&settings, seq_budget)?.stream_chunks(chunks, rng)
-    }
-
-    fn quant(&self) -> Quant {
-        self.quant
+        self.session_at(&settings, seq_budget)?.stream_chunks(chunks, rng, full_batches)
     }
 }
 
@@ -910,10 +929,12 @@ struct SessionOf<Q: BackendQ> {
 
 impl<Q: BackendQ> SessionOf<Q> {
     /// As [`Self::stream`], with an explicit noise source.
+    /// `full_batches` is [`Decoder::full_batches`].
     fn stream_with_rng(
         &self,
         text: &str,
         rng: Box<dyn crate::flow_lm::Rng + Send>,
+        full_batches: bool,
     ) -> Result<SpeechStream> {
         // The budget is fixed, so a sentence too long for it is cut rather than refused, and
         // never left longer than the model speaks well.
@@ -930,7 +951,7 @@ impl<Q: BackendQ> SessionOf<Q> {
             self.normalize,
             fit_to,
         )?;
-        self.stream_chunks(chunks, rng)
+        self.stream_chunks(chunks, rng, full_batches)
     }
 
     /// Start the two worker threads for an already-planned set of chunks.
@@ -941,6 +962,7 @@ impl<Q: BackendQ> SessionOf<Q> {
         &self,
         chunks: Vec<Chunk>,
         rng: Box<dyn crate::flow_lm::Rng + Send>,
+        full_batches: bool,
     ) -> Result<SpeechStream> {
         let needed = self.prompt_len + plan::chunk_budget(&chunks);
         if needed > self.seq_budget {
@@ -979,6 +1001,7 @@ impl<Q: BackendQ> SessionOf<Q> {
             skip: post.latency(),
             post,
             tx: pcm_tx.clone(),
+            full_batches,
         };
 
         let workers = if self.inline_decode {
@@ -1055,26 +1078,22 @@ impl<Q: BackendQ> SessionApi for SessionOf<Q> {
     }
 
     fn say(&self, text: &str) -> Result<Vec<f32>> {
-        let mut pcm = Vec::new();
-        for chunk in self.stream(text)? {
-            pcm.extend_from_slice(&chunk?);
-        }
-        Ok(pcm)
+        self.say_seeded(text, self.seed)
     }
 
     fn stream(&self, text: &str) -> Result<SpeechStream> {
-        let rng = Box::new(NormalRng::new(self.temperature, self.seed)?);
-        self.stream_with_rng(text, rng)
+        self.stream_seeded(text, self.seed)
     }
 
     fn stream_seeded(&self, text: &str, seed: u64) -> Result<SpeechStream> {
         let rng = Box::new(NormalRng::new(self.temperature, seed)?);
-        self.stream_with_rng(text, rng)
+        self.stream_with_rng(text, rng, false)
     }
 
     fn say_seeded(&self, text: &str, seed: u64) -> Result<Vec<f32>> {
+        let rng = Box::new(NormalRng::new(self.temperature, seed)?);
         let mut pcm = Vec::new();
-        for chunk in self.stream_seeded(text, seed)? {
+        for chunk in self.stream_with_rng(text, rng, true)? {
             pcm.extend_from_slice(&chunk?);
         }
         Ok(pcm)
@@ -1095,7 +1114,7 @@ impl<Q: BackendQ> SessionApi for SessionOf<Q> {
         }
         let frame_budget = plan::frame_budget(tokens.len(), self.frame_rate);
         let chunk = Chunk { text: String::new(), tokens, frames_after_eos, frame_budget };
-        self.stream_chunks(vec![chunk], rng)
+        self.stream_chunks(vec![chunk], rng, false)
     }
 }
 
@@ -1116,6 +1135,10 @@ impl Drop for InFlight {
 const PCM_QUEUE: usize = 4;
 const LATENT_QUEUE: usize = 16;
 const DECODE_BATCH: usize = LATENT_QUEUE;
+/// The batch [`Decoder::full_batches`] waits for. Small, since each chunk's last batch is
+/// decoded after the flow-LM is done: with 16, `say` took 13% longer on the CPU; with 4,
+/// no longer than with batches of whatever is queued.
+const FIXED_BATCH: usize = 4;
 
 /// Codec state and fade restart at chunk boundaries. The post-processing chain spans
 /// the whole stream: skip its priming zeros once and drain its delayed samples once.
@@ -1126,6 +1149,11 @@ struct Decoder<B: Backend> {
     post: Chain,
     skip: usize,
     tx: std::sync::mpsc::SyncSender<Result<Vec<f32>>>,
+    /// After the first frame, wait for batches of [`FIXED_BATCH`] instead of taking what is
+    /// queued. How many frames are queued depends on thread timing, and Mimi's output moves
+    /// slightly with the batch size, so only fixed batches give the same samples on every run.
+    /// For callers that keep the whole waveform, since it holds audio back.
+    full_batches: bool,
 }
 
 impl<B: Backend> Decoder<B> {
@@ -1168,12 +1196,16 @@ impl<B: Backend> Decoder<B> {
                 self.restart();
                 continue;
             };
-            // Batch only latents already waiting from this chunk. Never delay a frame
-            // to fill a batch, especially the first one.
+            // A batch never runs past the chunk. The first frame is always decoded alone: the
+            // flow-LM waits for it. Otherwise, streaming takes only latents already waiting, so
+            // no frame waits for a batch to fill.
             let mut batch = vec![model.mimi_latent(first)?];
             let mut reset_after = false;
-            while batch.len() < DECODE_BATCH {
-                let Ok(frame) = rx.try_recv() else { break };
+            let wait = self.full_batches && first_tx.is_none();
+            let size = if wait { FIXED_BATCH } else { DECODE_BATCH };
+            while batch.len() < size {
+                let next = if wait { rx.recv().ok() } else { rx.try_recv().ok() };
+                let Some(frame) = next else { break };
                 let Frame::Latent(latent) = frame else {
                     reset_after = true;
                     break;
@@ -2092,7 +2124,8 @@ pub trait SynthApi: sealed::Sealed + Send + Sync {
     fn set_conditions(&mut self, conditions: HashMap<String, String>) -> Result<()>;
 
     /// Synthesize `text` and return the whole waveform, as mono `f32` at
-    /// [`Self::sample_rate`].
+    /// [`Self::sample_rate`]. On one machine and build, the same seed gives the same samples
+    /// on every run, as with [`Self::stream_whole`].
     fn say(&self, text: &str) -> Result<Vec<f32>>;
 
     /// Synthesize `text` with per-request overrides.
@@ -2150,6 +2183,13 @@ pub trait SynthApi: sealed::Sealed + Send + Sync {
     /// as audio is consumed. Dropping the returned [`SpeechStream`] stops and joins both.
     fn stream_with(&self, text: &str, opts: &SpeechOptions) -> Result<SpeechStream>;
 
+    /// As [`Self::stream_with`], for a caller that keeps the whole waveform rather than
+    /// playing it as it comes. The decoder waits for fixed batches of frames, so on one machine
+    /// and build the same seed gives the same samples on every run, but audio can come a few
+    /// frames later. [`Self::stream_with`]'s samples move slightly with
+    /// thread timing.
+    fn stream_whole(&self, text: &str, opts: &SpeechOptions) -> Result<SpeechStream>;
+
     /// As [`Self::stream_with`], but with an explicit noise source.
     ///
     /// The solver's only source of randomness is this trait, so replaying a
@@ -2183,7 +2223,8 @@ pub trait SessionApi: sealed::Sealed + Send + Sync {
     /// through [`Normalize::apply`] first, before [`crate::tts_model::prepare_text_prompt`].
     fn normalization(&self) -> Normalize;
 
-    /// Synthesize `text`, returning the whole waveform.
+    /// Synthesize `text`, returning the whole waveform. On one machine and build, the same seed
+    /// gives the same samples on every run, as with [`SynthApi::stream_whole`].
     fn say(&self, text: &str) -> Result<Vec<f32>>;
 
     /// Synthesize `text`, yielding PCM as the decoder produces it.
