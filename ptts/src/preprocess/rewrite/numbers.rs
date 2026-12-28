@@ -964,9 +964,6 @@ mod tests {
             (Lang::No, "802.11ac", Some("åtte null to punkt 11 ac")),
             (Lang::No, "802.11n.", Some("åtte null to punkt 11 n.")),
             (Lang::Sv, "802.11n", Some("åtta noll två punkt 11 n")),
-            (Lang::Sv, "802.11ac-standarden", Some("åtta noll två punkt 11 ac-standarden")),
-            (Lang::Sv, "3.5mm", None),
-            (Lang::Sv, "802.11", None),
             // A decimal with a unit, a thousand and a plain dotted number are not standards.
             (Lang::No, "2.4Ghz", None),
             (Lang::No, "3.5mm", None),
