@@ -58,8 +58,8 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
             _ => {}
         }
     }
-    if lang == Lang::No
-        && let Some(read) = standard(body)
+    if matches!(lang, Lang::No | Lang::Sv)
+        && let Some(read) = standard(body, lang)
     {
         return Some(format!("{read}{end}"));
     }
@@ -76,12 +76,12 @@ pub(super) fn numbers(word: &str, lang: Lang) -> Option<String> {
     }
 }
 
-/// A Norwegian standard's number, "802.11n" or "802.11ac-standarden": the first part digit by
-/// digit, then "punkt" and the rest as written, "åtte null to punkt 11 n". Norwegian writes its
-/// decimals with a comma, so a point between digits with letters after them is a name, which the
-/// model otherwise loses its way in. Not a unit after them: "100.5km" is a decimal written the
-/// English way.
-fn standard(body: &str) -> Option<String> {
+/// A Norwegian or Swedish standard's number, "802.11n" or "802.11ac-standarden": the first part
+/// digit by digit, then "punkt" and the rest as written, "åtte null to punkt 11 n" ("åtta noll två
+/// punkt 11 n" in Swedish). Both write their decimals with a comma, so a point between digits
+/// with letters after them is a name, which the model otherwise loses its way in. Not a unit
+/// after them: "100.5km" is a decimal written the English way.
+fn standard(body: &str, lang: Lang) -> Option<String> {
     const UNITS: &[&str] = &[
         "m", "km", "cm", "mm", "g", "kg", "mg", "l", "ml", "dl", "cl", "s", "ms", "h", "t", "w",
         "kw", "kb", "mb", "gb", "tb", "hz",
@@ -102,7 +102,7 @@ fn standard(body: &str) -> Option<String> {
         && (1..=2).contains(&letters.len())
         && letters.bytes().all(|b| b.is_ascii_lowercase())
         && !UNITS.contains(&letters);
-    fits.then(|| format!("{} punkt {second} {letters}{tail}", spell(first, Lang::No)))
+    fits.then(|| format!("{} punkt {second} {letters}{tail}", spell(first, lang)))
 }
 
 /// The languages whose readings follow the serving stack's, quirks included.
@@ -963,6 +963,10 @@ mod tests {
             (Lang::No, "802.11n-standarden", Some("åtte null to punkt 11 n-standarden")),
             (Lang::No, "802.11ac", Some("åtte null to punkt 11 ac")),
             (Lang::No, "802.11n.", Some("åtte null to punkt 11 n.")),
+            (Lang::Sv, "802.11n", Some("åtta noll två punkt 11 n")),
+            (Lang::Sv, "802.11ac-standarden", Some("åtta noll två punkt 11 ac-standarden")),
+            (Lang::Sv, "3.5mm", None),
+            (Lang::Sv, "802.11", None),
             // A decimal with a unit, a thousand and a plain dotted number are not standards.
             (Lang::No, "2.4Ghz", None),
             (Lang::No, "3.5mm", None),
