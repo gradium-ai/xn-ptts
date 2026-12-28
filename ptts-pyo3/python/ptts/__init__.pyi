@@ -117,10 +117,7 @@ class TTS:
         seed: int | None = None,
         cfg_coef: float | None = None,
     ) -> NDArray[np.float32]:
-        """Synthesize `text` and return the waveform as a 1-D float32 array.
-
-        On one machine and build, the same seed gives the same samples on every run.
-        """
+        """Synthesize `text` and return the waveform as a 1-D float32 array."""
 
     def save(
         self,
