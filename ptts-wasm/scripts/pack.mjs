@@ -32,6 +32,14 @@ if (!version) {
 }
 
 const manifest = JSON.parse(readFileSync(join(js, 'package.json'), 'utf8'));
+const webgpuDir = join(out, 'wasm-webgpu');
+if (!existsSync(join(webgpuDir, 'phonon_tts_bg.wasm'))) {
+  // Bundlers resolve the worker's import even when running only the CPU path.
+  mkdirSync(webgpuDir, { recursive: true });
+  writeFileSync(join(webgpuDir, 'phonon_tts.js'), "export default function init() { throw new Error('Graphon WebGPU requires a local WebGPU build'); }\n");
+  delete manifest.exports['./wasm-webgpu/phonon_tts_bg.wasm'];
+  manifest.files = manifest.files.filter((file) => !file.startsWith('wasm-webgpu/') || file.endsWith('/phonon_tts.js'));
+}
 // `version` right after `name`, where npm and every reader expects it.
 const { name, ...rest } = manifest;
 writeFileSync(join(out, 'package.json'), JSON.stringify({ name, version, ...rest }, null, 2) + '\n');
@@ -66,9 +74,6 @@ if (!existsSync(join(out, 'THIRD_PARTY_LICENSES.md'))) {
 // place, it would publish a package with no wasm in it.
 rmSync(join(out, 'wasm', '.gitignore'), { force: true });
 rmSync(join(out, 'wasm-webgpu', '.gitignore'), { force: true });
-if (!existsSync(join(out, 'wasm-webgpu', 'phonon_tts_bg.wasm'))) {
-  console.warn('no wasm-webgpu build: GraphonSTT runs on the CPU only');
-}
 
 // The threaded build, when there is one. `make profiling` builds without it, and the worker
 // then runs single threaded.

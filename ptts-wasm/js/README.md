@@ -161,7 +161,7 @@ Words come `stt.delay` seconds behind the audio, and the last ones of a turn at 
 
 `quant: 'q8'`, the default, reads `model.q8.gguf` or quantizes float weights at load. The weights load into the worker's wasm memory, which never shrinks: the peak of loading, about twice the model's size, stays reserved until `dispose()`.
 
-`device: 'webgpu'` runs a Graphon on the GPU, and `load` rejects if it cannot start. `device: 'auto'` does so when the browser has a hardware WebGPU adapter, and uses the CPU otherwise. `stt.device` and `stt.deviceReason` say what you got and why. A Graphlet runs on the CPU only. `q8` on the GPU needs the `.q8.gguf` files; `f32` works too. The engine is a wasm module of its own (`wasm-webgpu/`), downloaded only when it is used. Its speed has not been measured on real GPUs yet, so compare it with the CPU on your devices. After an error from the GPU, or a lost device, every call fails: load the model again.
+Graphon WebGPU is available in local builds made with `make build GRAPHON_WEBGPU=1`. In that build, `device: 'webgpu'` runs Graphon on the GPU, and `load` rejects if it cannot start. `device: 'auto'` does so when the browser has a hardware WebGPU adapter, and uses the CPU otherwise. `stt.device` and `stt.deviceReason` report the selection. Graphlet runs on the CPU only. On the GPU, `q8` needs the `.q8.gguf` files, and `f32` works too. The separate `wasm-webgpu/` module loads on demand. After a GPU error or device loss, reload the model.
 
 ## How it runs
 

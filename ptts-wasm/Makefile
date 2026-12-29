@@ -40,20 +40,26 @@ WEBGPU_WASM_PACK = RUSTFLAGS='$(SIMD_RUSTFLAGS)' CARGO_TARGET_DIR=../target/wasm
 	wasm-pack build --target web --no-pack --out-dir pkg/wasm-webgpu --out-name phonon_tts --release \
 	-- --features webgpu
 
-# The licence notices of every crate compiled into the modules, which the package ships beside
-# them: these features cover every build's.
-LICENSES = cargo about generate --locked --fail --features threads,webgpu \
+# Graphon WebGPU is available for local builds. The standard npm build omits its module.
+GRAPHON_WEBGPU ?= 0
+LICENSE_FEATURES = threads
+ifeq ($(GRAPHON_WEBGPU),1)
+LICENSE_FEATURES = threads,webgpu
+endif
+LICENSES = cargo about generate --locked --fail --features $(LICENSE_FEATURES) \
 	-c about.toml about.hbs -o pkg/THIRD_PARTY_LICENSES.md
 
 # The `phonon-tts` npm package, ready to publish from pkg/: both CPU builds, each with and without
-# Relaxed SIMD, the WebGPU one for Graphon, the JS around them and the third-party licence notices.
+# Relaxed SIMD, the JS around them and the third-party licence notices.
 build: check-wasm-opt check-threads-toolchain check-cargo-about
 	rm -rf pkg
 	wasm-pack build $(WASM_PACK_ARGS) --release
 	$(THREADS_WASM_PACK)
 	$(SIMD_WASM_PACK)
 	$(THREADS_SIMD_WASM_PACK)
+ifeq ($(GRAPHON_WEBGPU),1)
 	$(WEBGPU_WASM_PACK)
+endif
 	$(LICENSES)
 	node scripts/pack.mjs pkg
 

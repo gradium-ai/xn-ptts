@@ -51,6 +51,7 @@ Needs [wasm-pack](https://github.com/drager/wasm-pack) 0.12 or later, for `--no-
 ```bash
 make threads-toolchain                   # once: the pinned nightly, with rust-src
 make build                               # the npm package, in pkg/: every build and Phonon's WebGPU engine
+make build GRAPHON_WEBGPU=1               # also build the local Graphon WebGPU module
 make test                                # the wrapper's tests: no browser, no model
 make serve                               # build, then serve the demo from site/ on http://localhost:8080
 ```
