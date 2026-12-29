@@ -93,7 +93,7 @@ def small_export(out: Path):
         "text_emb.weight": rng.standard_normal((CARD + 1, rank)), "text_emb.low_rank.weight": rand(dim, rank),
         "self_wav.output_proj.weight": rand(dim, g["latent_dim"]),
         "self_wav.output_norm.weight": norm(dim) * 3, "self_wav.output_norm.bias": rand(dim) * 0.1,
-        "initial_audio_embedding": rand(dim), "condition_sum": rand(dim),
+        "initial_audio_embedding": rand(dim, gain=10), "condition_sum": rand(dim),
         "out_norm.alpha": norm((1, 1, dim)), "text_linear.weight": rand(CARD, dim),
     }
     dec["text_linear.weight"][PADDING] *= 5  # some padding, to end words
