@@ -164,16 +164,16 @@ jobs:
             cargo check -p ptts --no-default-features --features "$features" --all-targets
             echo "::endgroup::"
           done
-      - name: Install glslc
+      - name: Install glslc and a software Vulkan driver
         # `xn`'s build script compiles the Vulkan compute shaders with `glslc`, so the `vulkan`
-        # feature cannot even be type-checked without it.
+        # feature cannot even be type-checked without it. Mesa's lavapipe runs them on the CPU.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends glslc
+          sudo apt-get install -y --no-install-recommends glslc mesa-vulkan-drivers
           glslc --version
 
-      # The GPU backends cannot run here, but they can be type-checked, and they break more
-      # often than the CPU path because nothing exercises them locally either. `cuda` is the one
+      # The GPU backends can at least be type-checked here, and they break more often than the
+      # CPU path because nothing exercises them locally either. `cuda` is the one
       # left out: `cudarc`'s build script needs `nvcc`, which no free runner has.
       - name: GPU backends still compile
         shell: bash
@@ -184,6 +184,8 @@ jobs:
             cargo check -p ptts --features "$features"
             echo "::endgroup::"
           done
+      - name: Graphon on Vulkan matches the CPU
+        run: cargo test -p graphon --features vulkan --test gpu_matches_cpu
 
   docs:
     name: Docs

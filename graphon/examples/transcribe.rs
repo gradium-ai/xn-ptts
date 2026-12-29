@@ -30,7 +30,7 @@ struct Args {
     #[arg(long, default_value = "f32")]
     quant: String,
 
-    /// cpu, or cuda (with the `cuda` feature; Graphon only).
+    /// cpu, or for Graphon cuda or vulkan (each with the feature of its name).
     #[arg(long, default_value = "cpu")]
     device: String,
 
@@ -139,13 +139,18 @@ fn main() -> Result<()> {
     match (args.device.as_str(), args.quant.as_str()) {
         ("cpu", "f32") => transcribe::<xn::Unquantized<f32, xn::CpuDevice>>(&args, c, xn::CPU),
         ("cpu", "q8_0" | "q8") => transcribe::<xn::quantized::Q80F32>(&args, c, xn::CPU),
+        (device, "f32") if device != "cpu" && c.arch == Arch::Graphlet => {
+            anyhow::bail!("--device {device}: Graphlet runs on the CPU only")
+        }
         #[cfg(feature = "cuda")]
         ("cuda", "f32") => {
-            if checkpoint.arch == Arch::Graphlet {
-                anyhow::bail!("--device cuda: Graphlet runs on the CPU only");
-            }
             let device = xn::cuda_backend::Device::new(0)?;
-            transcribe::<xn::Unquantized<f32, xn::cuda_backend::Device>>(&args, c, device)
+            transcribe::<xn::Unquantized<f32, _>>(&args, c, device)
+        }
+        #[cfg(feature = "vulkan")]
+        ("vulkan", "f32") => {
+            let device = xn::vulkan_backend::Device::new(0)?;
+            transcribe::<xn::Unquantized<f32, _>>(&args, c, device)
         }
         (device, quant) => anyhow::bail!("unsupported --device {device} with --quant {quant}"),
     }

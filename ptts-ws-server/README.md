@@ -43,7 +43,7 @@ A setup can also name the language of its text with `json_config`, a string hold
 
 ## Speech to text: `/speech/asr`
 
-The model is a Graphon or Graphlet export (`config.json`, the weights and `tokenizer.json`, see `graphon/README.md`). Graphon runs on CUDA with f32 weights in a `cuda` build (`--device auto` or `cuda`), and on the CPU otherwise, as Graphlet always does. On the CPU, `--asr-quant q8_0` runs it with q8_0 weights, faster than the default `f32`: from the export's q8_0 GGUF files when it has them, quantized at load otherwise. A single stream runs faster on a few threads than on all of them: set `RAYON_NUM_THREADS` to the number of performance cores or fewer.
+The model is a Graphon or Graphlet export (`config.json`, the weights and `tokenizer.json`, see `graphon/README.md`). Graphon runs on CUDA with f32 weights in a `cuda` build (`--device auto` or `cuda`), on Vulkan with `--asr-device vulkan` in a build with that feature, and on the CPU otherwise, as Graphlet always does. Without `--asr-device`, recognition uses the CPU when `--device` is Metal or Vulkan, and follows `--device` otherwise. A GPU selected for recognition requires Graphon with f32 weights. On the CPU, `--asr-quant q8_0` runs it with q8_0 weights, faster than the default `f32`: from the export's q8_0 GGUF files when it has them, quantized at load otherwise. A single stream runs faster on a few threads than on all of them: set `RAYON_NUM_THREADS` to the number of performance cores or fewer.
 
 With the Pipecat Gradium plugin:
 

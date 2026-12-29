@@ -41,13 +41,15 @@ def test_a_model_has_to_be_named():
         ptts.STT()
 
 
-def test_cuda_is_refused_before_anything_is_downloaded():
-    if "cuda" in ptts.available_devices():
+@pytest.mark.parametrize("name", ["CUDA", "Vulkan"])
+def test_a_gpu_is_refused_before_anything_is_downloaded(name):
+    device = name.lower()
+    if device in ptts.available_devices():
         with pytest.raises(NotImplementedError, match="f32"):
-            ptts.STT("hf://owner/name", device="cuda", quant="q8_0")
+            ptts.STT("hf://owner/name", device=device, quant="q8_0")
     else:
-        with pytest.raises(NotImplementedError, match="CUDA"):
-            ptts.STT("hf://owner/name", device="cuda")
+        with pytest.raises(NotImplementedError, match=name):
+            ptts.STT("hf://owner/name", device=device)
 
 
 # --- needs an export -------------------------------------------------------------------------
