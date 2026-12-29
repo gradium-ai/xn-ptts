@@ -197,25 +197,23 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
         Ok(StreamingMHAState { k_cache, v_cache, current_end: 0, ring: None })
     }
 
-    #[tracing::instrument(name = "attn", skip_all)]
-    pub(crate) fn forward(
+    #[allow(clippy::type_complexity)]
+    fn append_kv(
         &self,
         query: &Tensor<Q::T, Q::B>,
         rope: &RotaryEmbedding<Q::T, Q::B>,
         state: &mut StreamingMHAState<Q::T, Q::B>,
-        mask: Option<&Tensor<Q::T, Q::B>>,
         step: Option<&DeviceStep<Q::T, Q::B>>,
-    ) -> Result<Tensor<Q::T, Q::B>> {
+    ) -> Result<(Tensor<Q::T, Q::B>, TensorView<Q::T, Q::B>, TensorView<Q::T, Q::B>)> {
         use xn::ModuleT;
         let (b, t, _) = query.dims3()?;
         let (h, kvh) = (self.num_heads, self.num_kv_heads);
         let d = self.attn_dim / h;
         let projected = self.in_proj.forward(query)?;
-        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
         // Fast fused path for standard MHA (no GQA, no CUDA-graph scatter, no ring buffer):
         // splits packed QKV, applies interleaved RoPE to Q and K, and writes K/V directly
         // into the cache in one pass.
-        let (q, k, v) = if kvh == h
+        if kvh == h
             && step.is_none()
             && state.ring.is_none()
             && let Some(q) = projected.qkv_rope_cache(
@@ -227,12 +225,13 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
                 d,
                 state.current_end,
                 false,
-            )? {
+            )?
+        {
             state.current_end += t;
             let new_end = state.current_end;
             let keys = state.k_cache.narrow(1, 0..new_end)?;
             let values = state.v_cache.narrow(1, 0..new_end)?;
-            (q, keys, values)
+            Ok((q, keys, values))
         } else {
             // Split into q, k, v by narrowing on the last dimension
             let (ad, kd) = (self.attn_dim, kvh * d);
@@ -260,14 +259,29 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
                 let kv = state.k_cache.dim(1usize)?;
                 let keys = state.k_cache.narrow(1, 0..kv)?;
                 let values = state.v_cache.narrow(1, 0..kv)?;
-                let x = q.sdpa_decode(&keys, &values, Some(&step.mask), inv_sqrt_d)?;
-                return self.out_proj.forward(&x);
+                return Ok((q, keys, values));
             }
 
             let (k, v) = state.complete_kv(&k, &v)?;
-            (q, k, v)
-        };
+            Ok((q, k, v))
+        }
+    }
 
+    #[tracing::instrument(name = "attn", skip_all)]
+    pub(crate) fn forward(
+        &self,
+        query: &Tensor<Q::T, Q::B>,
+        rope: &RotaryEmbedding<Q::T, Q::B>,
+        state: &mut StreamingMHAState<Q::T, Q::B>,
+        mask: Option<&Tensor<Q::T, Q::B>>,
+        step: Option<&DeviceStep<Q::T, Q::B>>,
+    ) -> Result<Tensor<Q::T, Q::B>> {
+        use xn::ModuleT;
+        let (b, t, _) = query.dims3()?;
+        let (q, k, v) = self.append_kv(query, rope, state, step)?;
+        let d = self.attn_dim / self.num_heads;
+        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+        let mask = step.map(|s| &s.mask).or(mask);
         let x = if t == 1 {
             q.sdpa_decode(&k, &v, mask, inv_sqrt_d)?
         } else {
@@ -1004,6 +1018,26 @@ impl<Q: BackendQ> StreamingTransformer<Q> {
         x: &Tensor<Q::T, Q::B>,
         state: &mut StreamingTransformerState<Q::T, Q::B>,
     ) -> Result<Tensor<Q::T, Q::B>> {
+        self.run(x, state, false)
+    }
+
+    /// Only the KV entries survive a standalone voice or text prompt. The last layer's
+    /// attention output and feed-forward block cannot affect them.
+    pub(crate) fn prefill(
+        &self,
+        x: &Tensor<Q::T, Q::B>,
+        state: &mut StreamingTransformerState<Q::T, Q::B>,
+    ) -> Result<()> {
+        self.run(x, state, true)?;
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        x: &Tensor<Q::T, Q::B>,
+        state: &mut StreamingTransformerState<Q::T, Q::B>,
+        cache_only: bool,
+    ) -> Result<Tensor<Q::T, Q::B>> {
         let mut x = x.clone();
         let (_, seq_len, _) = x.dims3()?;
         // At single-token decode every cached key is visible, so the causal mask is identically
@@ -1066,7 +1100,16 @@ impl<Q: BackendQ> StreamingTransformer<Q> {
             })
             .unwrap_or(0);
         let rope = RotaryEmbedding::from_inv_freq(&self.inv_freq, offset, seq_len, x.device())?;
-        for (layer, layer_state) in self.layers.iter().zip(state.layer_states.iter_mut()) {
+        for (i, (layer, layer_state)) in self.layers.iter().zip(&mut state.layer_states).enumerate()
+        {
+            if cache_only
+                && i + 1 == self.layers.len()
+                && let (AttentionKind::FlowLm(attn), LayerAttentionState::FlowLm(cache)) =
+                    (&layer.self_attn, &mut *layer_state)
+            {
+                attn.append_kv(&layer.norm1.forward(&x)?, &rope, cache, None)?;
+                break;
+            }
             x = layer.forward(&x, &rope, layer_state, mask.as_ref(), None)?;
         }
         Ok(x)
@@ -1645,6 +1688,33 @@ mod q8_tests {
     fn run(t: &StreamingTransformer<F32>, x: &Tensor<f32, CpuDevice>) -> Vec<f32> {
         let mut state = t.init_state(1, 0).unwrap();
         t.forward(x, &mut state).unwrap().to_vec().unwrap()
+    }
+
+    #[test]
+    fn cache_only_prompt_preserves_subsequent_outputs() -> Result<()> {
+        let t = transformer(Kind::FlowLm { attn_dim: D, num_kv_heads: 4 });
+        let input = |n| {
+            Tensor::from_vec(
+                (0..n * D).map(|i| (i as f32 * 0.37).sin()).collect(),
+                (1, n, D),
+                &CpuDevice,
+            )
+        };
+        let mut reference = t.init_state(1, 16)?;
+        let mut cached = t.init_state(1, 16)?;
+        for n in [5, 1] {
+            let x = input(n)?;
+            t.forward(&x, &mut reference)?;
+            t.prefill(&x, &mut cached)?;
+        }
+        for n in [3, 1] {
+            let x = input(n)?;
+            assert_eq!(
+                t.forward(&x, &mut reference)?.to_vec()?,
+                t.forward(&x, &mut cached)?.to_vec()?
+            );
+        }
+        Ok(())
     }
 
     #[test]
