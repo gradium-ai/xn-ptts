@@ -87,6 +87,7 @@ pub struct Buf {
     arr: Retained<MLMultiArray>,
     pb: CFRetained<CVPixelBuffer>,
     byte_extent: usize,
+    row_bytes: usize,
 }
 
 /// Same reasoning as `Model`: only the predicting thread touches it.
@@ -99,7 +100,7 @@ impl Buf {
     pub fn new(shape: &[usize]) -> Result<Self, String> {
         use objc2_core_foundation::{CFDictionary, CFString};
         use objc2_core_video::{
-            CVPixelBufferCreate, kCVPixelBufferIOSurfacePropertiesKey,
+            CVPixelBufferCreate, CVPixelBufferGetBytesPerRow, kCVPixelBufferIOSurfacePropertiesKey,
             kCVPixelFormatType_OneComponent16Half,
         };
         let width = *shape.last().ok_or("empty shape")?;
@@ -130,7 +131,8 @@ impl Buf {
             MLMultiArray::initWithPixelBuffer_shape(MLMultiArray::alloc(), &pb, &ns_shape(shape))
         };
         let extent = byte_extent(&arr);
-        let b = Buf { arr, pb, byte_extent: extent };
+        let row_bytes = CVPixelBufferGetBytesPerRow(&pb);
+        let b = Buf { arr, pb, byte_extent: extent, row_bytes };
         b.with_bytes_mut(|p, n| unsafe { std::ptr::write_bytes(p, 0, n) });
         Ok(b)
     }
@@ -341,18 +343,23 @@ impl Array {
         let inner = self.inner;
         let runs = &self.runs;
         let src_ptr = self.ptr as *const u16;
+        // Core Video can pad each row, even though its logical width is `hd`.
+        let dst_stride = dst_buf.row_bytes / size_of::<u16>();
         dst_buf.with_bytes_mut(|p, n| {
-            assert!(n >= outer * ctx * hd * 2, "ring buffer is smaller than its shape");
+            let last_row = outer * ctx - 1;
+            assert!(
+                dst_stride >= hd && n >= (last_row * dst_stride + hd) * size_of::<u16>(),
+                "ring buffer is smaller than its shape"
+            );
             let dst = p as *mut u16;
             for lh in 0..outer {
-                let dst_lh = lh * ctx * hd;
                 for (r, &ok) in rows_valid.iter().enumerate() {
                     if !ok {
                         continue;
                     }
                     let slot = (written + r) % ctx;
                     let src_logical = (lh * t + r) * hd;
-                    let dst_off = dst_lh + slot * hd;
+                    let dst_off = (lh * ctx + slot) * dst_stride;
                     if contiguous || inner == hd {
                         let src_off =
                             if contiguous { src_logical } else { runs[src_logical / inner] };
