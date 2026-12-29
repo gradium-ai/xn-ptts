@@ -360,6 +360,62 @@ test('every kernel generates for both reduction styles', () => {
   assert.equal(K.ringRope({ D: 512 }), K.ringRope());
 });
 
+test('wide Apple steps without subgroups merge attention once into the idle output buffer', (t) => {
+  if (!globalThis.GPUBufferUsage) {
+    globalThis.GPUBufferUsage = { STORAGE: 1, COPY_DST: 2, COPY_SRC: 4 };
+    t.after(() => { delete globalThis.GPUBufferUsage; });
+  }
+  const device = { createBuffer: spec => spec };
+  const flow = { ada: { rows: 4096 }, cond: {}, inproj: {}, blocks: [], final: {} };
+  const layer = { qkv: {}, out: {}, fc1: {}, fc2: {} };
+  const w = { layers: [layer], flow, top: { inLinear: {} } };
+  for (const [D, apple, subgroups, separate] of [
+    [256, true, false, false], [384, true, false, true], [512, true, false, true],
+    [512, true, true, false], [512, false, false, false],
+  ]) {
+    const flowLm = { ...PHONON_31M.flow_lm, d_model: D, num_heads: D / 64 };
+    const lm = new GpuLM(device, w, null, { flowLm, apple, subgroups });
+    const steps = [];
+    lm.addLists({
+      layout: name => name,
+      pipe: name => name,
+      add(list, name, grid, params, buffers) {
+        if (list === 'step') steps.push({ name, grid, buffers });
+      },
+    });
+    const out = steps.findIndex(x => x.name === 'lm-out');
+    if (separate) {
+      assert.equal(steps[out - 2].name, 'lm-attn');
+      assert.deepEqual(steps[out - 1], { name: 'lm-merge', grid: [1], buffers: [lm.PART, lm.TOUT, lm.st] });
+      assert.equal(steps[out].buffers[0], lm.TOUT);
+      const shader = K.mergeAttention(D);
+      assert.match(shader, /if \(st\[ST_STOP\]/);
+      assert.ok(shader.includes(`e < ${D / 4}u`));
+    } else {
+      assert.equal(steps[out - 1].name, 'lm-attn');
+      assert.equal(steps[out].buffers[4], lm.PART);
+    }
+  }
+});
+
+test('direct packed tiles cover the same grid without staging weights', () => {
+  assert.deepEqual(K.gemmTileDims('direct'), K.gemmTileDims('32x32'));
+  for (const [N, width] of [[16, 32], [32, 64], [128, 64]]) {
+    const options = { K: 128, N, wmode: 'f16x4', gate: true, phases: 4, bias: true };
+    const direct = K.gemm({ ...options, tile: 'direct' });
+    const staged = K.gemm({ ...options, tile: '32x32' });
+    assert.ok(direct.includes(`@workgroup_size(${width})`));
+    assert.doesNotMatch(direct, /workgroupBarrier|var<workgroup>/);
+    assert.match(direct, /m >= M \|\| n >= N/);
+    assert.match(direct, /ldW\(n \+ 3u, k, ph\)/);
+    assert.match(direct, /put\(m \+ 24u, ph, n, c3\)/);
+    assert.equal(direct.match(/c0 = fma.*;/)[0], staged.match(/c0 = fma.*;/)[0]);
+  }
+  for (const wmode of ['q8', 'f16']) {
+    assert.throws(() => K.gemm({ K: 128, N: 128, wmode, tile: 'direct' }), /packed/);
+  }
+});
+
 test('partial codec chunks use live input rows at every upsampling rate', (t) => {
   const usage = globalThis.GPUBufferUsage;
   if (!usage) {
@@ -388,6 +444,40 @@ test('partial codec chunks use live input rows at every upsampling rate', (t) =>
   // A transposed convolution reads the previous rate and emits all phases.
   for (const rows of rates.values()) {
     assert.deepEqual(rows, [16, 16, 16, 16, 16, 16, 96, 96, 96, 480, 480, 480, 1920, 1920, 1920]);
+  }
+});
+
+test('only Apple without subgroups uses direct Mimi tiles and keeps K=32 staged', (t) => {
+  if (!globalThis.GPUBufferUsage) {
+    globalThis.GPUBufferUsage = { STORAGE: 1, COPY_DST: 2, COPY_SRC: 4 };
+    t.after(() => { delete globalThis.GPUBufferUsage; });
+  }
+  const device = { createBuffer: ({ label }) => label };
+  const seanet = { init: {}, up: [{}, {}, {}], res: [[{}, {}], [{}, {}], [{}, {}]], final: {} };
+  const cw = { layers: [], quant: {}, seanet };
+  for (const n_filters of [32, 64]) {
+    for (const [apple, subgroups] of [[true, false], [true, true], [false, false]]) {
+      const mimi = { ...PHONON_31M.mimi, n_filters };
+      const codec = new GpuCodec({ device, o: { apple } }, cw, { subgroups, mimi });
+      let direct = 0, single = 0;
+      codec.addLists({
+        layout: name => name,
+        pipe(name, layout, shader) {
+          if (layout === 'gemm') {
+            const { K, tile } = JSON.parse(name.slice('codec-gemm-'.length));
+            if (tile === 'direct') direct++;
+            if (K === 32) {
+              single++;
+              assert.equal(tile, '32x32');
+            }
+          }
+          return layout;
+        },
+        add() {},
+      });
+      assert.equal(direct > 0, apple && !subgroups);
+      assert.equal(single, CHUNKS.length);
+    }
   }
 });
 
