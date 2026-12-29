@@ -8,7 +8,8 @@
 //! `ptts_new` loads the model; it is the expensive call. `ptts_speak` may then be called
 //! repeatedly, streaming the audio to a callback as it is decoded.
 //!
-//! Speech to text is in [`stt`]: Graphon on the CPU, on every platform, behind `ptts_stt_` calls.
+//! Speech to text is in [`stt`], behind `ptts_stt_` calls: Graphon on the CPU on every platform, or
+//! through Core ML on Apple when `dir` is a bundle `export_graphon` wrote.
 //!
 //! Only the platform glue lives here. `include/ptts.h` declares this interface by hand, so any
 //! change to a signature or to `PttsResult` has to be made there too.
@@ -27,6 +28,8 @@ mod cpu;
 #[cfg(not(target_vendor = "apple"))]
 use cpu::Engine;
 pub mod stt;
+#[cfg(target_vendor = "apple")]
+mod stt_coreml;
 
 /// Where the flow LM runs. Only `PTTS_UNIT_CPU` exists off Apple.
 pub const PTTS_UNIT_CPU: u32 = 0;

@@ -141,7 +141,7 @@ whose audio differs slightly from the Neural Engine's, which computes in 16-bit 
 ## 4. Speech to text
 
 `Graphon` turns speech into text on the device, with Graphon or the smaller Graphlet. It runs on
-the CPU, not Core ML, and loads an export folder as it is (`config.json`, the weights and
+the CPU and loads an export folder as it is (`config.json`, the weights and
 `tokenizer.json`), so a folder inside the app bundle works without copying. Each session takes
 audio as it arrives, at any rate, and returns the words the model has written so far:
 
@@ -172,6 +172,19 @@ Words come `stt.delay` seconds behind the audio, and the last ones of a turn at 
 the turn is over. `transcribe(_:sampleRate:)` takes a whole recording. The app needs
 `NSMicrophoneUsageDescription` in its Info.plist. Keep `stt` alive while sessions run, as for
 `tts`.
+
+To run Graphon with the Neural Engine instead, turn its export into a Core ML bundle and load that.
+Core ML compiles the models beside themselves, so the folder must be writable: install it as you do
+Phonon's, in a folder of its own. Graphlet has no Core ML models.
+
+```sh
+cargo run --release -p ptts-coreml --example export_graphon --features gguf -- graphon-export graphon-coreml
+```
+
+```swift
+let folder = URL.applicationSupportDirectory.appending(path: "Graphon", directoryHint: .isDirectory)
+let stt = try await Graphon.load(model: PhononModels.install(bundled: model, to: folder))
+```
 
 ## Performance
 

@@ -1,6 +1,6 @@
 // C interface to Phonon: the Core ML driver on Apple, which the PhononTTS Swift package wraps,
 // and the CPU everywhere else, which android/PhononTTS.kt wraps. Below it, speech to text with
-// Graphon, on the CPU on every platform.
+// Graphon, on the CPU on every platform, or on Core ML on Apple.
 // Declared by hand: keep it in step with ../src/lib.rs and ../src/stt.rs, which document each
 // call in full.
 #ifndef PTTS_H
@@ -72,6 +72,9 @@ typedef void (*PttsWordFn)(const char *text, double start_s, double end_s, void 
 /// Load the export in `dir`, a Graphon or Graphlet folder. It runs on the CPU on every platform,
 /// its linears as q8_0: read from the folder's q8_0 GGUF files when it has them, quantized at load
 /// otherwise. NULL on failure; then ptts_stt_last_error() says why.
+/// On Apple `dir` can also be a Core ML bundle export_graphon wrote from a Graphon export, which
+/// runs with the Neural Engine. The first load compiles its graphs into `dir`, which must be
+/// writable.
 PttsStt *ptts_stt_new(const char *dir);
 /// The rate of the audio the model reads, in Hz. Sessions resample any other rate.
 uint32_t ptts_stt_sample_rate(const PttsStt *h);

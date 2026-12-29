@@ -42,6 +42,7 @@ pub struct Model {
     input_shapes: HashMap<String, Vec<usize>>,
     /// Declared element type per output, for pre-bound `outputBackings`.
     output_dtypes: HashMap<String, MLMultiArrayDataType>,
+    output_shapes: HashMap<String, Vec<usize>>,
 }
 
 /// Apple documents `MLModel` prediction as thread-safe, and the fields beside it are read-only
@@ -450,6 +451,7 @@ impl Model {
         let mut input_dtypes = HashMap::new();
         let mut input_shapes = HashMap::new();
         let mut output_dtypes = HashMap::new();
+        let mut output_shapes = HashMap::new();
         unsafe {
             let desc = inner.modelDescription();
             let idescs = desc.inputDescriptionsByName();
@@ -465,11 +467,13 @@ impl Model {
             let odescs = desc.outputDescriptionsByName();
             for name in odescs.allKeys().iter() {
                 if let Some(c) = odescs.objectForKey(&name).and_then(|d| d.multiArrayConstraint()) {
+                    let sh = c.shape().iter().map(|d| d.as_isize().max(0) as usize).collect();
                     output_dtypes.insert(name.to_string(), c.dataType());
+                    output_shapes.insert(name.to_string(), sh);
                 }
             }
         }
-        Ok(Self { inner, input_dtypes, input_shapes, output_dtypes })
+        Ok(Self { inner, input_dtypes, input_shapes, output_dtypes, output_shapes })
     }
 
     pub fn has_input(&self, name: &str) -> bool {
@@ -482,6 +486,20 @@ impl Model {
 
     pub fn input_shape(&self, name: &str) -> Option<&[usize]> {
         self.input_shapes.get(name).map(Vec::as_slice)
+    }
+
+    pub fn output_shape(&self, name: &str) -> Option<&[usize]> {
+        self.output_shapes.get(name).map(Vec::as_slice)
+    }
+
+    /// Every array input and its shape, in no particular order.
+    pub fn inputs(&self) -> impl Iterator<Item = (&str, &[usize])> {
+        self.input_shapes.iter().map(|(n, s)| (n.as_str(), s.as_slice()))
+    }
+
+    /// Every array output and its shape, in no particular order.
+    pub fn outputs(&self) -> impl Iterator<Item = (&str, &[usize])> {
+        self.output_shapes.iter().map(|(n, s)| (n.as_str(), s.as_slice()))
     }
 
     /// Allocate an `Array` matching the declared dtype of input `name`.
