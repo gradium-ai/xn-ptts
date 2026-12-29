@@ -54,6 +54,8 @@ goes round, and the convs' past input. Host buffers are fp16, shared with the NP
 `qnn/android/graphon` is a Kotlin library over the runner, for Android 12 or newer on ARM64. It is
 not published, and the Phonon library does not include it: `-PgraphonQnn=true` builds it alone.
 It needs the same tools as [Phonon's](../android/README.md#build-the-package), without Rust.
+The Arm64 AAR was built and inspected with NDK 29 and QAIRT 2.51. The Kotlin and JNI streaming
+tests ran on the host. Loading and running the AAR on a Snapdragon phone still needs verification.
 
 ```sh
 cd qnn/android
@@ -85,7 +87,7 @@ graphon.close()
 ```
 
 `push` returns the words finished so far and `finish` the last ones, with their times in seconds
-from the session's start. An error ends the session, not the model. The bundle must list the
+from the session's start. After a session error, the model can start a new session. The bundle must list the
 phone's `Build.SOC_MODEL` in `soc_models`. On another phone `load` fails: there is no CPU fallback.
 To run on the CPU, use [`android/Graphon.kt`](../../android/README.md) with a normal export.
 
