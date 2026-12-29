@@ -260,7 +260,7 @@ The wheel also provides a command:
 python -m ptts --lang en "Hello from Phonon." -o speech.wav
 ```
 
-Rust and Python both install a command named `ptts`, with different flags. `python -m ptts` explicitly selects Python. [Python guide →](ptts-pyo3/README.md)
+Rust and Python both install commands named `ptts` and `graphon`. Use `python -m ptts` for the Python synthesis command and `python -m ptts.graphon` for the Python transcription command. [Python guide →](ptts-pyo3/README.md)
 
 </details>
 
