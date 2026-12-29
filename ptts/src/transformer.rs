@@ -510,6 +510,79 @@ impl<T: WithDTypeF, B: Backend> StreamingTransformerState<T, B> {
 // ---- MimiStreamingMultiheadAttention ----
 // Uses KV cache with context window.
 
+// On native ARM, xn can dispatch up to 64 query rows to a NEON dot
+// kernel with a different summation order. Keep each split above that
+// limit, including the last one. Accelerate has no such cutoff.
+const MIMI_QUERY_BLOCK: usize = if cfg!(feature = "accelerate") { 64 } else { 80 };
+
+fn block_mimi_attention<T: WithDTypeF, B: Backend>(queries: usize) -> bool {
+    use std::any::TypeId;
+    // Other GEMM kernels can change summation order when the key range shrinks.
+    cfg!(all(
+        target_arch = "aarch64",
+        any(
+            all(target_os = "macos", feature = "accelerate"),
+            all(target_os = "linux", not(feature = "kai")),
+        )
+    )) && TypeId::of::<(T, B)>() == TypeId::of::<(f32, xn::CpuDevice)>()
+        && queries > 64
+        && queries.is_multiple_of(16)
+}
+
+/// Skip keys masked for every query in a block. The cache views can start partway
+/// through their backing tensors, so narrow them relative to the active window.
+fn mimi_window_attention<T: WithDTypeF, B: Backend>(
+    q: &Tensor<T, B>,
+    k: &TensorView<T, B>,
+    v: &TensorView<T, B>,
+    context: usize,
+    scale: f32,
+) -> Result<Tensor<T, B>> {
+    let queries = q.dim(2usize)?;
+    let keys = k.dims()[2];
+    let past = keys - queries;
+    let mut parts = Vec::with_capacity(queries.div_ceil(MIMI_QUERY_BLOCK));
+    let mut start = 0;
+    while start < queries {
+        let end = if !cfg!(feature = "accelerate") && queries - start < 2 * MIMI_QUERY_BLOCK {
+            queries
+        } else {
+            (start + MIMI_QUERY_BLOCK).min(queries)
+        };
+        // xn sums softmax in groups of 16, then handles a short tail separately.
+        // Drop only whole groups of zeros. Keep the original tail length after
+        // the last visible group or its sum can round differently.
+        let lo = (past + start + 1).saturating_sub(context) / 16 * 16;
+        let hi = ((past + end).next_multiple_of(16) + keys % 16).min(keys);
+        let scores = q.narrow(2, start..end)?.matmul_t(&k.narrow(2, lo..hi)?)?;
+        {
+            // The product is fresh. Scale its visible entries and mask the two
+            // edges directly, avoiding a dense mask and two more score tensors.
+            let mut storage = scores.storage_mut()?;
+            let Some(data) = (&mut *storage as &mut dyn std::any::Any).downcast_mut::<Vec<f32>>()
+            else {
+                xn::bail!("blocked Mimi attention requires f32 CPU storage")
+            };
+            for (i, row) in data.chunks_exact_mut(hi - lo).enumerate() {
+                let right = past + start + i % (end - start) + 1 - lo;
+                let left = right.saturating_sub(context);
+                row[..left].fill(f32::NEG_INFINITY);
+                for x in &mut row[left..right] {
+                    *x *= scale;
+                }
+                row[right..].fill(f32::NEG_INFINITY);
+            }
+        }
+        let output = scores.softmax()?.matmul(&v.narrow(2, lo..hi)?)?;
+        if start == 0 && end == queries {
+            return Ok(output);
+        }
+        parts.push(output);
+        start = end;
+    }
+    Tensor::cat(&parts.iter().collect::<Vec<_>>(), 2)
+}
+
 pub struct MimiStreamingMultiheadAttention<T: WithDTypeF, B: Backend> {
     in_proj: Linear<T, B>,
     out_proj: Linear<T, B>,
@@ -588,14 +661,17 @@ impl<T: WithDTypeF, B: Backend> MimiStreamingMultiheadAttention<T, B> {
         };
 
         // Attention with causal mask
-        let scale = T::from_f32(1.0 / (d as f32).sqrt());
-        let attn = q.matmul_t(&k)?.scale(scale)?;
-        let attn = match mask {
-            Some(m) => attn.broadcast_add(m)?,
-            None => attn,
+        let scale = 1.0 / (d as f32).sqrt();
+        let x = if mask.is_none() && block_mimi_attention::<T, B>(t) {
+            mimi_window_attention(&q, &k, &v, self.context, scale)?
+        } else {
+            let attn = q.matmul_t(&k)?.scale(T::from_f32(scale))?;
+            let attn = match mask {
+                Some(m) => attn.broadcast_add(m)?,
+                None => attn,
+            };
+            attn.softmax()?.matmul(&v)?
         };
-        let attn = attn.softmax()?;
-        let x = attn.matmul(&v)?;
 
         state.trim()?;
 
@@ -945,6 +1021,12 @@ impl<Q: BackendQ> StreamingTransformer<Q> {
             }
         } else {
             match state.layer_states.first() {
+                // The blocked CPU path applies the causal window inside each tile.
+                Some(LayerAttentionState::Mimi(_))
+                    if block_mimi_attention::<Q::T, Q::B>(seq_len) =>
+                {
+                    None
+                }
                 Some(LayerAttentionState::Mimi(kv_cache)) => {
                     let kv_seq_len = kv_cache.current_seq_len()?;
                     let context = kv_cache.context;
@@ -1210,6 +1292,47 @@ impl<Q: BackendQ> ProjectedTransformer<Q> {
         }
         Ok(ys)
     }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    any(
+        all(target_os = "macos", feature = "accelerate"),
+        all(target_os = "linux", not(feature = "kai")),
+    )
+))]
+#[test]
+fn blocked_mimi_matches_dense_attention_with_cache_and_partial_groups() -> Result<()> {
+    use xn::CpuDevice;
+    let tensor = |len, phase: f32| {
+        let data: Vec<f32> = (0..2 * len * 64).map(|i| (i as f32 * phase).sin()).collect();
+        Tensor::from_vec(data, (1, 2, len, 64), &CpuDevice)
+    };
+    for (past, t, context) in [
+        (0, 80, 250),
+        (16, 128, 250),
+        (249, 256, 250),
+        (249, 160, 250),
+        (249, 208, 250),
+        (249, 112, 250),
+        (32, 96, 33),
+    ] {
+        let n = past + t;
+        let q = tensor(t, 0.07)?;
+        let k = tensor(n + 23, 0.017)?.narrow(2, 7..7 + n)?;
+        let v = tensor(n + 23, 0.41)?.narrow(2, 7..7 + n)?;
+        let mask = (past..n)
+            .flat_map(|i| {
+                (0..n).map(move |j| if j <= i && i - j < context { 0.0 } else { f32::NEG_INFINITY })
+            })
+            .collect();
+        let mask = Tensor::from_vec(mask, (1, 1, t, n), &CpuDevice)?;
+        let want = q.matmul_t(&k)?.scale(0.125)?.broadcast_add(&mask)?.softmax()?.matmul(&v)?;
+        let got = mimi_window_attention(&q, &k, &v, context, 0.125)?;
+        assert_eq!(got.to_vec()?, want.to_vec()?, "{past} cached keys, {t} queries");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
