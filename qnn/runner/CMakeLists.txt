@@ -26,3 +26,8 @@ target_link_libraries(phonon PUBLIC ${CMAKE_DL_LIBS} Threads::Threads nlohmann_j
 add_executable(phonon_cli main.cpp)
 set_target_properties(phonon_cli PROPERTIES OUTPUT_NAME phonon)
 target_link_libraries(phonon_cli PRIVATE phonon)
+
+# Graphon, speech to text, on the same QNN wrapper.
+add_executable(graphon_cli graphon_main.cpp graphon.cpp graphon_qnn.cpp)
+set_target_properties(graphon_cli PROPERTIES OUTPUT_NAME graphon)
+target_link_libraries(graphon_cli PRIVATE phonon)
