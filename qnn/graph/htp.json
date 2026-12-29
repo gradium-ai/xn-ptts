@@ -1,0 +1,5 @@
+{
+  "context": { "weight_sharing_enabled": true },
+  "graphs": [{ "graph_names": ["prefill", "step"], "fp16_relaxed_precision": 1, "O": 3 }],
+  "devices": [{ "dsp_arch": "v75", "soc_model": 57 }]
+}
