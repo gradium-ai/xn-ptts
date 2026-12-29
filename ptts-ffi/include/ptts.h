@@ -73,7 +73,7 @@ typedef void (*PttsWordFn)(const char *text, double start_s, double end_s, void 
 /// its linears as q8_0: read from the folder's q8_0 GGUF files when it has them, quantized at load
 /// otherwise. NULL on failure; then ptts_stt_last_error() says why.
 /// On Apple `dir` can also be a Core ML bundle export_graphon wrote from a Graphon export, which
-/// runs with the Neural Engine. The first load compiles its graphs into `dir`, which must be
+/// enables the CPU and Neural Engine. The first load compiles its graphs into `dir`, which must be
 /// writable.
 PttsStt *ptts_stt_new(const char *dir);
 /// The rate of the audio the model reads, in Hz. Sessions resample any other rate.

@@ -181,7 +181,7 @@ runs on the CPU on every platform, or through Core ML on Apple, and takes audio 
 | `tokenizer.json` | The export's tokenizer. |
 | `model.q8.gguf` and `gemimi.q8.gguf`, or `model.safetensors` and `gemimi.safetensors` | The weights. The transformers' linears run as q8_0 either way: read from the GGUF files when they are there, quantized at load otherwise. A Graphlet export has no `gemimi` file. |
 
-On Apple platforms it also loads a Core ML bundle, which runs with the Neural Engine. Make one from
+On Apple platforms it also loads a Core ML bundle with CPU and Neural Engine compute units enabled. Make one from
 a Graphon export, on any system; there is none for Graphlet:
 
 ```sh

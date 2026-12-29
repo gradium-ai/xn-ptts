@@ -21,7 +21,7 @@ private struct Handle: @unchecked Sendable {
     let p: OpaquePointer
 }
 
-/// Speech to text with Graphon, on the CPU or with the Neural Engine.
+/// Speech to text with Graphon, using the CPU or a Core ML bundle.
 ///
 /// Load once and keep it. Each `session` is one stream of audio, from a microphone or a file:
 /// push the samples as they arrive and get back each word as the model writes it, a fixed delay
@@ -30,8 +30,8 @@ private struct Handle: @unchecked Sendable {
 /// `model` is an export folder: `config.json`, the weights and `tokenizer.json`, for Graphon or
 /// the smaller Graphlet. It is only read, so a folder inside the app bundle works as it is, and it
 /// runs on the CPU. `model` can also be a Core ML bundle that the `export_graphon` example in
-/// `ptts-coreml` wrote, which runs with the Neural Engine. Its models are compiled beside
-/// themselves, so that one must be writable: see `PhononModels`.
+/// `ptts-coreml` wrote. Core ML can use the CPU and Neural Engine. It compiles the models in
+/// place, so the bundle folder must be writable. See `PhononModels`.
 public final class Graphon: @unchecked Sendable {
     /// The rate of the audio the model reads. Sessions take any rate and resample it.
     public let sampleRate: Double

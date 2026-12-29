@@ -1,4 +1,4 @@
-//! Graphon on the Neural Engine, on Apple platforms: `ptts_coreml`'s driver as a model that
+//! Graphon through Core ML on Apple platforms: `ptts_coreml`'s driver as a model that
 //! `graphon::transcriber` runs its sessions on, from a bundle `export_graphon` wrote.
 
 use graphon::tokenizer::Pieces;

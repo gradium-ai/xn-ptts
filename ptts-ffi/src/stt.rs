@@ -127,7 +127,7 @@ unsafe fn copy_out(values: &[f32], out: *mut f32, capacity: usize) -> usize {
 /// otherwise. Null on failure; then `ptts_stt_last_error` says why.
 ///
 /// On Apple `dir` can also be a Core ML bundle that `export_graphon` wrote from a Graphon
-/// export, which runs with the Neural Engine. The first load compiles its graphs into `dir`,
+/// export. Core ML can use the CPU and Neural Engine. The first load compiles its graphs into `dir`,
 /// which must be writable.
 ///
 /// # Safety

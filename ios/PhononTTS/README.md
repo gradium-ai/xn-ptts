@@ -173,7 +173,7 @@ the turn is over. `transcribe(_:sampleRate:)` takes a whole recording. The app n
 `NSMicrophoneUsageDescription` in its Info.plist. Keep `stt` alive while sessions run, as for
 `tts`.
 
-To run Graphon with the Neural Engine instead, turn its export into a Core ML bundle and load that.
+To let Core ML use the CPU and Neural Engine, turn the Graphon export into a Core ML bundle and load it.
 Core ML compiles the models beside themselves, so the folder must be writable: install it as you do
 Phonon's, in a folder of its own. Graphlet has no Core ML models.
 
