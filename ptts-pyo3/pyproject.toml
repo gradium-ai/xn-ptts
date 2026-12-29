@@ -29,6 +29,7 @@ dynamic = ["version"]
 
 [project.scripts]
 ptts = "ptts.__main__:main"
+graphon = "ptts.graphon:main"
 
 [project.urls]
 Homepage = "https://github.com/gradium-ai/xn-ptts"

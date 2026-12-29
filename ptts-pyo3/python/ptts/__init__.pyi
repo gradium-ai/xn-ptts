@@ -265,6 +265,14 @@ class STT:
         rate, so `sample_rate` with a path is a `ValueError`.
         """
 
+    def transcribe_words(
+        self,
+        audio: str | PathLike[str] | NDArray[np.float32],
+        *,
+        sample_rate: int | None = None,
+    ) -> list[Word]:
+        """`transcribe`, returning the words with about where each starts and ends."""
+
     def session(self, *, sample_rate: int | None = None) -> STTSession:
         """Start a live transcription: push audio as it arrives, get each word as it is written.
 

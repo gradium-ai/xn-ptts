@@ -148,6 +148,18 @@ impl Stt {
         audio: &Bound<'_, PyAny>,
         sample_rate: Option<usize>,
     ) -> PyResult<String> {
+        let words = self.transcribe_words(py, audio, sample_rate)?;
+        Ok(words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "))
+    }
+
+    /// `transcribe`, returning the words with about where each starts and ends.
+    #[pyo3(signature = (audio, *, sample_rate = None))]
+    fn transcribe_words(
+        &self,
+        py: Python<'_>,
+        audio: &Bound<'_, PyAny>,
+        sample_rate: Option<usize>,
+    ) -> PyResult<Vec<Word>> {
         let (pcm, from) = if let Ok(array) = audio.extract::<PyReadonlyArray1<'_, f32>>() {
             let from = rate_of(sample_rate, self.inner.info().sample_rate)?;
             (array.as_array().iter().copied().collect::<Vec<f32>>(), from)
@@ -179,7 +191,7 @@ impl Stt {
             py.check_signals()?;
         }
         words.extend(py.detach(|| hear(&mut live, &[], true).py())?);
-        Ok(words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "))
+        Ok(words)
     }
 
     /// Start a live transcription: push audio as it arrives, get each word as it is written.

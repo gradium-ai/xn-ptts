@@ -57,6 +57,8 @@ with tts.stream("A longer sentence.", voice=voice) as audio:
 stt = ptts.STT("/path/to/export", quant="q8_0")
 print(stt.transcribe("speech.wav"))             # any format the decoder reads
 print(stt.transcribe(pcm, sample_rate=16000))   # or a 1-D float32 NumPy array
+for word in stt.transcribe_words("speech.wav"): # the same words, with their times
+    print(word.start, word.end, word.text)
 ```
 
 `quant="q8_0"` reads the export's q8_0 GGUF files when it has them and quantizes at load otherwise; the default is `f32`, which is what CUDA takes. Audio at another rate than `stt.sample_rate` is resampled, so pass the rate the samples have.
@@ -85,7 +87,18 @@ The package also provides the `ptts` command:
 python -m ptts --lang en "Hello world" -o out.wav
 ```
 
-`--model` loads another model, as `TTS`'s first argument does. `--voice` selects a voice of the checkpoint or of `--voice-catalog`, and `--list-voices` prints the catalog's voices. Run with `--help` for the remaining options. The package ships type stubs and `py.typed`.
+`--model` loads another model, as `TTS`'s first argument does. `--voice` selects a voice of the checkpoint or of `--voice-catalog`, and `--list-voices` prints the catalog's voices. Run with `--help` for the remaining options.
+
+`graphon` transcribes audio files, or raw 16-bit little-endian mono audio on standard input as it arrives:
+
+```bash
+graphon --model /path/to/export --quant q8_0 speech.wav
+arecord -q -f S16_LE -r 16000 -c 1 -t raw | graphon --model /path/to/export -
+```
+
+`--words` prints each word with its start and end, and `--rate` gives the rate of the audio on standard input. Without installing the package, run `uvx --from ptts graphon`. The options and output are those of the native `graphon` command; if both are installed, `PATH` order selects which one runs, and `python -m ptts.graphon` always runs this one.
+
+The package ships type stubs and `py.typed`.
 
 ## Wheels
 
