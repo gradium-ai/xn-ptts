@@ -17,6 +17,7 @@ on:
     paths:
       - 'ptts-wasm/**'
       - 'ptts/**'
+      - 'graphon/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'LICENSE-*'
@@ -26,6 +27,7 @@ on:
     paths:
       - 'ptts-wasm/**'
       - 'ptts/**'
+      - 'graphon/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'LICENSE-*'

@@ -14,6 +14,7 @@ on:
     # Not evaluated for tags, which always build.
     paths:
       - ptts/**
+      - graphon/**
       - ptts-openai-server/**
       - ptts-server-common/**
       - Cargo.toml
@@ -21,6 +22,7 @@ on:
       - .github/workflows/docker.yml
   pull_request:
     paths:
+      - graphon/**
       - ptts-openai-server/**
       - ptts-server-common/**
       - Cargo.toml

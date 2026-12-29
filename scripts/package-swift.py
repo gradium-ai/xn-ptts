@@ -40,6 +40,7 @@ SOURCES = "ios/PhononTTS/Sources/PhononTTS"
 # none of these built the same framework the tag would.
 FRAMEWORK_INPUTS = (
     "ptts/",
+    "graphon/",
     "ptts-ffi/",
     "ptts-coreml/",
     "ios/",
