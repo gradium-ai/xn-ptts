@@ -46,7 +46,9 @@ apart.
 
 ## Command line
 
-The `graphon` command transcribes audio files, or live audio on standard input:
+The `graphon` command transcribes audio files, or live audio on standard input. It comes prebuilt
+with `ptts` in the [desktop downloads and Homebrew formula](https://github.com/gradium-ai/xn-ptts/blob/main/docs/cli.md),
+or from source:
 
 ```
 cargo install graphon --locked --features cli     # add accelerate on macOS, cuda for NVIDIA GPUs

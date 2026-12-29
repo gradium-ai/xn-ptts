@@ -21,7 +21,7 @@ def main():
     base = f"https://github.com/gradium-ai/xn-ptts/releases/download/v{version}"
     lines = [
         "class Ptts < Formula",
-        '  desc "Generate speech locally with Phonon"',
+        '  desc "Local text-to-speech with Phonon and speech-to-text with Graphon"',
         '  homepage "https://github.com/gradium-ai/xn-ptts"',
         f'  version "{version}"',
         '  license any_of: ["MIT", "Apache-2.0"]',
@@ -43,7 +43,7 @@ def main():
     lines.extend([
         "",
         "  def install",
-        '    bin.install "ptts"',
+        '    bin.install "ptts", "graphon"',
         "  end",
         "",
         "  def caveats",
@@ -51,11 +51,13 @@ def main():
         "      Intel/x86_64 downloads require an x86-64-v3 CPU (AVX2, FMA, F16C).",
         "      Linux downloads require glibc 2.35 or later.",
         "      ptts downloads the default model on first use; --model picks another. --lang is required.",
+        "      graphon transcribes speech with the Graphon or Graphlet model --model names.",
         "    EOS",
         "  end",
         "",
         "  test do",
         f'    assert_equal "ptts {version}\\n", shell_output("#{{bin}}/ptts --version")',
+        f'    assert_equal "graphon {version}\\n", shell_output("#{{bin}}/graphon --version")',
         "  end",
         "end",
         "",

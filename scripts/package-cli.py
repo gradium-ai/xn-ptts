@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a built CLI, its guide and code licenses for a desktop release."""
+"""Package the built ptts and graphon commands, their guide and code licenses for a desktop release."""
 
 import argparse
 import hashlib
@@ -23,7 +23,8 @@ TARGETS = (
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--binary", type=Path, required=True, help="The built ptts command")
+    parser.add_argument("--graphon-binary", type=Path, required=True, help="The built graphon command")
     parser.add_argument("--target", choices=TARGETS, required=True)
     parser.add_argument("--output", type=Path, default=Path("dist"))
     parser.add_argument("--tag", help="Require this tag to match the workspace version")
@@ -31,10 +32,14 @@ def main():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     if args.tag and args.tag != f"v{version}":
         parser.error(f"tag {args.tag} does not match workspace version {version}")
-    binary = args.binary.resolve(strict=True)
-    reported = subprocess.check_output([str(binary), "--version"], text=True).strip()
-    if reported != f"ptts {version}":
-        parser.error(f"binary reports {reported!r}, expected 'ptts {version}'")
+    binaries = {
+        "ptts": args.binary.resolve(strict=True),
+        "graphon": args.graphon_binary.resolve(strict=True),
+    }
+    for command, binary in binaries.items():
+        reported = subprocess.check_output([str(binary), "--version"], text=True).strip()
+        if reported != f"{command} {version}":
+            parser.error(f"binary reports {reported!r}, expected '{command} {version}'")
     args.output.mkdir(parents=True, exist_ok=True)
     # `[package.metadata.binstall]` in ptts/Cargo.toml relies on this name and folder layout.
     name = f"ptts-{version}-{args.target}"
@@ -43,9 +48,10 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp) / name
         folder.mkdir()
-        destination = folder / ("ptts.exe" if windows else "ptts")
-        shutil.copy2(binary, destination)
-        destination.chmod(0o755)
+        for command, binary in binaries.items():
+            destination = folder / (f"{command}.exe" if windows else command)
+            shutil.copy2(binary, destination)
+            destination.chmod(0o755)
         for license_file in ("LICENSE-MIT", "LICENSE-APACHE"):
             shutil.copy2(ROOT / license_file, folder / license_file)
         shutil.copy2(ROOT / "docs/cli.md", folder / "README.md")

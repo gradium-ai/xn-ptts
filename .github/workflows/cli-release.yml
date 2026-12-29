@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - 'ptts/**'
+      - 'graphon/**'
       - 'ptts-ffi/**'
       - 'ptts-coreml/**'
       - 'ios/**'
@@ -21,6 +22,7 @@ on:
   pull_request:
     paths:
       - 'ptts/**'
+      - 'graphon/**'
       - 'ptts-ffi/**'
       - 'ptts-coreml/**'
       - 'ios/**'
@@ -60,15 +62,18 @@ jobs:
           # Apple silicon gets its fast paths, all system frameworks or compiled in: Accelerate for
           # the f32 matmuls, Metal (what `--device auto` picks for f32 weights; quantized weights
           # stay on the CPU), and Arm's KleidiAI kernels for q8, which do nothing without SME2.
-          # Intel Macs get Accelerate only: Metal on their GPUs is unmeasured.
+          # Intel Macs get Accelerate only: Metal on their GPUs is unmeasured. Graphon has no Metal
+          # path, so its command is built without it.
           - target: aarch64-apple-darwin
             runner: macos-15
             rustflags: '-C target-cpu=apple-m1'
             features: ',accelerate,kai,metal'
+            graphon-features: ',accelerate,kai'
           - target: x86_64-apple-darwin
             runner: macos-15-intel
             rustflags: '-C target-cpu=x86-64-v3'
             features: ',accelerate'
+            graphon-features: ',accelerate'
           - target: x86_64-pc-windows-msvc
             runner: windows-2022
             rustflags: '-C target-cpu=x86-64-v3 -C target-feature=+crt-static'
@@ -88,44 +93,53 @@ jobs:
           python-version: '3.12'
       # setup-rust removes target-cpu=native. These binaries use fixed baselines, with no GPU
       # SDKs or server audio libraries needed at runtime (macOS adds only system frameworks).
-      - name: Build the command
+      - name: Build the ptts command
         run: cargo build --release --locked -p ptts --features cli${{ matrix.features }} --bin ptts --target ${{ matrix.target }}
+      - name: Build the graphon command
+        run: cargo build --release --locked -p graphon --features cli${{ matrix.graphon-features }} --bin graphon --target ${{ matrix.target }}
       # xn's build script prints `cargo:rustc-cfg=xn_kai` only when the KleidiAI kernels compiled.
       # A toolchain too old for them turns the feature off with a warning, which cargo hides for a
-      # crates.io dependency, so check the recorded output of the build that ships instead.
-      # Cargo 1.100 moved that output from `build/xn-<hash>/output` to `build/xn/<hash>/run/stdout`;
-      # both are checked.
-      - name: Check that the KleidiAI kernels are in the build
+      # crates.io dependency, so check the builds that ship instead. Each command has its own build
+      # of xn: repeating its cargo command compiles nothing and reports that build's cfgs.
+      - name: Check that the KleidiAI kernels are in the builds
         if: contains(matrix.features, 'kai')
         shell: bash
         run: |
           set -euo pipefail
-          build=target/${{ matrix.target }}/release/build
-          if ! grep -qs "cargo:rustc-cfg=xn_kai" $build/xn-*/output $build/xn/*/run/stdout; then
-            echo "::error::the KleidiAI kernels did not build with this toolchain"
-            exit 1
-          fi
-      - name: Package and check the installed command
+          check() {
+            if ! cargo build --release --locked -p "$1" --features "$2" --bin "$1" \
+                --target ${{ matrix.target }} --message-format=json \
+                | grep '"build-script-executed".*"xn_kai"' >/dev/null; then
+              echo "::error::the KleidiAI kernels did not build into $1 with this toolchain"
+              exit 1
+            fi
+          }
+          check ptts cli${{ matrix.features }}
+          check graphon cli${{ matrix.graphon-features }}
+      - name: Package and check the installed commands
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          binary="target/$TARGET/release/ptts"
-          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          build="target/$TARGET/release"
+          exe=
+          if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
           tag_args=()
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag_args=(--tag "$GITHUB_REF_NAME"); fi
-          python scripts/package-cli.py --binary "$binary" --target "$TARGET" ${tag_args[@]+"${tag_args[@]}"}
+          python scripts/package-cli.py --binary "$build/ptts$exe" --graphon-binary "$build/graphon$exe" \
+            --target "$TARGET" ${tag_args[@]+"${tag_args[@]}"}
           mkdir unpacked
           if [ "$RUNNER_OS" = Windows ]; then
             python -m zipfile -e dist/*.zip unpacked
-            installed=$(find unpacked -name ptts.exe -type f)
           else
             tar xzf dist/*.tar.gz -C unpacked
-            installed=$(find unpacked -name ptts -type f)
           fi
-          "$installed" --version
-          "$installed" --help
+          for command in ptts graphon; do
+            installed=$(find unpacked -name "$command$exe" -type f)
+            "$installed" --version
+            "$installed" --help
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}

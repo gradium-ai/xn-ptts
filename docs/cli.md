@@ -1,6 +1,6 @@
-# Phonon command line
+# Phonon and Graphon command line
 
-The `ptts` command generates a WAV from a Phonon checkpoint: the default model, or the one `--model` names. Models and voices are not part of the command and have their own licenses.
+The `ptts` command generates a WAV from a Phonon checkpoint: the default model, or the one `--model` names. The `graphon` command [transcribes speech](#transcribe-speech) with a Graphon or Graphlet model. The desktop downloads and the Homebrew formula have both. Models and voices are not part of the commands and have their own licenses.
 
 ## Desktop downloads
 
@@ -16,9 +16,9 @@ Each [GitHub Release](https://github.com/gradium-ai/xn-ptts/releases) has these 
 
 Mac downloads target macOS 15, the oldest Mac runner used to check them. Older macOS versions require a source build and their own verification.
 
-x86-64-v3 includes AVX2, FMA, and F16C. Older x86 CPUs need a source build suited to their CPU. The Apple silicon download also includes Metal: with f32 weights, `--device auto` runs on the GPU and `--device cpu` keeps it on the CPU. Quantized weights such as `--quant q8` always run on the CPU. The other downloads run on the CPU only. For CUDA or Vulkan, build from source with that backend feature.
+x86-64-v3 includes AVX2, FMA, and F16C. Older x86 CPUs need a source build suited to their CPU. The Apple silicon download also includes Metal: with f32 weights, `--device auto` runs on the GPU and `--device cpu` keeps it on the CPU. Quantized weights such as `--quant q8` always run on the CPU. The other downloads run on the CPU only, and `graphon` does in every download. For CUDA or Vulkan, build from source with that backend feature.
 
-Extract the archive. On Linux or Mac, put the extracted `ptts` file in a directory on your `PATH`, for example `~/.local/bin`. On Windows, run `ptts.exe` in PowerShell, or add its folder to `PATH`. Rust and Python are not required for these downloads. Mac may prompt you to allow the downloaded executable in System Settings because it is not notarized.
+Extract the archive. On Linux or Mac, put the extracted `ptts` and `graphon` files in a directory on your `PATH`, for example `~/.local/bin`. On Windows, run `ptts.exe` or `graphon.exe` in PowerShell, or add their folder to `PATH`. Rust and Python are not required for these downloads. Mac may prompt you to allow each downloaded executable in System Settings because they are not notarized.
 
 For Linux or Mac, download `SHA256SUMS` alongside the archive and verify that archive's entry:
 
@@ -31,17 +31,17 @@ shasum -a 256 ptts-<version>-<target>.tar.gz
 
 On Windows, compare `Get-FileHash .\ptts-<version>-x86_64-pc-windows-msvc.zip -Algorithm SHA256` with its entry in `SHA256SUMS`.
 
-With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), `cargo binstall ptts` installs the archive for your platform. The requirements above still apply, since binstall cannot check them. It does not check `SHA256SUMS`. Where no archive exists for your target, `cargo binstall ptts --locked --features cli` builds from source instead; without `--features cli` that build finds no command to install.
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), `cargo binstall ptts` installs `ptts`, without `graphon`, from the archive for your platform. The requirements above still apply, since binstall cannot check them. It does not check `SHA256SUMS`. Where no archive exists for your target, `cargo binstall ptts --locked --features cli` builds from source instead; without `--features cli` that build finds no command to install.
 
 ## Homebrew
 
-On Mac or Linux, install the prebuilt command from [Gradium's Homebrew tap](https://github.com/gradium-ai/homebrew-tap):
+On Mac or Linux, install both prebuilt commands from [Gradium's Homebrew tap](https://github.com/gradium-ai/homebrew-tap):
 
 ```sh
 brew install gradium-ai/tap/ptts
 ```
 
-Homebrew adds the tap automatically. The formula pins each release archive by SHA-256. It does not include a model: `ptts` downloads the default model on first use, or loads the one `--model` names.
+Homebrew adds the tap automatically. The formula pins each release archive by SHA-256. It does not include a model: `ptts` downloads the default model on first use, or loads the one `--model` names, and `graphon` always needs `--model`.
 
 After a new formula version is published, run `brew update` and `brew upgrade gradium-ai/tap/ptts`. The platform and CPU requirements above still apply.
 
@@ -77,12 +77,21 @@ Use `--voice <name>` for a bundled voice or one of a voice catalog, or `--voice 
 
 To change the speaking rate, set the `duration_delta` condition: `--condition duration_delta=-0.3` speaks faster, `--condition duration_delta=0.3` slower, and 0 is the default. Small values work best; large ones make speech less reliable.
 
+## Transcribe speech
+
+```sh
+graphon --model /path/to/model speech.wav
+```
+
+`--model` is required: a folder with a Graphon or Graphlet export, or a Hugging Face repo as `hf://owner/name[@revision]`. Audio files can be in any common format. `--words` prints each word with its start and end, `--quant q8_0` runs quantized weights, and `-` instead of a file transcribes raw audio from standard input as it arrives. `graphon --help` lists all options, and the [Graphon guide](https://github.com/gradium-ai/xn-ptts/blob/main/graphon/README.md#command-line) has more examples.
+
 ## Build from source
 
 From the repository root:
 
 ```sh
 cargo install --path ptts --locked --features cli
+cargo install --path graphon --locked --features cli
 ```
 
-The `cli` feature includes tokenizer support and audio-file decoding. Optional backend features, such as `metal` and `cuda`, can be added to the installation command. `say` remains a small Rust library example. There is no longer a `ptts` example target; contributors can run the command with `cargo run --release -p ptts --features cli --bin ptts -- ...`.
+For `ptts`, the `cli` feature includes tokenizer support and audio-file decoding. Optional backend features, such as `metal` and `cuda`, can be added to the installation command. `say` remains a small Rust library example. There is no longer a `ptts` example target; contributors can run the command with `cargo run --release -p ptts --features cli --bin ptts -- ...`.

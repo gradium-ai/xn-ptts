@@ -95,7 +95,7 @@ Each goal links to its quickstart below.
 
 | You want to… | Package | Get it | Details |
 |---|---|---|---|
-| [Generate a speech file](#command-line) | Desktop `ptts` command | [GitHub Releases](https://github.com/gradium-ai/xn-ptts/releases) or [Homebrew tap](https://github.com/gradium-ai/homebrew-tap) | Linux x64/ARM64, Mac Apple silicon/Intel, and Windows x64 archives, with checksums. No Python or Rust needed. [CLI guide](docs/cli.md). |
+| [Generate a speech file](#command-line) or [transcribe one](docs/cli.md#transcribe-speech) | Desktop `ptts` and `graphon` commands | [GitHub Releases](https://github.com/gradium-ai/xn-ptts/releases) or [Homebrew tap](https://github.com/gradium-ai/homebrew-tap) | Linux x64/ARM64, Mac Apple silicon/Intel, and Windows x64 archives, with checksums. No Python or Rust needed. [CLI guide](docs/cli.md). |
 | [Add speech to a script or backend](#python) | Python `ptts` | [PyPI](https://pypi.org/project/ptts/) | Wheels for supported platforms; CPython 3.9+. [Python guide](ptts-pyo3/README.md). |
 | [Run speech in a web app](#browser) | `phonon-tts` | [npm](https://www.npmjs.com/package/phonon-tts) | Worker, single-thread and threaded Wasm builds, and TypeScript declarations. [Browser guide](ptts-wasm/js/README.md). |
 | [Add speech to an iPhone or Mac app](#swift) | Swift `ptts` | Swift Package Manager: `https://github.com/gradium-ai/xn-ptts.git`, or [GitHub Releases](https://github.com/gradium-ai/xn-ptts/releases) | The package at each release tag, or `ptts-swift-<version>.zip`, with its matching compiled framework. Needs a Core ML model bundle: the release has one for Phonon 31m, or export your own. [Swift guide](ios/PhononTTS/README.md). |
@@ -205,15 +205,15 @@ These examples use the default model.
 <details>
 <summary>Show command line quickstart</summary>
 
-On Mac or Linux, install the prebuilt desktop command from Gradium's Homebrew
-tap:
+On Mac or Linux, install the prebuilt desktop commands, `ptts` and `graphon`
+(speech-to-text), from Gradium's Homebrew tap:
 
 ```sh
 brew install gradium-ai/tap/ptts
 ```
 
-You can also extract a [desktop archive](docs/cli.md) and put `ptts` on your
-`PATH`. Neither path needs Python or Rust. Generate a mono 24 kHz WAV:
+You can also extract a [desktop archive](docs/cli.md) and put its commands
+on your `PATH`. Neither path needs Python or Rust. Generate a mono 24 kHz WAV:
 
 ```sh
 ptts --lang en "Hello from Phonon." -o speech.wav
