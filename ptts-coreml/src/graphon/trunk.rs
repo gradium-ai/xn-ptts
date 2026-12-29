@@ -1,7 +1,7 @@
 //! The trunk graph: one step of the text decoder, as `graphon::trunk` and `graphon::vad` compute
 //! it. The host makes its input from the previous token, so the graph takes no integers.
 
-use super::{Attention, FP, checked, layer_norm, rms_norm, w};
+use super::{Attention, FP, UP, activation, checked, layer_norm, linear, rms_norm, times, w};
 use crate::mil::{Builder, Built, Gelu, Var};
 use crate::weights::Weights;
 use ::graphon::config::{Config, VadConfig};
@@ -24,13 +24,14 @@ pub fn build(cfg: &Config, wt: &Weights) -> Result<Built, String> {
         let alpha = w(b, wt, &format!("{p}.norm1.alpha"), &[d])?;
         let h = rms_norm(b, &x, &alpha, layer.norm_eps);
         let qkv = 3 * heads * hd;
-        let in_proj = w(b, wt, &format!("{p}.self_attn.in_proj.weight"), &[qkv, d])?;
-        let h = b.linear(&h, &in_proj, None, &[1, 1, qkv]);
+        let in_proj = checked(wt, &format!("{p}.self_attn.in_proj.weight"), &[qkv, d])?;
+        let h = linear(b, &h, in_proj, [qkv, d], &[1, 1, qkv]);
         let q_alpha = w(b, wt, &format!("{p}.self_attn.q_norm.alpha"), &[hd])?;
         let k_alpha = w(b, wt, &format!("{p}.self_attn.k_norm.alpha"), &[hd])?;
         let h = attention.layer(b, i, &h, Some((&q_alpha, &k_alpha, layer.qk_norm_eps)));
         let out_proj = w(b, wt, &format!("{p}.self_attn.out_proj.weight"), &[d, heads * hd])?;
         let h = b.linear(&h, &out_proj, None, &sh);
+        let h = times(b, &h, 1.0 / UP);
         x = b.add(&x, &h, &sh);
 
         // A q8_0 file keeps the FFN padded to whole quantization blocks: the width it has.
@@ -45,10 +46,12 @@ pub fn build(cfg: &Config, wt: &Weights) -> Result<Built, String> {
         let f = ff as i32;
         let gate = b.slice(&g, &[0, 0, 0], &[1, 1, f], &[1, 1, ff]);
         let up = b.slice(&g, &[0, 0, f], &[1, 1, 2 * f], &[1, 1, ff]);
-        let gate = b.silu(&gate);
+        let gate = activation::silu(b, &gate);
+        let gate = times(b, &gate, UP);
         let h = b.mul(&gate, &up, &[1, 1, ff]);
         let gate_out = w(b, wt, &format!("{p}.gating.linear_out.weight"), &[d, ff])?;
         let h = b.linear(&h, &gate_out, None, &sh);
+        let h = times(b, &h, 1.0 / UP);
         x = b.add(&x, &h, &sh);
         if cfg.vad.as_ref().is_some_and(|v| v.layers.contains(&i)) {
             taps.push(x.clone());

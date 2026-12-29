@@ -42,7 +42,8 @@ pub struct Program {
     outputs: Vec<String>,
     consts: HashMap<String, Arc<Value>>,
     ops: Vec<Op>,
-    /// Round every fp16 result to fp16, as hardware does. Off, a graph computes in f32.
+    /// Round every fp16 result to fp16, as hardware does, and lose the products the Neural Engine
+    /// does ([`LEAST`]). Off, a graph computes in f32.
     round: bool,
 }
 
@@ -146,12 +147,13 @@ impl Program {
 
     fn run(&self, inputs: &HashMap<String, Arc<Value>>) -> HashMap<String, Arc<Value>> {
         let mut env = inputs.clone();
+        let least = if self.round { LEAST } else { 0.0 };
         for op in &self.ops {
             let find = |n: &String| env.get(n).or_else(|| self.consts.get(n)).expect(n).as_ref();
             let args = Args(
                 op.inputs.iter().map(|(k, v)| (k.as_str(), v.iter().map(find).collect())).collect(),
             );
-            let (shape, mut data) = eval(&op.kind, &args, op.dtype);
+            let (shape, mut data) = eval(&op.kind, &args, op.dtype, least);
             assert_eq!(shape, op.shape, "{} {}", op.kind, op.output);
             if self.round && op.dtype == FP16 {
                 data.iter_mut().for_each(|v| *v = half::f16::from_f32(*v).to_f32());
@@ -174,16 +176,24 @@ impl Args<'_> {
     }
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+/// The smallest product that counts in the Neural Engine's matrix products and convolutions, as
+/// fitted to what an M5 Pro computes on a real model.
+const LEAST: f32 = 1.0 / 32768.0;
+
+/// `a` times `b`, or 0 if it is smaller than `least`.
+fn product(a: f32, b: f32, least: f32) -> f32 {
+    let p = a * b;
+    if p.abs() < least { 0.0 } else { p }
+}
+
+fn dot(a: &[f32], b: &[f32], least: f32) -> f32 {
     let mut acc = [0f32; 16];
-    let (a, a_rest) = a.as_chunks::<16>();
-    let (b, b_rest) = b.as_chunks::<16>();
-    for (x, y) in a.iter().zip(b) {
-        for i in 0..16 {
-            acc[i] += x[i] * y[i];
+    for (a, b) in a.chunks(16).zip(b.chunks(16)) {
+        for ((acc, a), b) in acc.iter_mut().zip(a).zip(b) {
+            *acc += product(*a, *b, least);
         }
     }
-    acc.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(x, y)| x * y).sum::<f32>()
+    acc.iter().sum()
 }
 
 fn strides(shape: &[usize]) -> Vec<usize> {
@@ -235,7 +245,7 @@ fn rows(x: &Value, axes: &Value, mut f: impl FnMut(&mut [f32])) -> (Vec<usize>, 
     (x.shape.clone(), data)
 }
 
-fn eval(kind: &str, args: &Args, dtype: i32) -> (Vec<usize>, Vec<f32>) {
+fn eval(kind: &str, args: &Args, dtype: i32, least: f32) -> (Vec<usize>, Vec<f32>) {
     // Core ML refuses mixed types, so every float going in has the type coming out.
     for v in args.0.values().flatten().filter(|v| v.dtype == FP16 || v.dtype == FP32) {
         assert_eq!(v.dtype, dtype, "{kind} mixes types");
@@ -248,6 +258,7 @@ fn eval(kind: &str, args: &Args, dtype: i32) -> (Vec<usize>, Vec<f32>) {
         "mul" => binary(x(), args.get("y"), |a, b| a * b),
         "real_div" => binary(x(), args.get("y"), |a, b| a / b),
         "maximum" => binary(x(), args.get("y"), f32::max),
+        "minimum" => binary(x(), args.get("y"), f32::min),
         "identity" => map(|v| v),
         "abs" => map(f32::abs),
         "sqrt" => map(f32::sqrt),
@@ -354,7 +365,7 @@ fn eval(kind: &str, args: &Args, dtype: i32) -> (Vec<usize>, Vec<f32>) {
             assert_eq!((x().shape.last(), b.data.len()), (Some(&cols), out));
             let mut shape = x().shape.clone();
             *shape.last_mut().unwrap() = out;
-            let row = |r| w.data.chunks(cols).zip(&b.data).map(move |(w, b)| dot(r, w) + b);
+            let row = |r| w.data.chunks(cols).zip(&b.data).map(move |(w, b)| dot(r, w, least) + b);
             (shape, x().data.chunks(cols).flat_map(row).collect())
         }
         "matmul" => {
@@ -372,11 +383,11 @@ fn eval(kind: &str, args: &Args, dtype: i32) -> (Vec<usize>, Vec<f32>) {
                 let y = &b.data[o * b1 * b2..][..b1 * b2];
                 for q in a.data[o * n * k..][..n * k].chunks(k) {
                     if transposed {
-                        data.extend(y.chunks(k).map(|y| dot(q, y)));
+                        data.extend(y.chunks(k).map(|y| dot(q, y, least)));
                     } else {
                         let mut sum = vec![0f32; cols];
                         for (q, y) in q.iter().zip(y.chunks(cols)) {
-                            sum.iter_mut().zip(y).for_each(|(s, y)| *s += q * y);
+                            sum.iter_mut().zip(y).for_each(|(s, y)| *s += product(*q, *y, least));
                         }
                         data.extend(sum);
                     }
@@ -399,7 +410,7 @@ fn eval(kind: &str, args: &Args, dtype: i32) -> (Vec<usize>, Vec<f32>) {
                     *v = x().data[j / k * len + s * stride + j % k * dil];
                 }
                 for (o, w) in w.data.chunks(cin * k).enumerate() {
-                    data[o * t + s] = dot(&window, w) + b.data[o];
+                    data[o * t + s] = dot(&window, w, least) + b.data[o];
                 }
             }
             (vec![1, cout, t], data)
@@ -466,7 +477,7 @@ impl Graph for Evaluated {
             }
         }
         for (ring, new) in [("k_all_in", "k_new"), ("v_all_in", "v_new")] {
-            let new = &self.outputs[new];
+            let Some(new) = self.outputs.get(new) else { continue };
             let ring = Arc::make_mut(self.inputs.get_mut(ring).unwrap());
             let (slots, t, hd) = (ring.shape[2], new.shape[2], new.shape[3]);
             for (i, row) in new.data.chunks(hd).enumerate() {

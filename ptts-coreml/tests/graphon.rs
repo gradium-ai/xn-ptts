@@ -134,7 +134,7 @@ fn model_shapes(cfg: &Config) -> Shapes {
 
 /// Random weights scaled so that every matrix about keeps its input's size, and vectors, gains
 /// and biases alike, that are random too, so that none can be left out unnoticed.
-fn save(shapes: Shapes, path: &std::path::Path) {
+fn save(shapes: Shapes, path: &std::path::Path, quiet: bool) {
     let mut seed = 42u32;
     let mut bytes = Vec::new();
     for (name, shape) in &shapes {
@@ -143,6 +143,7 @@ fn save(shapes: Shapes, path: &std::path::Path) {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let x = 2.0 * seed as f32 / u32::MAX as f32 - 1.0;
             let v = match shape.len() {
+                1 if quiet && name.ends_with("conv.bias") => 0.0,
                 1 if name.ends_with("bias") => 0.2 * x,
                 1 => 1.0 + 0.5 * x,
                 _ => x * (3.0 / fan_in as f32).sqrt(),
@@ -170,19 +171,26 @@ impl Drop for Case {
 
 /// A bundle, audio, and what `graphon` makes of it.
 fn case(name: &str, vad: bool) -> Case {
+    case_at(name, vad, false)
+}
+
+/// The same, or `quiet`: faint audio, and no biases in the convolutions to drown it.
+fn case_at(name: &str, vad: bool, quiet: bool) -> Case {
     let dir = std::env::temp_dir().join(format!("ptts-coreml-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = config(vad);
     let (model, gemimi) = (dir.join("model.safetensors"), dir.join("gemimi.safetensors"));
-    save(model_shapes(&cfg), &model);
-    save(gemimi_shapes(&cfg), &gemimi);
+    save(model_shapes(&cfg), &model, quiet);
+    save(gemimi_shapes(&cfg), &gemimi, quiet);
+    let level = if quiet { 3e-3 } else { 1.0 };
     let open = |path| Weights::open(path).unwrap();
     write_bundle(&dir, &cfg, &open(&model), &open(&gemimi)).unwrap();
     std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
 
     let frame = cfg.frame_size();
-    let sample =
-        |n: usize| 0.3 * (n as f32 * 0.31).sin() + 0.2 * ((n * 7919 % 1000) as f32 / 500.0 - 1.0);
+    let sample = |n: usize| {
+        level * (0.3 * (n as f32 * 0.31).sin() + 0.2 * ((n * 7919 % 1000) as f32 / 500.0 - 1.0))
+    };
     let pcm: Vec<Vec<f32>> =
         (0..30).map(|s| (s * frame..(s + 1) * frame).map(sample).collect()).collect();
     let model = graphon::Graphon::<F32>::load_files(cfg, &model, &gemimi, xn::CPU).unwrap();
@@ -194,8 +202,8 @@ fn case(name: &str, vad: bool) -> Case {
     let want: Vec<Step> = pcm.iter().map(step).collect();
     // A model stuck on one token would hide most mistakes.
     let distinct: std::collections::HashSet<u32> = want.iter().map(|s| s.token).collect();
-    assert!(distinct.len() > 5, "only {distinct:?}");
-    assert!(distinct.iter().any(|&t| t >= 16384), "no token of the head's second part");
+    assert!(quiet || distinct.len() > 5, "only {distinct:?}");
+    assert!(quiet || distinct.iter().any(|&t| t >= 16384), "no token of the head's second part");
     assert!(want.iter().all(|s| s.inactivity.len() == if vad { 3 } else { 0 }));
     Case { dir, pcm, want }
 }
@@ -242,6 +250,85 @@ fn the_graphs_compute_what_graphon_does() {
         eprintln!("vad {vad}, fp16: {steps} steps, probabilities within {worst:.1e}");
         assert_eq!(steps, case.pcm.len());
         assert!(worst < 2e-2, "{worst}");
+    }
+}
+
+/// Quiet audio makes products so small that the Neural Engine drops them, unless the graph scales
+/// them up. `c4_out` is what the first convolutions make of it.
+#[test]
+fn quiet_audio_is_not_lost() {
+    let case = case_at("quiet", false, true);
+    let state = |round: bool| {
+        let program = eval::Program::open(&case.dir.join("encoder.mlpackage"), round);
+        let mut encoder = eval::Evaluated::new(&Arc::new(program));
+        encoder.set("pcm", &case.pcm[0]).unwrap();
+        encoder.run(0).unwrap();
+        let mut state = Vec::new();
+        encoder.get("c4_out", &mut state).unwrap();
+        state
+    };
+    let error = relative(&state(true), &state(false));
+    eprintln!("quiet audio: off by {error:.1e}");
+    assert!(error < 2e-3, "{error}");
+}
+
+fn relative(got: &[f32], want: &[f32]) -> f32 {
+    let square = |v: f32| v * v;
+    let off: f32 = got.iter().zip(want).map(|(a, b)| square(a - b)).sum();
+    (off / want.iter().map(|v| square(*v)).sum::<f32>()).sqrt()
+}
+
+/// Each activation in fp16 against its definition, at every size of input: also near zero, where
+/// the Neural Engine's own go wrong.
+#[test]
+fn activations_hold_near_zero() {
+    use ptts_coreml::graphon::activation;
+    use ptts_coreml::mil::{Builder, DType, Var};
+    type Case = (&'static str, fn(&mut Builder, &Var) -> Var, fn(f32) -> f32);
+    let cases: [Case; 2] = [
+        ("elu", activation::elu, |x| if x > 0.0 { x } else { x.exp_m1() }),
+        ("silu", activation::silu, |x| x / (1.0 + (-x).exp())),
+    ];
+    for (name, build, exact) in cases {
+        let dir = std::env::temp_dir().join(format!("ptts-coreml-{name}-{}", std::process::id()));
+        let shape = [1, 64, 256];
+        let mut b = Builder::new().with_float(DType::Fp16);
+        let x = b.input("x", DType::Fp16, &shape);
+        let y = build(&mut b, &x);
+        let y = b.alias(&y, "y");
+        let (spec, blob) = b.finish_with_weights(&[&y]);
+        let package = dir.join("a.mlpackage");
+        ptts_coreml::package::write_mlpackage_with_weights(&package, &spec, blob).unwrap();
+        // A row per size, from 2^-10 to 64, of both signs.
+        let size = |row: usize| 2f32.powf(row as f32 / 4.0 - 10.0);
+        let xs: Vec<f32> = (0..64 * 256)
+            .map(|i| size(i / 256) * ((i % 256) as f32 / 127.5 - 1.0))
+            .map(|x| half::f16::from_f32(x).to_f32())
+            .collect();
+        let want: Vec<f32> = xs.iter().map(|&x| exact(x)).collect();
+        let check = |engine: &str, got: &[f32]| {
+            let rows = got.chunks(256).zip(want.chunks(256));
+            let worst = rows.map(|(a, b)| relative(a, b)).fold(0.0, f32::max);
+            eprintln!("{name} on {engine}: off by at most {worst:.1e}");
+            assert!(worst < 5e-3, "{name} on {engine}: {worst}");
+        };
+        let mut graph = eval::Evaluated::new(&Arc::new(eval::Program::open(&package, true)));
+        graph.set("x", &xs).unwrap();
+        graph.run(0).unwrap();
+        let mut got = Vec::new();
+        graph.get("y", &mut got).unwrap();
+        check("the evaluator", &got);
+        #[cfg(target_vendor = "apple")]
+        for unit in
+            [ptts_coreml::run::Compute::CpuOnly, ptts_coreml::run::Compute::CpuAndNeuralEngine]
+        {
+            let compiled = package.with_extension("mlmodelc");
+            let model = ptts_coreml::run::Model::load(&package, &compiled, unit, None).unwrap();
+            let session = model.session(&[("x", &shape)], &[]).unwrap();
+            let out = model.predict(&session, &[("x", &xs)]).unwrap();
+            check(&format!("{unit:?}"), &out["y"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

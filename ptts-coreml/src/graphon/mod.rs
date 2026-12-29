@@ -14,6 +14,7 @@
 //! which each call returns for the next one, and a ring of keys and values per transformer, of
 //! which a call returns only its new rows. [`driver`] is the Core ML side of it.
 
+pub mod activation;
 pub mod encoder;
 pub mod stream;
 pub mod trunk;
@@ -51,6 +52,28 @@ fn checked<'a>(wt: &'a Weights, name: &str, shape: &[usize]) -> Result<&'a [f32]
         return Err(format!("{name} is {got:?}, the config wants {shape:?}"));
     }
     Ok(data)
+}
+
+/// What the factors of small products are scaled up by, and the results back down.
+///
+/// Inside a matrix product or a convolution the Neural Engine drops the products below about
+/// 2^-15, which fp16 itself still holds. A small input times a small weight is then lost however
+/// many of them there are to add up: up to 3% of a layer's output on speech, and most of what the
+/// voice activity probabilities were off by. 32 clears that, and leaves results up to 2047 in
+/// range; the largest seen on speech is near 110.
+const UP: f32 = 32.0;
+
+fn times(b: &mut Builder, x: &Var, by: f32) -> Var {
+    let by = b.scalar_f32(by);
+    b.mul(x, &by, &x.shape)
+}
+
+/// A linear without bias, its weights stored [`UP`] times larger.
+fn linear(b: &mut Builder, x: &Var, weight: &[f32], shape: [usize; 2], out: &[usize]) -> Var {
+    let weight: Vec<f32> = weight.iter().map(|v| v * UP).collect();
+    let weight = b.weight(&weight, &shape);
+    let y = b.linear(x, &weight, None, out);
+    times(b, &y, 1.0 / UP)
 }
 
 /// `x * alpha / sqrt(mean(x^2) + eps)` over the last axis.
@@ -131,7 +154,8 @@ impl Attention {
         }
     }
 
-    /// Layer `i`, `[1, t, 3 * heads * hd]` projections in and `[1, t, heads * hd]` out. `norms`
+    /// Layer `i`, `[1, t, 3 * heads * hd]` projections in and `[1, t, heads * hd]` out, which is
+    /// [`UP`] times too large for the output projection's sake, as the ring's values are. `norms`
     /// are the RMS norms of the queries and keys, when it has them. rope rotates the first half
     /// of a head's channels against the second.
     fn layer(
@@ -151,6 +175,7 @@ impl Attention {
             b.transpose(&r, &[0, 2, 1, 3], &sh)
         };
         let (mut q, mut k, v) = (part(b, 0), part(b, 1), part(b, 2));
+        let v = times(b, &v, UP);
         if let Some((q_alpha, k_alpha, eps)) = norms {
             q = rms_norm(b, &q, q_alpha, eps);
             k = rms_norm(b, &k, k_alpha, eps);

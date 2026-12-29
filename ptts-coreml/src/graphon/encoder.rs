@@ -3,7 +3,7 @@
 //! `pcm -> SEANet -> encoder transformer -> latent head -> the trunk's conditioner`, as
 //! `graphon::gemimi` computes it, `latent_stack` transformer positions at a time.
 
-use super::{Attention, FP, w};
+use super::{Attention, FP, UP, activation::elu, checked, linear, times, w};
 use crate::mil::{Builder, Built, Gelu, Var};
 use crate::phonon::flow_lm::permute_rope_rows_raw;
 use crate::weights::Weights;
@@ -32,8 +32,13 @@ impl Convs<'_> {
             return Err(format!("conv {path}: kernel {k} does not stream at stride {stride}"));
         };
         let p = format!("encoder.model.{path}.conv");
-        let weight = w(b, self.wt, &format!("{p}.weight"), &[cout, cin, k])?;
-        let bias = w(b, self.wt, &format!("{p}.bias"), &[cout])?;
+        // See [`UP`].
+        let up = |b: &mut Builder, name: &str, shape: &[usize]| -> Result<Var, String> {
+            let values = checked(self.wt, &format!("{p}.{name}"), shape)?;
+            Ok(b.weight(&values.iter().map(|v| v * UP).collect::<Vec<_>>(), shape))
+        };
+        let weight = up(b, "weight", &[cout, cin, k])?;
+        let bias = up(b, "bias", &[cout])?;
         let x = if past == 0 {
             x.clone()
         } else {
@@ -44,7 +49,9 @@ impl Convs<'_> {
             self.states.push(b.alias(&tail, &format!("{name}_out")));
             full
         };
-        Ok(b.conv1d_with(&x, &weight, Some(&bias), (stride, dilation, 1), &[1, cout, t / stride]))
+        let sh = [1, cout, t / stride];
+        let y = b.conv1d_with(&x, &weight, Some(&bias), (stride, dilation, 1), &sh);
+        Ok(times(b, &y, 1.0 / UP))
     }
 }
 
@@ -62,21 +69,21 @@ pub fn build(cfg: &Config, model: &Weights, gemimi: &Weights) -> Result<Built, S
     for &ratio in g.ratios.iter().rev() {
         for j in 0..g.n_residual_layers {
             let (k, dilation) = (g.residual_kernel_size, g.dilation_base.pow(j as u32));
-            let h = b.elu(&x);
+            let h = elu(b, &x);
             let mid = ch / g.compress;
             let h = convs.conv(b, &format!("{idx}.block.1"), &h, mid, (k, 1, dilation))?;
-            let h = b.elu(&h);
+            let h = elu(b, &h);
             let h = convs.conv(b, &format!("{idx}.block.3"), &h, ch, (1, 1, 1))?;
             let sh = x.shape.clone();
             x = b.add(&x, &h, &sh);
             idx += 1;
         }
-        let h = b.elu(&x);
+        let h = elu(b, &x);
         ch *= 2;
         x = convs.conv(b, &format!("{}", idx + 1), &h, ch, (2 * ratio, ratio, 1))?;
         idx += 2;
     }
-    let h = b.elu(&x);
+    let h = elu(b, &x);
     let last = (g.last_kernel_size, 1, 1);
     let x = convs.conv(b, &format!("{}", idx + 1), &h, g.dimension, last)?;
 
@@ -85,21 +92,21 @@ pub fn build(cfg: &Config, model: &Weights, gemimi: &Weights) -> Result<Built, S
     let sh = [1, t, d];
     let p = "encoder_transformer";
     let x = b.transpose(&x, &[0, 2, 1], &[1, t, g.dimension]);
-    let proj = w(b, gemimi, &format!("{p}.input_proj.weight"), &[d, g.dimension])?;
-    let mut x = b.linear(&x, &proj, None, &sh);
+    let proj = checked(gemimi, &format!("{p}.input_proj.weight"), &[d, g.dimension])?;
+    let mut x = linear(b, &x, proj, [d, g.dimension], &sh);
     let sizes = (g.transformer_num_layers, heads, d / heads);
     let mut attention = Attention::new(b, sizes, g.transformer_context, t);
     for i in 0..g.transformer_num_layers {
         let p = format!("{p}.transformer.layers.{i}");
         let h = layer_norm(b, gemimi, &format!("{p}.norm1"), &x)?;
         // The checkpoint's rope rotates adjacent channels; see `permute_rope_rows_raw`.
-        let in_proj =
-            super::checked(gemimi, &format!("{p}.self_attn.in_proj.weight"), &[3 * d, d])?;
-        let in_proj = b.weight(&permute_rope_rows_raw(heads, d, in_proj, d), &[3 * d, d]);
-        let qkv = b.linear(&h, &in_proj, None, &[1, t, 3 * d]);
+        let in_proj = checked(gemimi, &format!("{p}.self_attn.in_proj.weight"), &[3 * d, d])?;
+        let in_proj = permute_rope_rows_raw(heads, d, in_proj, d);
+        let qkv = linear(b, &h, &in_proj, [3 * d, d], &[1, t, 3 * d]);
         let h = attention.layer(b, i, &qkv, None);
         let out_proj = w(b, gemimi, &format!("{p}.self_attn.out_proj.weight"), &[d, d])?;
         let h = b.linear(&h, &out_proj, None, &sh);
+        let h = times(b, &h, 1.0 / UP);
         let scale = w(b, gemimi, &format!("{p}.layer_scale_1.scale"), &[d])?;
         let h = b.mul(&h, &scale, &sh);
         x = b.add(&x, &h, &sh);
@@ -110,7 +117,9 @@ pub fn build(cfg: &Config, model: &Weights, gemimi: &Weights) -> Result<Built, S
         let l2 = w(b, gemimi, &format!("{p}.linear2.weight"), &[d, ff])?;
         let h = b.linear(&h, &l1, None, &[1, t, ff]);
         let h = b.gelu(&h, Gelu::Erf);
+        let h = times(b, &h, UP);
         let h = b.linear(&h, &l2, None, &sh);
+        let h = times(b, &h, 1.0 / UP);
         let scale = w(b, gemimi, &format!("{p}.layer_scale_2.scale"), &[d])?;
         let h = b.mul(&h, &scale, &sh);
         x = b.add(&x, &h, &sh);

@@ -392,6 +392,11 @@ impl Builder {
         self.op("maximum", &[("x", a), ("y", b)], a.dtype, out_shape)
     }
 
+    /// The smaller of `a` and `b`, elementwise.
+    pub fn minimum(&mut self, a: &Var, b: &Var, out_shape: &[usize]) -> Var {
+        self.op("minimum", &[("x", a), ("y", b)], a.dtype, out_shape)
+    }
+
     /// An elementwise op whose only input is `x`: `abs`, `sqrt`, `tanh`.
     pub fn unary(&mut self, ty: &str, x: &Var) -> Var {
         self.op(ty, &[("x", x)], x.dtype, &x.shape)
