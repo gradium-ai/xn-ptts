@@ -20,10 +20,9 @@
 //              GPU into the input projection, two GEMVs per residual block) and a fused finish
 //              kernel (final layer + EOS logit, state update, next input row). 6 x 5 + 16 = 46
 //              dispatches for the 6-layer model, 61 for the 9-layer one.
-//   prompt     a voice's or a chunk's rows through every layer at once: LayerNorm, GEMMs (q8
-//              weights), RoPE with the f16 cache write, causal attention over the cache, 8 per
-//              layer, then one that advances the position: 49 (6 layers) or 73 (9), however
-//              many rows the prompt has.
+//   prompt     each layer runs eight dispatches except the last, which stops after LayerNorm,
+//              QKV and the RoPE cache write. One dispatch advances the position. This takes
+//              44 dispatches for six layers or 68 for nine, regardless of the number of rows.
 //   codecC     one chunk of C = 1, 2, 4 or 8 frames through Mimi: 29 dispatches for the
 //              original two-layer decoder transformer, 8 more per layer and one for the input
 //              projection of a narrower one (codec.js).

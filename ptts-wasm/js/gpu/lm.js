@@ -132,6 +132,8 @@ export class GpuLM {
       b.add('prompt', pLN, rows, { lg: Ly.n1w, lb: Ly.n1b }, [ROWS, W, PH, st]);
       b.add('prompt', pQKV, tiles(3 * D, '32x32'), { arow: D, wo: Ly.qkv.wo, so: Ly.qkv.so }, [PH, W, PQKV, DR, st]);
       b.add('prompt', pROPE, rows, { ko: l * layerWords }, [PQKV, PQ, KC, VC, st]);
+      // Only the KV cache survives a prompt. No later layer reads the final hidden rows.
+      if (l + 1 === w.layers.length) return;
       b.add('prompt', pATT, (M) => [M, H], { ko: l * layerWords }, [PQ, KC, VC, PATT, st]);
       b.add('prompt', pOUT, tiles(D, '32x16'), { arow: D, wo: Ly.out.wo, so: Ly.out.so }, [PATT, W, ROWS, DR, st]);
       b.add('prompt', pLN, rows, { lg: Ly.n2w, lb: Ly.n2b }, [ROWS, W, PH, st]);

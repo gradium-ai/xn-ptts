@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { chooseReductions, seed32, unsupportedConfig, unsupportedWeights } from '../gpu/support.js';
 import { GGML, parseGguf, safetensorsOf, tensorBytes } from '../gpu/gguf.js';
 import { fromHalf, tensorF32, textTable, toHalf } from '../gpu/weights.js';
+import { GpuLM } from '../gpu/lm.js';
 import * as K from '../gpu/kernels.js';
 import { FADE_IN, fadeIn } from '../gpu/codec.js';
 import { settleDevice } from '../device.js';
@@ -134,6 +135,27 @@ test('subgroup kernels only on 32-wide subgroups', () => {
     assert.equal(r.subgroups, false);
     assert.match(r.reason, /wide, not 32/);
   }
+});
+
+test('prompt processing stops after the last cache write and advances the position once', (t) => {
+  if (!globalThis.GPUBufferUsage) {
+    globalThis.GPUBufferUsage = { STORAGE: 1, COPY_DST: 2, COPY_SRC: 4 };
+    t.after(() => { delete globalThis.GPUBufferUsage; });
+  }
+  const layer = { qkv: {}, out: {}, fc1: {}, fc2: {} };
+  const flow = { ada: { rows: 4096 }, cond: {}, inproj: {}, blocks: [], final: {} };
+  const w = { layers: [layer, layer], flow, top: { inLinear: {} } };
+  const lm = new GpuLM({ createBuffer: spec => spec }, w, null, { flowLm: { ...PHONON_31M.flow_lm, num_layers: 2 } });
+  const prompt = [];
+  lm.addLists({
+    layout: name => name,
+    pipe: name => name,
+    add(list, name) { if (list === 'prompt') prompt.push(name); },
+  });
+  assert.deepEqual(prompt, [
+    'lm-pln', 'lm-pqkv', 'lm-prope', 'lm-pattn', 'lm-pout', 'lm-pln', 'lm-pfc1', 'lm-pfc2',
+    'lm-pln', 'lm-pqkv', 'lm-prope', 'lm-padv',
+  ]);
 });
 
 test('seed32 folds a u64 into the 32 bits the noise hash takes', () => {
