@@ -107,7 +107,7 @@ struct Args {
     #[arg(long, default_value = "f32", help_heading = "Speech to text")]
     asr_quant: String,
 
-    /// Recognition backend: auto, cpu, cuda or vulkan. GPU recognition needs Graphon
+    /// Recognition backend: auto, cpu, cuda, vulkan or metal. GPU recognition needs Graphon
     /// with f32 weights. Defaults to --device, with CPU recognition for Metal and Vulkan.
     #[arg(long, help_heading = "Speech to text")]
     asr_device: Option<String>,

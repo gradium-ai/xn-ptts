@@ -1,7 +1,7 @@
-//! Graphon on Vulkan against the CPU, on a tiny export written to disk: the encoder's
+//! Graphon on Metal and Vulkan against the CPU, on a tiny export written to disk: the encoder's
 //! latent frames, the trunk's layer outputs and tokens, the voice activity heads, and whole
 //! sessions through `Transcriber`. Set `GRAPHON_MODEL` to run on an export instead.
-#![cfg(feature = "vulkan")]
+#![cfg(any(feature = "metal", feature = "vulkan"))]
 
 #[path = "../src/test_weights.rs"]
 mod test_weights;
@@ -13,6 +13,13 @@ use ptts::synth::DeviceKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 use xn::{Backend, Result, Tensor, Unquantized};
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_matches_the_cpu() -> Result<()> {
+    stages_match(xn::metal_backend::Device::new(0)?, "metal")?;
+    sessions_match(DeviceKind::Metal, "metal")
+}
 
 #[cfg(feature = "vulkan")]
 #[test]
@@ -140,7 +147,7 @@ struct Export {
     checkpoint: Checkpoint,
     tiny: bool,
     /// Largest difference from the CPU, relative to the CPU's largest value. Rounding adds up
-    /// across the layers of a real export.
+    /// over the layers of a real export.
     tolerance: f32,
     dir: Option<PathBuf>,
 }

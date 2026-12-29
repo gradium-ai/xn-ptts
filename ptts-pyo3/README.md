@@ -59,7 +59,7 @@ print(stt.transcribe("speech.wav"))             # any format the decoder reads
 print(stt.transcribe(pcm, sample_rate=16000))   # or a 1-D float32 NumPy array
 ```
 
-`quant="q8_0"` reads the export's q8_0 GGUF files when it has them and quantizes at load otherwise; the default is `f32`, which is what a GPU takes. `device="cuda"` or `"vulkan"` runs Graphon on a GPU in a build with that backend; `"auto"` picks only CUDA. Audio at another rate than `stt.sample_rate` is resampled, so pass the rate the samples have.
+`quant="q8_0"` reads the export's q8_0 GGUF files when it has them and quantizes at load otherwise; the default is `f32`, which is what a GPU takes. `device="cuda"`, `"metal"` or `"vulkan"` runs Graphon on a GPU in a build with that backend; `"auto"` picks only CUDA. Audio at another rate than `stt.sample_rate` is resampled, so pass the rate the samples have.
 
 For live audio, open a session and push the audio as it arrives. Each push returns the words the model finished writing, with about where each starts and ends in the audio, in seconds:
 
