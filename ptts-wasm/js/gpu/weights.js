@@ -244,31 +244,19 @@ function buildCodec(g, b, cfg) {
     if (!t) throw new Error(`the checkpoint has no tensor ${n}`);
     return t.dims;
   };
-  const conv = (p) => {
-    const [k, cin, cout] = dims(`${p}.weight`);
-    const w = T(`${p}.weight`);
-    const r = new Float32Array(w.length);
-    for (let o = 0; o < cout; o++) for (let i = 0; i < cin; i++) for (let kk = 0; kk < k; kk++) r[(o * k + kk) * cin + i] = w[(o * cin + i) * k + kk];
-    return { ...b.f16(r), bo: b.f32(T(`${p}.bias`)) };
-  };
+  const packed = (name, phases = 1) => ({ wo: b.push(packCodecMatrix(g, name, phases)) / 4 });
+  const conv = p => ({ ...packed(`${p}.weight`), bo: b.f32(T(`${p}.bias`)) });
   const convT = (p, s) => {
     const [k, cout, cin] = dims(`${p}.weight`);
     if (k !== 2 * s) throw new Error(`${p}: kernel ${k} is not twice the stride ${s}`);
-    const w = T(`${p}.weight`);
-    const r = new Float32Array(s * cout * 2 * cin);
-    for (let j = 0; j < s; j++) for (let o = 0; o < cout; o++) for (let c = 0; c < cin; c++) {
-      const at = (j * cout + o) * 2 * cin;
-      r[at + c] = w[(c * cout + o) * k + j + s];
-      r[at + cin + c] = w[(c * cout + o) * k + j];
-    }
-    return { ...b.f16(r), wph: (cout * 2 * cin) / 8, bo: b.f32(T(`${p}.bias`)) };
+    return { ...packed(`${p}.weight`, s), wph: (cout * 2 * cin) / 8, bo: b.f32(T(`${p}.bias`)) };
   };
   const layers = [];
   for (let l = 0; l < m.transformer_num_layers; l++) {
     const p = `mimi.decoder_transformer.transformer.layers.${l}`;
     layers.push({
-      qkv: b.f16(T(`${p}.self_attn.in_proj.weight`)), out: b.f16(T(`${p}.self_attn.out_proj.weight`)),
-      fc1: b.f16(T(`${p}.linear1.weight`)), fc2: b.f16(T(`${p}.linear2.weight`)),
+      qkv: packed(`${p}.self_attn.in_proj.weight`), out: packed(`${p}.self_attn.out_proj.weight`),
+      fc1: packed(`${p}.linear1.weight`), fc2: packed(`${p}.linear2.weight`),
       n1w: b.f32(T(`${p}.norm1.weight`)), n1b: b.f32(T(`${p}.norm1.bias`)),
       n2w: b.f32(T(`${p}.norm2.weight`)), n2b: b.f32(T(`${p}.norm2.bias`)),
       ls1: b.f32(T(`${p}.layer_scale_1.scale`)), ls2: b.f32(T(`${p}.layer_scale_2.scale`)),
@@ -280,7 +268,7 @@ function buildCodec(g, b, cfg) {
   return {
     quant: b.f16(T('mimi.quantizer.output_proj.weight')),
     inProj: m.transformer_d_model !== m.dimension
-      ? { ...b.f16(T(`${inProj}.weight`)), bo: g.tensors.has(`${inProj}.bias`) ? b.f32(T(`${inProj}.bias`)) : null }
+      ? { ...packed(`${inProj}.weight`), bo: g.tensors.has(`${inProj}.bias`) ? b.f32(T(`${inProj}.bias`)) : null }
       : null,
     up: b.f32(T('mimi.upsample.convtr.convtr.weight')),
     embStd: b.f32(T('flow_lm.emb_std')), embMean: b.f32(T('flow_lm.emb_mean')),
@@ -292,4 +280,42 @@ function buildCodec(g, b, cfg) {
       final: conv(`${d}.11.conv`),
     },
   };
+}
+
+/** Pack each 4x4 block transposed so the tiled decoder reads a vec4 of output
+ * channels directly. GGUF dimensions run fastest first. A linear layer is a
+ * one-tap convolution. Each upsampling phase takes the previous row then the
+ * current row. The last, single-channel convolution keeps its plain row. */
+export function packCodecMatrix(g, name, phases = 1) {
+  const t = g.tensors.get(name);
+  if (!t) throw new Error(`the checkpoint has no tensor ${name}`);
+  const up = phases > 1;
+  const [taps, cin, cout] = t.dims.length === 2 ? [1, ...t.dims]
+    : up ? [t.dims[0], t.dims[2], t.dims[1]] : t.dims;
+  const K = (taps / phases) * cin;
+  if (cin % 4 || (cout !== 1 && cout % 4)) throw new Error(`invalid decoder matrix ${name}`);
+  const bytes = tensorBytes(g, name);
+  const bf = t.type === GGML.BF16 && bytes.byteOffset % 2 === 0;
+  let src;
+  if (bf) src = new Uint16Array(bytes.buffer, bytes.byteOffset, t.n);
+  else if (t.type === GGML.F32 && bytes.byteOffset % 4 === 0) src = new Uint32Array(bytes.buffer, bytes.byteOffset, t.n);
+  else src = new Uint32Array(tensorF32(g, name).buffer);
+  const words = new Uint32Array(t.n / 2);
+  const dst = new Uint16Array(words.buffer);
+  for (let o = 0; o < cout; o++) {
+    for (let tap = 0; tap < taps; tap++) {
+      const phase = tap % phases;
+      const offset = up ? (tap < phases ? cin : 0) : tap * cin;
+      const base = (phase * cout + (o & ~3)) * K + offset + (o & 3);
+      const start = (up ? o : o * cin) * taps + tap;
+      const step = up ? cout * taps : taps;
+      for (let i = 0; i < cin; i++) {
+        const u = src[start + i * step];
+        const x = bf ? u << 16 : u;
+        const at = cout === 1 ? offset + i : base + (i & ~3) + (i & 3) * K;
+        dst[at] = f32BitsToHalf(x);
+      }
+    }
+  }
+  return words;
 }

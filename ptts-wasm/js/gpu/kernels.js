@@ -1086,7 +1086,7 @@ const gemmCache = new Map();
  * invocation (gemmNarrow). At most 4 columns (the final convolution): gemmThin.
  */
 export function gemm({ K, N, wmode = 'f16', dp4a = false, tile = 'auto', phases = 1, eluA = false, eluY = false, bias = false, act = 'none', res = 'none', rowsFromState = false, gate = false }) {
-  if (wmode !== 'q8' && wmode !== 'f16') throw new Error(`gemm: unknown weight format ${wmode}`);
+  if (wmode !== 'q8' && wmode !== 'f16' && wmode !== 'f16x4') throw new Error(`gemm: unknown weight format ${wmode}`);
   // q8 scales come in groups of 32; an f16 row only has to fill whole 16-byte words, in pairs
   // (a slab's loads past K read zeros).
   const kStep = wmode === 'q8' ? 32 : 16;
@@ -1098,7 +1098,7 @@ export function gemm({ K, N, wmode = 'f16', dp4a = false, tile = 'auto', phases 
   const key = JSON.stringify([K, N, wmode, dp4a, t, phases, eluA, eluY, bias, act, res, rowsFromState, gate]);
   let code = gemmCache.get(key);
   if (code === undefined) {
-    code = gemmSource({ K, N, q8: wmode === 'q8', dp4a, tile: t, phases, eluA, eluY, bias, act, res, rowsFromState, gate });
+    code = gemmSource({ K, N, q8: wmode === 'q8', packed: wmode === 'f16x4', dp4a, tile: t, phases, eluA, eluY, bias, act, res, rowsFromState, gate });
     gemmCache.set(key, code);
   }
   return code;
@@ -1234,7 +1234,7 @@ function gemmThin({ N, q8 }) {
  * Staged BM x BN GEMM tile (32 k per slab, `wg` invocations): A and W both staged in `sm`.
  * Covers 64x64 (wg=256), 32x32 (wg=128), 32x16 (wg=128), and 16x16 (wg=64) with one generator.
  */
-function gemmTiled(bm, bn, wg, { K, q8 }) {
+function gemmTiled(bm, bn, wg, { K, q8, packed }) {
   const I4 = [0, 1, 2, 3];
   const Q = [0, 1, 2, 3, 4, 5, 6, 7];
   const tCols = bn / 4;
@@ -1260,7 +1260,7 @@ function gemmTiled(bm, bn, wg, { K, q8 }) {
     '{',
     `  let pw = ${q}u ^ ${sxExpr};`,
     ...I4.map((j) => `  let w${j} = sm[wb + ${8 * j}u + pw];`),
-    ...I4.map((k) => `  let t${k} = vec4<f32>(w0.${XYZW[k]}, w1.${XYZW[k]}, w2.${XYZW[k]}, w3.${XYZW[k]});`),
+    ...I4.map((k) => packed ? `  let t${k} = w${k};` : `  let t${k} = vec4<f32>(w0.${XYZW[k]}, w1.${XYZW[k]}, w2.${XYZW[k]}, w3.${XYZW[k]});`),
     ...Cs.flatMap((i) => [
       `  let a${i} = sm[ab + ${8 * tRows * i + q}u];`,
       `  c${i} = fma(vec4<f32>(a${i}.x), t0, fma(vec4<f32>(a${i}.y), t1, fma(vec4<f32>(a${i}.z), t2, fma(vec4<f32>(a${i}.w), t3, c${i}))));`,
