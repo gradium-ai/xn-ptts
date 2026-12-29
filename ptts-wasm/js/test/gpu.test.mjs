@@ -8,7 +8,7 @@ import { GGML, parseGguf, safetensorsOf, tensorBytes } from '../gpu/gguf.js';
 import { fromHalf, packCodecMatrix, tensorF32, textTable, toHalf } from '../gpu/weights.js';
 import { GpuLM } from '../gpu/lm.js';
 import * as K from '../gpu/kernels.js';
-import { FADE_IN, fadeIn } from '../gpu/codec.js';
+import { CHUNKS, FADE_IN, GpuCodec, fadeIn } from '../gpu/codec.js';
 import { settleDevice } from '../device.js';
 
 /** The parts of `gradium/phonon-31m-en`'s config.json the engine reads. */
@@ -358,6 +358,37 @@ test('every kernel generates for both reduction styles', () => {
   // Mimi's RoPE runs one invocation per pair of a row; the 512-wide one is unchanged.
   assert.match(K.ringRope({ D: 128 }), /@workgroup_size\(64\)/);
   assert.equal(K.ringRope({ D: 512 }), K.ringRope());
+});
+
+test('partial codec chunks use live input rows at every upsampling rate', (t) => {
+  const usage = globalThis.GPUBufferUsage;
+  if (!usage) {
+    globalThis.GPUBufferUsage = { STORAGE: 1, COPY_DST: 2, COPY_SRC: 4 };
+    t.after(() => { delete globalThis.GPUBufferUsage; });
+  }
+  const lm = { device: { createBuffer: ({ label }) => label } };
+  const layer = { qkv: {}, out: {}, fc1: {}, fc2: {} };
+  const seanet = { init: {}, up: [{}, {}, {}], res: [[{}, {}], [{}, {}], [{}, {}]], final: {} };
+  const cw = { layers: [layer], quant: {}, seanet };
+  const codec = new GpuCodec(lm, cw, { subgroups: false, mimi: PHONON_31M.mimi });
+  const rates = new Map(CHUNKS.map(c => [`codec${c}`, []]));
+  codec.addLists({
+    layout: name => name,
+    pipe: (_, layout, shader) => {
+      if (layout === 'gemm') {
+        assert.match(shader, /if \(st\[ST_FRAME\] <= st\[ST_CPOS\]\) \{ return; \}/);
+        assert.match(shader, /p\.rowsPerFrame \* \(st\[ST_FRAME\] - st\[ST_CPOS\]\)/);
+      }
+      return layout;
+    },
+    add: (list, layout, grid, params) => {
+      if (layout === 'gemm') rates.get(list).push(params.rowsPerFrame);
+    },
+  });
+  // A transposed convolution reads the previous rate and emits all phases.
+  for (const rows of rates.values()) {
+    assert.deepEqual(rows, [16, 16, 16, 16, 16, 16, 96, 96, 96, 480, 480, 480, 1920, 1920, 1920]);
+  }
 });
 
 test('each chunk fades in over its first 20 ms, in any number of pieces, and no further', () => {

@@ -44,7 +44,7 @@ export const ST = { pos: 0, frame: 1, end: 2, stop: 3, seed: 4, scale: 5, after:
 /** Length of the state buffer in u32 words. */
 export const ST_WORDS = 16;
 /** The uniform block: one u32 per field, in this order (`a0` holds the bits of an f32). */
-export const P_FIELDS = ['wo', 'so', 'bo', 'lg', 'lb', 'sh', 'sc', 'ga', 'xo', 'yo', 'ko', 'a0', 'M', 'ab', 'arow', 'wph', 'yb', 'rb', 'lso', 'p0'];
+export const P_FIELDS = ['wo', 'so', 'bo', 'lg', 'lb', 'sh', 'sc', 'ga', 'xo', 'yo', 'ko', 'a0', 'M', 'ab', 'arow', 'wph', 'yb', 'rb', 'lso', 'rowsPerFrame'];
 /** Bytes of the uniform binding. */
 export const P_BYTES = P_FIELDS.length * 4;
 /** Key ranges one head's decode attention is cut into: it runs on [SPLITS, 8] workgroups. */
@@ -227,7 +227,9 @@ fn ${name}(v: f32, lid: u32) -> f32 {
 
 const MAIN = '@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lid: u32';
 const STOPPED = 'if (st[ST_STOP] != 0u) { return; }';
-const PAST_END = 'if (st[ST_END] != 0u && st[ST_CPOS] >= st[ST_END]) { return; }';
+// A codec row belongs to one of 16 time steps per generated latent.
+// The last submit can contain fewer live frames than its dispatch grid.
+const PAST_END = 'if (st[ST_CPOS] + (wg.x >> 4u) >= st[ST_FRAME]) { return; }';
 const XYZW = ['x', 'y', 'z', 'w'];
 
 // ---------------------------------------------------------------------------------------------
@@ -1021,8 +1023,8 @@ ${UNPACK}
 var<workgroup> lat: array<vec4<f32>, 16>;
 @compute @workgroup_size(256)
 fn main(${MAIN}) {
-  ${PAST_END}
   let row = wg.x >> 1u;
+  if (st[ST_CPOS] + (row >> 4u) >= st[ST_FRAME]) { return; }
   if (row >= p.M) { return; }
   let f = st[ST_CPOS] + (row >> 4u);
   let j = row & 15u;
@@ -1165,8 +1167,8 @@ var<workgroup> sm: array<vec4<f32>, ${smLen}>;
 ${bodyFn}
 @compute @workgroup_size(${wgSize})
 fn main(${MAIN}) {
-  ${gate ? PAST_END : ''}
-  let M = ${rowsFromState ? 'st[ST_ROWS]' : 'p.M'};
+  ${gate ? 'if (st[ST_FRAME] <= st[ST_CPOS]) { return; }' : ''}
+  let M = ${rowsFromState ? 'st[ST_ROWS]' : gate ? 'p.rowsPerFrame * (st[ST_FRAME] - st[ST_CPOS])' : 'p.M'};
   let m0 = ${bm}u * wg.y;
   if (m0 >= M) { return; }
   ${mainCall}
