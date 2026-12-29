@@ -501,14 +501,13 @@ impl<Q: BackendQ> TTSModel<Q> {
         state: &mut TTSState<Q>,
         audio_conditioning: &Tensor<Q::T, Q::B>,
     ) -> Result<()> {
-        let text_embeddings = match &self.speaker_sink {
-            Some(sink) => {
-                let present = audio_conditioning.dims3()?.1 > 0;
-                Tensor::cat(&[&self.empty_text()?, sink.token(present), audio_conditioning], 1)?
-            }
-            None => Tensor::cat(&[&self.empty_text()?, audio_conditioning], 1)?,
-        };
-        self.prefill(state, &text_embeddings)
+        if let Some(sink) = &self.speaker_sink {
+            let present = audio_conditioning.dims3()?.1 > 0;
+            let input = Tensor::cat(&[sink.token(present), audio_conditioning], 1)?;
+            self.prefill(state, &input)
+        } else {
+            self.prefill(state, audio_conditioning)
+        }
     }
 
     /// One autoregressive step, returning the latent and the *raw* eos logit.
@@ -606,8 +605,7 @@ impl<Q: BackendQ> TTSModel<Q> {
 
     fn prefill(&self, state: &mut TTSState<Q>, input: &Tensor<Q::T, Q::B>) -> Result<()> {
         state.flow_lm_state.pending_bos_out = None;
-        self.flow_lm.transformer.forward(input, &mut state.flow_lm_state.transformer_state)?;
-        Ok(())
+        self.flow_lm.transformer.prefill(input, &mut state.flow_lm_state.transformer_state)
     }
 
     pub fn device(&self) -> &Q::B {
