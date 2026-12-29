@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(graphon_android CXX)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../../../../runner" runner)
+add_library(graphon_qnn SHARED jni.cpp)
+target_include_directories(graphon_qnn PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../../../ptts/src/main/cpp")
+target_link_libraries(graphon_qnn PRIVATE graphon)
+target_link_options(graphon_qnn PRIVATE "-Wl,-z,max-page-size=16384")

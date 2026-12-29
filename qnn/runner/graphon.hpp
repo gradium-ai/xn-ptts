@@ -34,7 +34,7 @@ class Ring {
   Ring(Engine& engine, const nlohmann::json& metadata, const std::string& graph);
   void prepare();  // before the graph runs: cos, sin and mask
   void advance();  // after: its new keys and values into the cache
-  void reset() { pos_ = 0; }
+  void reset();
 
  private:
   size_t rows_, context_, steps_, head_dim_;  // rows: 2 * layers * heads
@@ -58,13 +58,14 @@ class Graphon {
 
   int sample_rate() const { return sample_rate_; }
 
+  // Drops the current stream, also after an error, and gets ready for a new one.
+  void start();
   // Mono samples at sample_rate(), any number of them.
   void push(const float* pcm, size_t n, const OnWord& on_word);
   // Brings out the last words, on silence, and gets ready for a new stream.
   void finish(const OnWord& on_word);
 
  private:
-  void start();
   void feed(const float* pcm, size_t n, const OnWord& on_word);
   uint32_t step();  // runs pcm_, returns the step's token
   void read(uint32_t token, const OnWord& on_word);

@@ -1,11 +1,11 @@
+#include "jni_util.hpp"
 #include "phonon.hpp"
 #include <atomic>
-#include <cstdlib>
-#include <jni.h>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
+
+using namespace jni_util;
 
 namespace {
 struct Session {
@@ -16,52 +16,6 @@ Session &session(jlong handle) {
   if (!handle)
     throw std::runtime_error("PhononTTS is closed");
   return *reinterpret_cast<Session *>(handle);
-}
-void error(JNIEnv *env, const std::exception &e) {
-  if (!env->ExceptionCheck()) {
-    auto cls = env->FindClass("java/lang/IllegalStateException");
-    env->ThrowNew(cls, e.what());
-    env->DeleteLocalRef(cls);
-  }
-}
-// JNI's modified UTF-8 would change supplementary characters before
-// tokenization.
-std::string utf8(JNIEnv *env, jstring value) {
-  if (!value)
-    throw std::runtime_error("null string");
-  auto cls = env->FindClass("java/lang/String");
-  auto method = env->GetMethodID(cls, "getBytes", "(Ljava/lang/String;)[B");
-  auto charset = env->NewStringUTF("UTF-8");
-  auto bytes =
-      static_cast<jbyteArray>(env->CallObjectMethod(value, method, charset));
-  env->DeleteLocalRef(charset);
-  env->DeleteLocalRef(cls);
-  if (!bytes || env->ExceptionCheck())
-    throw std::runtime_error("cannot encode string");
-  std::string out(env->GetArrayLength(bytes), '\0');
-  env->GetByteArrayRegion(bytes, 0, out.size(),
-                          reinterpret_cast<jbyte *>(out.data()));
-  env->DeleteLocalRef(bytes);
-  if (env->ExceptionCheck())
-    throw std::runtime_error("cannot read string");
-  if (out.find('\0') != std::string::npos)
-    throw std::runtime_error("strings cannot contain NUL");
-  return out;
-}
-jstring java_string(JNIEnv *env, const std::string &text) {
-  auto cls = env->FindClass("java/lang/String");
-  auto ctor = env->GetMethodID(cls, "<init>", "([BLjava/lang/String;)V");
-  auto bytes = env->NewByteArray(text.size());
-  if (!bytes)
-    throw std::bad_alloc();
-  env->SetByteArrayRegion(bytes, 0, text.size(),
-                          reinterpret_cast<const jbyte *>(text.data()));
-  auto charset = env->NewStringUTF("UTF-8");
-  auto out = static_cast<jstring>(env->NewObject(cls, ctor, bytes, charset));
-  env->DeleteLocalRef(charset);
-  env->DeleteLocalRef(bytes);
-  env->DeleteLocalRef(cls);
-  return out;
 }
 } // namespace
 
@@ -75,19 +29,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_gradium_phonon_QnnNative_create(
     options.soc_model = utf8(env, soc);
     options.lib_dir = utf8(env, libraries);
     options.text_library = options.lib_dir + "/libptts_text.so";
-    // The extracted APK libraries contain the matching DSP skels too. Configure
-    // before QNN loads.
-    static std::mutex init;
-    std::lock_guard<std::mutex> lock(init);
-    const char *existing = std::getenv("ADSP_LIBRARY_PATH");
-    std::string dsp = existing ? existing : "";
-    if (dsp.empty())
-      dsp = "/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp";
-    const std::string prefix = options.lib_dir + ";";
-    if (dsp != options.lib_dir && dsp.rfind(prefix, 0) != 0)
-      dsp = prefix + dsp;
-    if (setenv("ADSP_LIBRARY_PATH", dsp.c_str(), 1) != 0)
-      throw std::runtime_error("cannot set ADSP_LIBRARY_PATH");
+    const auto loading = use_libraries(options.lib_dir);
     auto state = std::make_unique<Session>();
     state->model = std::make_unique<phonon::Phonon>(options);
     return reinterpret_cast<jlong>(state.release());

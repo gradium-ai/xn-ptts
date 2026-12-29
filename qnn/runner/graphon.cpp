@@ -46,6 +46,12 @@ Ring::Ring(Engine& engine, const nlohmann::json& metadata, const std::string& gr
   kv_new_ = buffer(engine, metadata, graph, "outputs", "kv_new");
 }
 
+void Ring::reset() {
+  pos_ = 0;
+  // The mask is added to the scores, so it would not hide a NaN that bad audio left here.
+  std::memset(kv_, 0, rows_ * context_ * head_dim_ * sizeof(f16));
+}
+
 void Ring::prepare() {
   const size_t half = head_dim_ / 2;
   const int64_t context = int64_t(context_);

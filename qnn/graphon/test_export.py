@@ -8,12 +8,14 @@
 
 `--reference` is the crate's command and `--runner` the runner's, built on ONNX Runtime
 (qnn/runner/tests). Both must write the same words at the same times. Without an export it makes a
-small one with random weights, which goes several times round both attention caches.
+small one with random weights, which goes several times round both attention caches. `--keep` saves
+the bundle, the audio and the reference's words, for the Android library's test.
 """
 
 import argparse
 import json
 import math
+import shutil
 import struct
 import subprocess
 import sys
@@ -128,6 +130,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--reference", required=True, type=Path)
     ap.add_argument("--runner", required=True, type=Path)
+    ap.add_argument("--keep", type=Path, help="a new folder")
     ap.add_argument("export", nargs="?", type=Path)
     ap.add_argument("wav", nargs="?", type=Path)
     args = ap.parse_args()
@@ -154,6 +157,10 @@ def main():
                 assert f.read_bytes() == (tmp / "again" / f.name).read_bytes(), f"{f.name} is not reproducible"
         expected = words(args.reference, "--model", export, "--words", wav)
         got = words(args.runner, "--bundle", tmp / "bundle", "--words", wav)
+        if args.keep:
+            shutil.copytree(tmp / "bundle", args.keep / "bundle")
+            shutil.copy(wav, args.keep / "audio.wav")
+            (args.keep / "words.txt").write_text("".join(f"{w}\n" for w in expected))
     for a, b in zip(expected, got):
         assert a == b, f"expected {a!r}, got {b!r}"
     assert len(expected) == len(got), f"expected {len(expected)} words, got {len(got)}"

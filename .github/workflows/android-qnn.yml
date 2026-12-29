@@ -39,7 +39,12 @@ jobs:
             | tar xz -C "$RUNNER_TEMP"
           cmake -S qnn/runner/tests -B "$RUNNER_TEMP/qnn-bundle-tests" \
             -DONNXRUNTIME_ROOT="$RUNNER_TEMP/onnxruntime-linux-x64-$version"
-          cmake --build "$RUNNER_TEMP/qnn-bundle-tests" --target graphon_onnx
+          cmake --build "$RUNNER_TEMP/qnn-bundle-tests" --target graphon_onnx graphon_jni
           cargo build --release --locked -p graphon --features cli --bin graphon
           uv run qnn/graphon/test_export.py --reference target/release/graphon \
-            --runner "$RUNNER_TEMP/qnn-bundle-tests/graphon_onnx"
+            --runner "$RUNNER_TEMP/qnn-bundle-tests/graphon_onnx" --keep "$RUNNER_TEMP/graphon-test"
+      - name: Graphon Android library, its JNI layer on ONNX Runtime
+        working-directory: qnn/android
+        run: |
+          GRAPHON_TEST_DIR="$RUNNER_TEMP/graphon-test" GRAPHON_JNI_DIR="$RUNNER_TEMP/qnn-bundle-tests" \
+            ./gradlew :graphon:testDebugUnitTest -PgraphonQnn=true --console=plain

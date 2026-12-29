@@ -1,8 +1,8 @@
 # Graphon on Qualcomm NPUs
 
 Tools that export a Graphon checkpoint for QNN's HTP backend, and the `graphon` command in
-`qnn/runner` that streams audio through the result. Graphlet, the voice activity heads and an
-Android library are not covered.
+`qnn/runner` that streams audio through the result. Android apps use the same runner through the
+[library](#android) in `qnn/android/graphon`. Graphlet and the voice activity heads are not covered.
 
 **Status:** on the Arduino VENTUNO Q (QCS8275, Hexagon v75, QAIRT 2.51), the NPU writes the same
 words at the same times as the `graphon` crate on two English clips, of 9 s and 38 s. No other SoC
@@ -49,6 +49,46 @@ bundle without an NPU.
 The runner owns the stream's state: the two attention caches, as rings that a stream of any length
 goes round, and the convs' past input. Host buffers are fp16, shared with the NPU.
 
+## Android
+
+`qnn/android/graphon` is a Kotlin library over the runner, for Android 12 or newer on ARM64. It is
+not published, and the Phonon library does not include it: `-PgraphonQnn=true` builds it alone.
+It needs the same tools as [Phonon's](../android/README.md#build-the-package), without Rust.
+
+```sh
+cd qnn/android
+QAIRT_ROOT=/path/to/qairt/2.51.0.260929 ./gradlew :graphon:assembleRelease -PgraphonQnn=true
+```
+
+Add `graphon/build/outputs/aar/graphon-release.aar` to an app, with the runtime it loads. The
+runtime's DSP libraries must be extracted files:
+
+```kotlin
+android { packaging { jniLibs { useLegacyPackaging = true } } }
+dependencies {
+    implementation(files("libs/graphon-release.aar"))
+    implementation("com.qualcomm.qti:qnn-runtime:2.51.0")
+}
+```
+
+Load once on a worker thread, then run one session at a time:
+
+```kotlin
+val graphon = Graphon.load(context, File(bundleDirectory))
+val session = graphon.session()
+while (recording) {
+    // Mono floats in [-1, 1] at graphon.sampleRate, 24 kHz. The library does not resample.
+    for (word in session.push(readAudio())) show(word.text, word.start, word.end)
+}
+session.finish().forEach { show(it.text, it.start, it.end) }
+graphon.close()
+```
+
+`push` returns the words finished so far and `finish` the last ones, with their times in seconds
+from the session's start. An error ends the session, not the model. The bundle must list the
+phone's `Build.SOC_MODEL` in `soc_models`. On another phone `load` fails: there is no CPU fallback.
+To run on the CPU, use [`android/Graphon.kt`](../../android/README.md) with a normal export.
+
 ## Test
 
 `test_export.py` compares the runner, on ONNX Runtime, with the `graphon` command: both must write
@@ -64,3 +104,14 @@ uv run qnn/graphon/test_export.py --reference target/release/graphon --runner bu
 
 ONNX Runtime computes in fp32 and the HTP in fp16. The trunk's activations reach about 450, whose
 square is past fp16's range, so its RMS norms scale their input down first.
+
+With `--keep DIR`, the same bundle, audio and words check the Android library on this machine's JVM:
+its Kotlin API and JNI layer, on ONNX Runtime. It needs a JDK and the Android SDK, and not QAIRT.
+Without the two variables only the session's rules are tested, on a fake model.
+
+```sh
+cmake --build build/qnn --target graphon_jni
+cd qnn/android
+GRAPHON_TEST_DIR=DIR GRAPHON_JNI_DIR=<absolute path of build/qnn> \
+  ./gradlew :graphon:testDebugUnitTest -PgraphonQnn=true
+```
