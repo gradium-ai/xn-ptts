@@ -22,6 +22,12 @@ impl<T: WithDTypeF, B: Backend> TrunkState<T, B> {
     pub fn taps(&self) -> &[Tensor<T, B>] {
         &self.taps
     }
+
+    /// Take the text token of a step's logits, which the next step reads.
+    pub(crate) fn choose(&mut self, logits: &[f32]) -> u32 {
+        self.prev_token = argmax(logits) as u32;
+        self.prev_token
+    }
 }
 
 pub struct Trunk<Q: BackendQ> {
@@ -93,6 +99,17 @@ impl<Q: BackendQ> Trunk<Q> {
         latent: &Tensor<Q::T, Q::B>,
         state: &mut TrunkState<Q::T, Q::B>,
     ) -> Result<u32> {
+        let logits = self.logits(latent, state)?.to::<f32>()?.to_vec()?;
+        Ok(state.choose(&logits))
+    }
+
+    /// A step up to its text logits, `[1, 1, card]`, left on the device. The step ends with
+    /// [`TrunkState::choose`] on their values, before the next one.
+    pub(crate) fn logits(
+        &self,
+        latent: &Tensor<Q::T, Q::B>,
+        state: &mut TrunkState<Q::T, Q::B>,
+    ) -> Result<Tensor<Q::T, Q::B>> {
         let cfg = &self.cfg.layer;
         let mut x = self.io.input(state.prev_token, state.step, latent)?;
         let (cos, sin) = rope_tables(cfg.head_dim, cfg.max_period, state.step, &self.device)?;
@@ -104,8 +121,6 @@ impl<Q: BackendQ> Trunk<Q> {
             }
         }
         state.step += 1;
-        let logits = self.io.head(&x)?.to::<f32>()?.to_vec()?;
-        state.prev_token = argmax(&logits) as u32;
-        Ok(state.prev_token)
+        self.io.head(&x)
     }
 }

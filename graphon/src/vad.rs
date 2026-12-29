@@ -113,6 +113,13 @@ impl<Q: BackendQ> Vad<Q> {
     /// layers' outputs at one step.
     #[tracing::instrument(name = "vad", skip_all)]
     pub fn inactivity(&self, taps: &[Tensor<Q::T, Q::B>]) -> Result<Vec<f32>> {
+        // One read back for all the heads.
+        Ok(no_speech(&self.probs(taps)?.to::<f32>()?.to_vec()?))
+    }
+
+    /// The heads' probabilities, left on the device: `[1, 1, 2 * heads]`, each head's pair in
+    /// turn.
+    pub(crate) fn probs(&self, taps: &[Tensor<Q::T, Q::B>]) -> Result<Tensor<Q::T, Q::B>> {
         let x = self.mixer.forward(taps)?;
         let mut probs = Vec::with_capacity(self.heads.len());
         for head in &self.heads {
@@ -123,8 +130,11 @@ impl<Q: BackendQ> Vad<Q> {
             }
             probs.push(head.linear.forward(&y)?.softmax()?);
         }
-        // One read back for all the heads: [1, 1, 2 * heads], each head's pair in turn.
-        let probs = Tensor::cat(&probs.iter().collect::<Vec<_>>(), 2)?.to::<f32>()?.to_vec()?;
-        Ok(probs.chunks(2).map(|p| p[0]).collect())
+        Tensor::cat(&probs.iter().collect::<Vec<_>>(), 2)
     }
+}
+
+/// Each window's probability of no speech, from the values of [`Vad::probs`].
+pub(crate) fn no_speech(probs: &[f32]) -> Vec<f32> {
+    probs.chunks(2).map(|p| p[0]).collect()
 }

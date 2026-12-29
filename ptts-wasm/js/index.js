@@ -6,7 +6,7 @@
 
 import { DEFAULT_MODEL, resolveHubModel } from './hub.js';
 import { concatPcm, encodeWav } from './wav.js';
-import { WorkerClient, checkQuantAndThreads, isUrl, resolveUrl, wasmUrls } from './client.js';
+import { WorkerClient, checkDevice, checkQuantAndThreads, isUrl, resolveUrl, wasmUrls } from './client.js';
 
 export { clearCache } from './fetch.js';
 export { DEFAULT_MODEL } from './hub.js';
@@ -76,9 +76,7 @@ export class PhononTTS {
       throw new TypeError(`lang is required: one of ${LANGS.map((l) => `'${l}'`).join(', ')}`);
     }
     checkQuantAndThreads(quant, threads);
-    if (device !== undefined && device !== 'auto' && device !== 'webgpu' && device !== 'cpu') {
-      throw new TypeError(`device must be 'auto', 'webgpu' or 'cpu', got ${JSON.stringify(device)}`);
-    }
+    checkDevice(device);
     if (device === 'webgpu' && quant !== 'q8') {
       throw new TypeError("device 'webgpu' needs quant 'q8': f32 weights cannot be quantized on the GPU");
     }

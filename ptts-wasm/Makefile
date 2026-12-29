@@ -1,8 +1,8 @@
 .PHONY: build profiling demo serve test clean check-wasm-opt check-cargo-about check-model-dir check-threads-toolchain threads-toolchain
 
 WASM_PACK_ARGS = --target web --no-pack --out-dir pkg/wasm --out-name phonon_tts
-# The modules run the model on the CPU, on one thread or several. WebGPU is not in them: the
-# package's own engine in js/gpu/ runs it, with the single-threaded module preparing the text.
+# These modules run the model on the CPU, on one thread or several. Phonon's WebGPU engine is not
+# in them: it is the package's own, in js/gpu/, with the single-threaded module preparing the text.
 
 # The threaded build, in pkg/wasm-threads/. Wasm threads share memory, which needs std itself
 # rebuilt with atomics, so this one uses a pinned nightly with rust-src. Shared memory also
@@ -34,19 +34,26 @@ THREADS_SIMD_WASM_PACK = RUSTUP_TOOLCHAIN=$(THREADS_TOOLCHAIN) \
 	wasm-pack build --target web --no-pack --out-dir pkg/wasm-threads-simd --out-name phonon_tts --release \
 	-- --features threads -Z build-std=std,panic_abort
 
+# Graphon on WebGPU, in pkg/wasm-webgpu/: one thread, and without Relaxed SIMD, so that one module
+# runs in every browser. The GPU does the work.
+WEBGPU_WASM_PACK = RUSTFLAGS='$(SIMD_RUSTFLAGS)' CARGO_TARGET_DIR=../target/wasm-simd \
+	wasm-pack build --target web --no-pack --out-dir pkg/wasm-webgpu --out-name phonon_tts --release \
+	-- --features webgpu
+
 # The licence notices of every crate compiled into the modules, which the package ships beside
-# them: the threaded build's features cover the single-threaded one's.
-LICENSES = cargo about generate --locked --fail --features threads \
+# them: these features cover every build's.
+LICENSES = cargo about generate --locked --fail --features threads,webgpu \
 	-c about.toml about.hbs -o pkg/THIRD_PARTY_LICENSES.md
 
-# The `phonon-tts` npm package, ready to publish from pkg/: both builds, each with and without
-# Relaxed SIMD, the JS around them and the third-party licence notices.
+# The `phonon-tts` npm package, ready to publish from pkg/: both CPU builds, each with and without
+# Relaxed SIMD, the WebGPU one for Graphon, the JS around them and the third-party licence notices.
 build: check-wasm-opt check-threads-toolchain check-cargo-about
 	rm -rf pkg
 	wasm-pack build $(WASM_PACK_ARGS) --release
 	$(THREADS_WASM_PACK)
 	$(SIMD_WASM_PACK)
 	$(THREADS_SIMD_WASM_PACK)
+	$(WEBGPU_WASM_PACK)
 	$(LICENSES)
 	node scripts/pack.mjs pkg
 

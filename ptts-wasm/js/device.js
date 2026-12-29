@@ -10,6 +10,9 @@
 // to the host, which a browser cannot do. Under `'auto'` the CPU is used instead of a
 // software fallback adapter, when the WebGPU engine cannot run the checkpoint (`settleDevice`),
 // and when WebGPU fails to start.
+//
+// `GraphonSTT` chooses by the same rules, with an engine of its own (the `wasm-webgpu/` build)
+// that also runs f32 weights.
 
 /**
  * @param {object} env
@@ -18,13 +21,14 @@
  * @param {boolean} env.hasWebGpu Whether `navigator.gpu.requestAdapter()` returned one.
  * @param {boolean} [env.fallbackAdapter] Whether that adapter is a software fallback, which
  *   would run slower than the CPU path.
+ * @param {boolean} [env.runsF32] Whether the engine also takes f32 weights: Graphon's does.
  * @returns {{ device: 'webgpu' | 'cpu', reason: string }} The device to try first, and why.
  */
-export function chooseDevice({ requested, quant, hasWebGpu, fallbackAdapter = false }) {
+export function chooseDevice({ requested, quant, hasWebGpu, fallbackAdapter = false, runsF32 = false }) {
   if (requested === undefined) return { device: 'cpu', reason: 'default' };
   if (requested === 'cpu') return { device: 'cpu', reason: 'requested' };
   if (requested === 'webgpu') return { device: 'webgpu', reason: 'requested' };
-  if (quant !== 'q8') return { device: 'cpu', reason: 'WebGPU needs q8 weights' };
+  if (quant !== 'q8' && !runsF32) return { device: 'cpu', reason: 'WebGPU needs q8 weights' };
   if (!hasWebGpu) return { device: 'cpu', reason: 'this browser offers no WebGPU adapter' };
   if (fallbackAdapter) return { device: 'cpu', reason: "the browser's WebGPU adapter is a software fallback" };
   return { device: 'webgpu', reason: "'auto', and the browser has a WebGPU adapter" };
@@ -43,7 +47,7 @@ export function chooseDevice({ requested, quant, hasWebGpu, fallbackAdapter = fa
 export function settleDevice({ requested, choice, unsupported }) {
   if (choice.device !== 'webgpu' || unsupported === null) return choice;
   if (requested === 'webgpu') return { error: unsupported };
-  return { device: 'cpu', reason: unsupported, warning: `${unsupported}; generating on the CPU instead` };
+  return { device: 'cpu', reason: unsupported, warning: `${unsupported}; running on the CPU instead` };
 }
 
 /** Whether `bytes` is a GGUF file: the only weights WebGPU can load. */

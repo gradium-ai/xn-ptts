@@ -37,3 +37,6 @@ default = []
 # Generation on several CPU threads. Needs a nightly toolchain with std rebuilt for atomics,
 # and a page that is cross-origin isolated: see the `threads-toolchain` target in the Makefile.
 threads = ["dep:rayon", "dep:wasm-bindgen-rayon"]
+# `GpuTranscriber`: Graphon on WebGPU, through xn's backend. A build of its own, so the CPU ones
+# do not carry it. Phonon's WebGPU engine is not here: it is the package's `js/gpu/`.
+webgpu = ["graphon/webgpu", "xn/webgpu"]

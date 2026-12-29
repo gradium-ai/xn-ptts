@@ -42,11 +42,17 @@ accelerate = ["xn/accelerate", "ptts/accelerate"]
 metal = ["xn/metal", "ptts/metal"]
 kai = ["xn/kai", "ptts/kai"]
 cuda = ["xn/cuda", "ptts/cuda"]
+# `transcriber::Transcriber::load_webgpu`: Graphon on xn's WebGPU backend, for the browser.
+webgpu = ["xn/webgpu", "ptts/webgpu"]
 
 [[bin]]
 name = "graphon"
 path = "src/bin/graphon/main.rs"
 required-features = ["cli"]
+
+[[test]]
+name = "webgpu_matches_cpu"
+required-features = ["webgpu"]
 
 [[example]]
 name = "transcribe"
