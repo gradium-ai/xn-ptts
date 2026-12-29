@@ -283,6 +283,13 @@ fn inline_decode_repeats_a_seeded_generation_bit_for_bit() {
         assert!(bits(synth.say(text).unwrap()) == first, "run {run} differs from the first");
     }
 
+    // A reusable session keeps extra prompt headroom. The smaller one-shot cache
+    // must produce exactly the same samples, including after a chunk reset.
+    let opts = ptts::synth::SpeechOptions::default().seed(42).max_tokens_per_chunk(8);
+    let session = synth.session_default(&opts).unwrap();
+    let text = "Hello. Here is another sentence. Goodbye.";
+    assert!(bits(synth.say_with(text, &opts).unwrap()) == bits(session.say(text).unwrap()));
+
     // The limiter spans chunk boundaries. Its delay must be skipped and flushed only once.
     use ptts::comp::{AudioModule, Chain, LimiterConfig, ModuleConfig};
     let text = "One sentence. Another sentence.";
