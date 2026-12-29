@@ -76,7 +76,11 @@ Java_ai_gradium_graphon_QnnNative_push(JNIEnv *env, jobject, jlong handle,
                                        jfloatArray samples) {
   try {
     std::vector<float> pcm(env->GetArrayLength(samples));
-    env->GetFloatArrayRegion(samples, 0, pcm.size(), pcm.data());
+    if (!pcm.empty()) {
+      env->GetFloatArrayRegion(samples, 0, pcm.size(), pcm.data());
+      if (env->ExceptionCheck())
+        return nullptr;
+    }
     std::vector<graphon::Word> words;
     model(handle).push(pcm.data(), pcm.size(),
                        [&](const graphon::Word &w) { words.push_back(w); });

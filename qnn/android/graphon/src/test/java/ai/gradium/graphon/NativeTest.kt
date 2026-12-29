@@ -30,6 +30,7 @@ class NativeTest {
             model.session().use { it.push(samples.copyOf(samples.size / 2)) } // Leaves nothing behind.
             for (piece in listOf(777, samples.size)) {
                 val session = model.session()
+                assertTrue(session.push(FloatArray(0)).isEmpty())
                 val words = (samples.indices step piece).flatMap {
                     session.push(samples.copyOfRange(it, minOf(it + piece, samples.size)))
                 }
