@@ -359,6 +359,37 @@ impl<T: WithDTypeF, B: Backend> SEANetDecoder<T, B> {
         z: &Tensor<T, B>,
         state: &mut SEANetDecoderState<T, B>,
     ) -> Result<Tensor<T, B>> {
+        // Upsampling expands a single latent step into many samples. Bound the
+        // temporary feature maps without changing the transformer batch. Each
+        // causal convolution already carries its history across calls.
+        const BLOCK: usize = 64;
+        let steps = z.dim(2usize)?;
+        if cfg!(all(
+            target_arch = "aarch64",
+            any(
+                all(target_os = "macos", feature = "accelerate"),
+                all(target_os = "linux", not(feature = "kai")),
+            )
+        )) && steps > BLOCK
+            && steps.is_multiple_of(16)
+            && self.init_conv.conv.q8.is_none()
+            && (z as &dyn std::any::Any).is::<Tensor<f32, xn::CpuDevice>>()
+        {
+            let mut pcm = Vec::with_capacity(steps.div_ceil(BLOCK));
+            for start in (0..steps).step_by(BLOCK) {
+                let block = z.narrow(2, start..(start + BLOCK).min(steps))?.contiguous()?;
+                pcm.push(self.forward_block(&block, state)?);
+            }
+            return Tensor::cat(&pcm.iter().collect::<Vec<_>>(), 2);
+        }
+        self.forward_block(z, state)
+    }
+
+    fn forward_block(
+        &self,
+        z: &Tensor<T, B>,
+        state: &mut SEANetDecoderState<T, B>,
+    ) -> Result<Tensor<T, B>> {
         let mut z = self.init_conv.forward(z, &mut state.init_conv_state)?;
         for (layer, (up_state, res_states)) in self.layers.iter().zip(state.layer_states.iter_mut())
         {
@@ -378,6 +409,59 @@ mod tests {
     use super::*;
     use xn::CpuDevice;
     use xn::nn::VB;
+
+    #[test]
+    fn decoder_blocks_preserve_samples_and_the_next_call() -> Result<()> {
+        // One upsampler with overlap, causal convolutions on either side.
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape) in [
+            ("0.conv.weight", vec![16, 16, 3]),
+            ("0.conv.bias", vec![16]),
+            ("2.convtr.weight", vec![16, 8, 8]),
+            ("2.convtr.bias", vec![8]),
+            ("4.conv.weight", vec![1, 8, 3]),
+            ("4.conv.bias", vec![1]),
+        ] {
+            let start = data.len();
+            for i in 0..shape.iter().product::<usize>() {
+                data.extend(((i as f32 * 0.31).sin() * 0.1).to_le_bytes());
+            }
+            header.insert(
+                format!("model.{name}"),
+                serde_json::json!({
+                    "dtype":"F32","shape":shape,"data_offsets":[start,data.len()]
+                }),
+            );
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let bytes = [(header.len() as u64).to_le_bytes().as_slice(), &header, &data].concat();
+        let vb = VB::from_bytes(vec![bytes], CpuDevice)?.root();
+        let decoder = SEANetDecoder::<f32, CpuDevice>::load(
+            &vb,
+            1,
+            16,
+            8,
+            0,
+            &[4],
+            3,
+            3,
+            3,
+            2,
+            PadMode::Replicate,
+            2,
+        )?;
+        let mut state = decoder.init_state(1)?;
+        let mut reference = decoder.init_state(1)?;
+        for steps in [144, 16, 256, 32] {
+            let samples = (0..16 * steps).map(|i| (i as f32 * 0.041).cos()).collect();
+            let input = Tensor::from_vec(samples, (1, 16, steps), &CpuDevice)?;
+            let want = decoder.forward_block(&input, &mut reference)?;
+            let got = decoder.forward(&input, &mut state)?;
+            assert_eq!(got.to_vec()?, want.to_vec()?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_compress_outside_1_to_the_width_is_an_error() {
