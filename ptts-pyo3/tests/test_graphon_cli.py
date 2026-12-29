@@ -80,6 +80,7 @@ def test_the_command_is_installed():
         (["--model", "m"], 2, "FILE"),
         (["--model", "m", "-", "a.wav"], 2, "alone"),
         (["--model", "m", "-", "--rate", "0"], 2, "--rate"),
+        (["--model", "m", "-", "--threads", "-1"], 2, "--threads must not be negative"),
         (["--model", "m", "-", "--quant", "q4k"], 2, "q4k"),
         (["--model", "m", "-", "--device", "metal"], 2, "metal"),
         (["--model", "m", "missing.wav"], 1, "no audio file at missing.wav"),

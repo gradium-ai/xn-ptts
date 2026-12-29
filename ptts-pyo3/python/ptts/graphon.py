@@ -119,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("- reads standard input, alone")
     if args.rate <= 0:
         parser.error("--rate must be positive")
+    if args.threads is not None and args.threads < 0:
+        parser.error("--threads must not be negative")
 
     # UTF-8 with bare newlines everywhere, as the native command writes: a pipe on Windows would
     # otherwise get the ANSI code page, which most languages do not fit in.
@@ -128,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
             if path != "-" and not os.path.isfile(path):
                 raise FileNotFoundError(f"no audio file at {path}")
         threads = args.threads
+        # xn reads the configured count or available CPUs without starting the thread pool.
         set_num_threads(min(DEFAULT_THREADS, get_num_threads()) if threads is None else threads)
         stt = STT(args.model, device=args.device, quant=args.quant)
         if args.inputs == ["-"]:
@@ -144,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         print("interrupted", file=sys.stderr)
         return 130
     except Exception as e:  # noqa: BLE001 -- a CLI reports, it does not re-raise
-        print(f"{type(e).__name__}: {e}", file=sys.stderr)
+        print(f"Error: {e}", file=sys.stderr)
         return 1
     return 0
 
