@@ -555,13 +555,13 @@ impl<Q: BackendQ> SynthOf<Q> {
         Ok(state)
     }
 
-    /// Reserve at least the standard prompt headroom for automatically sized sessions.
-    fn prompt_budget(&self, settings: &Defaults) -> Result<usize> {
+    /// Voice prefix length, including the speaker sink even when no voice is selected.
+    fn voice_prompt_len(&self, settings: &Defaults) -> Result<usize> {
         let frames = match self.voice_for(settings.voice.as_deref())? {
             Some((_, voice)) => voice.emb.dim(1usize)?,
             None => 0,
         };
-        Ok(self.model.voice_prompt_len(frames).max(plan::PROMPT_SEQ_HEADROOM))
+        Ok(self.model.voice_prompt_len(frames))
     }
 
     fn prime(&self, voice: &Voice<Q>, cfg_on: bool) -> Result<Primed<Q>> {
@@ -790,7 +790,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     fn session_default(&self, opts: &SpeechOptions) -> Result<Session> {
         let settings = resolve(&self.defaults, opts)?;
         let tokens = settings.max_tokens_per_chunk.min(plan::MAX_FIT_TOKENS);
-        let seq_budget = self.prompt_budget(&settings)?
+        let seq_budget = self.voice_prompt_len(&settings)?.max(plan::PROMPT_SEQ_HEADROOM)
             + tokens
             + plan::frame_budget(tokens, self.cfg.mimi.frame_rate);
         Ok(Session(Box::new(self.session_at(&settings, seq_budget)?)))
@@ -840,7 +840,9 @@ impl<Q: BackendQ> SynthOf<Q> {
             settings.normalize,
             Some(plan::MAX_FIT_TOKENS),
         )?;
-        let seq_budget = self.prompt_budget(&settings)? + plan::chunk_budget(&chunks);
+        // Only these chunks will use this cache. Allow one row for the text sink or
+        // CFG padding. BOS already counts as the first frame in the chunk budget.
+        let seq_budget = self.voice_prompt_len(&settings)? + 1 + plan::chunk_budget(&chunks);
         self.session_at(&settings, seq_budget)?.stream_chunks(chunks, rng, full_batches)
     }
 }
