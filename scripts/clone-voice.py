@@ -23,8 +23,9 @@ from pathlib import Path
 import requests
 
 API = "https://api.gradium.ai/api"
-# Every Phonon checkpoint uses the same voice files, so any model name the API knows will do.
-MODEL = "default"
+# The voice encoder every Phonon checkpoint takes (its config's embeddings_ext). The API's
+# "default" labels the same voice data with another encoder, which ptts refuses.
+MODEL = "ba7a5a45@300"
 # Seconds to wait for each request.
 TIMEOUT = 60
 
