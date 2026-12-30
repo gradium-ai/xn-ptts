@@ -24,6 +24,8 @@ pub mod tokenizer;
 pub mod transcriber;
 pub mod trunk;
 pub mod vad;
+#[cfg(feature = "webgpu")]
+mod webgpu;
 pub mod words;
 
 use checkpoint::Checkpoint;

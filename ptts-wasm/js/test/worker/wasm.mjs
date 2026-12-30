@@ -112,6 +112,20 @@ export class Transcriber {
   }
 }
 
+/** The `wasm-webgpu/` build's: it makes its device itself, and answers with promises. */
+export class GpuTranscriber extends Transcriber {
+  static async load(config, tokenizer, weights, encoder, quant) {
+    for (const b of [config, tokenizer, weights, encoder]) bytesOf(b);
+    await new GPUAdapter().requestDevice();
+    if (fake().gpuFails) throw new Error(fake().gpuFails);
+    fake().log.push(`GpuTranscriber.load ${quant}`);
+    return new GpuTranscriber();
+  }
+  async session(rate) {
+    return new GpuTranscriberSession(rate);
+  }
+}
+
 class TranscriberSession {
   constructor(rate) {
     this.rate = rate;
@@ -134,5 +148,29 @@ class TranscriberSession {
   }
   free() {
     fake().log.push('session.free');
+  }
+}
+
+class GpuTranscriberSession extends TranscriberSession {
+  /** As wasm-bindgen's: a second call, or `free`, while one is pending throws. */
+  async #alone(call) {
+    this.idle();
+    this.busy = true;
+    await new Promise((resolve) => setImmediate(resolve));
+    this.busy = false;
+    return call();
+  }
+  idle() {
+    if (this.busy) throw new Error('recursive use of an object');
+  }
+  push(pcm) {
+    return this.#alone(() => super.push(pcm));
+  }
+  flush() {
+    return this.#alone(() => super.flush());
+  }
+  free() {
+    this.idle();
+    super.free();
   }
 }

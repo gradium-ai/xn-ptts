@@ -218,6 +218,15 @@ export interface SpeechLoadOptions
   > {
   /** Required. Where the export's files are, or a public Hugging Face repo, `'hf://owner/name'`. */
   model: SpeechModelSpec | string;
+  /**
+   * Where the model runs. Default `'cpu'`. `'webgpu'` runs Graphon on the GPU, and rejects if it
+   * cannot start or the export is a Graphlet. `'auto'` uses the GPU for a Graphon when the browser
+   * has a hardware WebGPU adapter, and the CPU otherwise or if WebGPU fails to start.
+   * {@link GraphonSTT.deviceReason} says why. On WebGPU, `'q8'` needs GGUF files.
+   */
+  device?: 'auto' | 'webgpu' | 'cpu';
+  /** Where `wasm-webgpu/phonon_tts_bg.wasm` is, when it is not beside the worker. */
+  webgpuWasmUrl?: string | URL;
 }
 
 /** A word (sometimes a few short ones), and about where it starts and ends in the audio, in seconds. */
@@ -227,7 +236,7 @@ export interface TranscribedWord {
   end: number;
 }
 
-/** Speech to text with Graphon or Graphlet, on the CPU, in a worker. */
+/** Speech to text with Graphon or Graphlet, in a worker: on the CPU, or Graphon on WebGPU. */
 export declare class GraphonSTT {
   /** Download (or read from cache) an export and start it in a worker. */
   static load(options: SpeechLoadOptions): Promise<GraphonSTT>;
@@ -238,8 +247,12 @@ export declare class GraphonSTT {
   readonly delay: number;
   /** The windows of the end-of-turn heads, in seconds; empty for a model without them. */
   readonly inactivityWindows: number[];
-  /** CPU threads the model runs on. */
+  /** CPU threads the model runs on; 1 on WebGPU. */
   readonly threads: number;
+  /** Where the model runs. */
+  readonly device: 'webgpu' | 'cpu';
+  /** Why it runs there. */
+  readonly deviceReason: string;
   /** Start a stream of audio at `sampleRate` Hz, the model's own when left out. */
   session(options?: { sampleRate?: number }): Promise<GraphonSession>;
   /** Transcribe a whole recording through a session of its own. */

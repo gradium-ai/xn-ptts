@@ -91,6 +91,10 @@ after it. The silence it runs, a little at the start and that of each flush, is 
 is reported for it and every time leaves it out. The WebSocket and OpenAI-compatible servers
 run their speech-to-text on it, and so does `ptts.STT` in Python.
 
+With the `webgpu` feature, `Transcriber::load_webgpu` runs Graphon on xn's WebGPU backend, which is
+what the browser package does. A browser's GPU results can only be awaited, so there the sessions
+are driven with `session_async`, `push_async` and `flush_async`.
+
 ## The token stream
 
 Both models' streams implement `SpeechStream`, for code that runs either. `push` takes audio

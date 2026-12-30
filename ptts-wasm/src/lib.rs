@@ -17,6 +17,8 @@
 //!   weights from the GGUF itself, so they never enter this module's memory.
 
 mod stt;
+#[cfg(feature = "webgpu")]
+mod stt_gpu;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

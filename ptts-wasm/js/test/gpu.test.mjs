@@ -173,7 +173,7 @@ test('settleDevice: a refusal is an error under webgpu, the CPU with a warning u
   assert.deepEqual(settleDevice({ requested: 'webgpu', choice, unsupported: 'the WebGPU engine does not run x' }), { error: 'the WebGPU engine does not run x' });
   const auto = { device: 'webgpu', reason: "'auto', and the browser has a WebGPU adapter" };
   assert.deepEqual(settleDevice({ requested: 'auto', choice: auto, unsupported: 'the WebGPU engine does not run x' }), {
-    device: 'cpu', reason: 'the WebGPU engine does not run x', warning: 'the WebGPU engine does not run x; generating on the CPU instead',
+    device: 'cpu', reason: 'the WebGPU engine does not run x', warning: 'the WebGPU engine does not run x; running on the CPU instead',
   });
   const cpu = { device: 'cpu', reason: 'default' };
   assert.equal(settleDevice({ requested: undefined, choice: cpu, unsupported: 'x' }), cpu);

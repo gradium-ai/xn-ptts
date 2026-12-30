@@ -5,6 +5,7 @@
 const FAKES = {
   './wasm/phonon_tts.js': './wasm.mjs',
   './wasm-threads/phonon_tts.js': './wasm.mjs',
+  './wasm-webgpu/phonon_tts.js': './wasm.mjs',
   './gpu/engine.js': './engine.mjs',
 };
 

@@ -115,14 +115,22 @@ export function checkQuantAndThreads(quant, threads) {
   }
 }
 
+/** The `device` option, checked as both `load`s take it. */
+export function checkDevice(device) {
+  if (device !== undefined && device !== 'auto' && device !== 'webgpu' && device !== 'cpu') {
+    throw new TypeError(`device must be 'auto', 'webgpu' or 'cpu', got ${JSON.stringify(device)}`);
+  }
+}
+
 /** The options saying where the wasm modules are, made absolute for the worker. */
-export function wasmUrls({ wasmUrl, threadsWasmUrl, simdWasmUrl, threadsSimdWasmUrl }) {
+export function wasmUrls({ wasmUrl, threadsWasmUrl, simdWasmUrl, threadsSimdWasmUrl, webgpuWasmUrl }) {
   const url = (u) => (u ? resolveUrl(u) : undefined);
   return {
     wasmUrl: url(wasmUrl),
     threadsWasmUrl: url(threadsWasmUrl),
     simdWasmUrl: url(simdWasmUrl),
     threadsSimdWasmUrl: url(threadsSimdWasmUrl),
+    webgpuWasmUrl: url(webgpuWasmUrl),
   };
 }
 

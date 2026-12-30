@@ -8,11 +8,48 @@ use wasm_bindgen::prelude::*;
 
 use crate::js_err;
 
+/// `"q8"` or `"f32"`, as both transcribers take it.
+pub(crate) fn weights_format(quant: &str) -> std::result::Result<Weights, JsError> {
+    match quant {
+        "q8" => Ok(Weights::Q8),
+        "f32" => Ok(Weights::Float),
+        other => Err(JsError::new(&format!("unsupported quantization '{other}'"))),
+    }
+}
+
+/// What a page asks of a loaded model, the same on the CPU and on WebGPU.
+macro_rules! info_methods {
+    ($transcriber:ty) => {
+        #[wasm_bindgen]
+        impl $transcriber {
+            /// The rate of the audio the model reads, in Hz. Sessions take any rate and resample
+            /// it.
+            pub fn sample_rate(&self) -> usize {
+                self.inner.info().sample_rate
+            }
+
+            /// Seconds the words run behind the audio.
+            pub fn delay(&self) -> f64 {
+                self.inner.info().delay_s()
+            }
+
+            /// The windows of the end-of-turn heads, in seconds; empty for a model without them.
+            pub fn inactivity_windows(&self) -> Vec<f32> {
+                self.inner.info().vad_windows.clone()
+            }
+        }
+    };
+}
+#[cfg(feature = "webgpu")]
+pub(crate) use info_methods;
+
 /// A loaded speech-to-text model.
 #[wasm_bindgen]
 pub struct Transcriber {
     inner: graphon::transcriber::Transcriber,
 }
+
+info_methods!(Transcriber);
 
 #[wasm_bindgen]
 impl Transcriber {
@@ -26,30 +63,11 @@ impl Transcriber {
         encoder: Option<Vec<u8>>,
         quant: &str,
     ) -> std::result::Result<Transcriber, JsError> {
-        let quant = match quant {
-            "q8" => Weights::Q8,
-            "f32" => Weights::Float,
-            other => return Err(JsError::new(&format!("unsupported quantization '{other}'"))),
-        };
+        let quant = weights_format(quant)?;
         let files = InMemory { config: config_json, tokenizer: tokenizer_json, weights, encoder };
         let inner =
             graphon::transcriber::Transcriber::load_in_memory(files, quant).map_err(js_err)?;
         Ok(Transcriber { inner })
-    }
-
-    /// The rate of the audio the model reads, in Hz. Sessions take any rate and resample it.
-    pub fn sample_rate(&self) -> usize {
-        self.inner.info().sample_rate
-    }
-
-    /// Seconds the words run behind the audio.
-    pub fn delay(&self) -> f64 {
-        self.inner.info().delay_s()
-    }
-
-    /// The windows of the end-of-turn heads, in seconds; empty for a model without them.
-    pub fn inactivity_windows(&self) -> Vec<f32> {
-        self.inner.info().vad_windows.clone()
     }
 
     /// Starts a stream of audio at `sample_rate` Hz.
@@ -93,7 +111,7 @@ impl TranscriberSession {
 }
 
 /// A word event as `{ text, start, end }`; steps are dropped.
-fn collect(words: &js_sys::Array, event: Event) {
+pub(crate) fn collect(words: &js_sys::Array, event: Event) {
     if let Event::Word { text, start_s, stop_s } = event {
         let word = js_sys::Object::new();
         let set = |key: &str, value: JsValue| js_sys::Reflect::set(&word, &key.into(), &value);

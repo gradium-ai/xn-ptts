@@ -252,6 +252,11 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+simd128
         run: cargo check -p ptts-wasm --target wasm32-unknown-unknown --all-targets
+      # Graphon on WebGPU, a module of its own, built without Relaxed SIMD only.
+      - name: Check the WebGPU build
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: cargo check -p ptts-wasm --target wasm32-unknown-unknown --features webgpu
       # The JS wrapper that `phonon-tts` ships around this build. Its tests need neither a
       # browser nor a model; building the package itself is `npm-publish.yml`'s job.
       #

@@ -128,7 +128,7 @@ Every model needs its own `config.json` and `tokenizer.json`. Supply their URLs 
 
 ## Speech to text
 
-`GraphonSTT` turns speech into text on the device, with a Graphon export or one of the smaller Graphlet. It runs on the CPU in a worker of its own, on several threads when the page is cross-origin isolated (see [Threads](#threads)). There is no default model: `model` says where the export's files are, or names a public Hugging Face repo as `hf://owner/name[@revision]`.
+`GraphonSTT` turns speech into text on the device, with a Graphon export or one of the smaller Graphlet. It runs in a worker of its own, on the CPU unless you ask for WebGPU, on several threads when the page is cross-origin isolated (see [Threads](#threads)). There is no default model: `model` says where the export's files are, or names a public Hugging Face repo as `hf://owner/name[@revision]`.
 
 ```js
 import { GraphonSTT } from 'phonon-tts';
@@ -160,6 +160,8 @@ if (session.turnEnded()) for (const word of await session.flush()) show(word.tex
 Words come `stt.delay` seconds behind the audio, and the last ones of a turn at a `flush`, after which the session carries on. `turnEnded()` reads the export's end-of-turn heads; without them it is always false, so flush when your app decides the turn is over. `close()` frees a session.
 
 `quant: 'q8'`, the default, reads `model.q8.gguf` or quantizes float weights at load. The weights load into the worker's wasm memory, which never shrinks: the peak of loading, about twice the model's size, stays reserved until `dispose()`.
+
+Graphon WebGPU is available in local builds made with `make build GRAPHON_WEBGPU=1`. In that build, `device: 'webgpu'` runs Graphon on the GPU, and `load` rejects if it cannot start. `device: 'auto'` does so when the browser has a hardware WebGPU adapter, and uses the CPU otherwise. `stt.device` and `stt.deviceReason` report the selection. Graphlet runs on the CPU only. On the GPU, `q8` needs the `.q8.gguf` files, and `f32` works too. The separate `wasm-webgpu/` module loads on demand. After a GPU error or device loss, reload the model.
 
 ## How it runs
 

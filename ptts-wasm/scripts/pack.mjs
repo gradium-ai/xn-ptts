@@ -1,5 +1,6 @@
 // Assemble the `phonon-tts` npm package in `<out>` (default `pkg/`), around the wasm-pack
-// output already in `<out>/wasm/`, and in `<out>/wasm-threads/` when the threaded build ran.
+// output already in `<out>/wasm/`, and in `<out>/wasm-threads/` and `<out>/wasm-webgpu/` when
+// those builds ran.
 //
 // The version is not in `js/package.json`: it is stamped here from the workspace
 // `Cargo.toml`, so the npm package, the PyPI wheel and the crate cannot drift apart.
@@ -31,17 +32,26 @@ if (!version) {
 }
 
 const manifest = JSON.parse(readFileSync(join(js, 'package.json'), 'utf8'));
+const webgpuDir = join(out, 'wasm-webgpu');
+if (!existsSync(join(webgpuDir, 'phonon_tts_bg.wasm'))) {
+  // Bundlers resolve the worker's import even when running only the CPU path.
+  mkdirSync(webgpuDir, { recursive: true });
+  writeFileSync(join(webgpuDir, 'phonon_tts.js'), "export default function init() { throw new Error('Graphon WebGPU requires a local WebGPU build'); }\n");
+  delete manifest.exports['./wasm-webgpu/phonon_tts_bg.wasm'];
+  manifest.files = manifest.files.filter((file) => !file.startsWith('wasm-webgpu/') || file.endsWith('/phonon_tts.js'));
+}
 // `version` right after `name`, where npm and every reader expects it.
 const { name, ...rest } = manifest;
 writeFileSync(join(out, 'package.json'), JSON.stringify({ name, version, ...rest }, null, 2) + '\n');
 
-// Everything `files` names outside the two wasm builds and the licences comes from js/, so
+// Everything `files` names outside the wasm builds and the licences comes from js/, so
 // the copy list and the publish list cannot drift apart. A module added to one but not the
 // other would otherwise ship a package missing a file, and nothing here would say so.
 const fromJs = manifest.files.filter(
   (f) =>
     !f.startsWith('wasm/') &&
     !f.startsWith('wasm-threads/') &&
+    !f.startsWith('wasm-webgpu/') &&
     !f.startsWith('LICENSE') &&
     f !== 'THIRD_PARTY_LICENSES.md',
 );
@@ -63,6 +73,7 @@ if (!existsSync(join(out, 'THIRD_PARTY_LICENSES.md'))) {
 // subdirectory as that directory's .npmignore, and one there overrides `files`: left in
 // place, it would publish a package with no wasm in it.
 rmSync(join(out, 'wasm', '.gitignore'), { force: true });
+rmSync(join(out, 'wasm-webgpu', '.gitignore'), { force: true });
 
 // The threaded build, when there is one. `make profiling` builds without it, and the worker
 // then runs single threaded.

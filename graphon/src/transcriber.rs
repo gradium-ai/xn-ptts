@@ -21,8 +21,10 @@ use ptts::Tokenizer as _;
 #[cfg(not(target_arch = "wasm32"))]
 use ptts::synth::DeviceKind;
 use std::collections::HashMap;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use xn::{BackendQ, Result};
+use std::task::{Context, Poll, Waker};
+use xn::{BackendQ, Result, ThreadSafe};
 
 /// What a session needs to know about the model.
 #[derive(Clone, Debug)]
@@ -66,9 +68,20 @@ pub struct StepOut {
     pub inactivity: Vec<f32>,
 }
 
+/// `Send` on native; no bound in a browser, where WebGPU objects stay on the thread that made them
+/// (as [`xn::ThreadSafe`], which adds `Sync`).
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSend for T {}
+
 /// A loaded model, as a [`Transcriber`] drives it: implemented for Graphon and Graphlet, and by
-/// tests for fakes.
-pub trait Model: Send + Sync {
+/// tests for fakes. `Send + Sync`, except in a browser.
+pub trait Model: ThreadSafe {
     fn info(&self) -> &ModelInfo;
     /// A new stream on the model.
     fn stream(&self) -> Result<Box<dyn ModelStream>>;
@@ -77,10 +90,18 @@ pub trait Model: Send + Sync {
 }
 
 /// One stream: [`ModelInfo::frame_size`] samples in, the steps that ran out. A model whose steps
-/// need audio past their own frame returns them on a later push.
-pub trait ModelStream: Send {
+/// need audio past their own frame returns them on a later push. `Send`, except in a browser.
+pub trait ModelStream: MaybeSend {
     fn push(&mut self, frame: &[f32]) -> Result<Vec<StepOut>>;
+
+    /// [`ModelStream::push`] for a device whose results can only be awaited: WebGPU in a browser.
+    fn push_async<'a>(&'a mut self, frame: &'a [f32]) -> StepsFuture<'a> {
+        Box::pin(std::future::ready(self.push(frame)))
+    }
 }
+
+/// What [`ModelStream::push_async`] returns.
+pub type StepsFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<StepOut>>> + 'a>>;
 
 /// Error if this build has no `device`, or `weights` do not run on it: what can be refused before
 /// an export is downloaded. [`Transcriber::load`] checks this too, and then that the export's
@@ -182,6 +203,21 @@ impl Transcriber {
         Ok(Self { model, device: "cpu" })
     }
 
+    /// Load a Graphon export from its files' contents on `device`. `Weights::Q8` takes GGUF files
+    /// that `quantize` wrote, whose weights go to the GPU as they are, and `Weights::Float` runs
+    /// float weights in f32. A Graphlet is an error: it runs on the CPU only.
+    ///
+    /// In a browser, start its sessions and drive them with the `_async` calls. The others need
+    /// the GPU's results at once, which a browser cannot give, and return an error.
+    #[cfg(feature = "webgpu")]
+    pub fn load_webgpu(
+        files: InMemory,
+        weights: Weights,
+        device: xn::WebGpuDevice,
+    ) -> Result<Self> {
+        Ok(Self { model: crate::webgpu::load(files, weights, device)?, device: "webgpu" })
+    }
+
     /// A transcriber on a model of the caller's: a fake, in tests.
     pub fn from_model(model: Arc<dyn Model>) -> Self {
         Self { model, device: "cpu" }
@@ -191,13 +227,27 @@ impl Transcriber {
         self.model.info()
     }
 
-    /// `cpu`, `cuda`, `metal` or `vulkan`.
+    /// `cpu`, `cuda`, `metal`, `vulkan` or `webgpu`.
     pub fn device_name(&self) -> &'static str {
         self.device
     }
 
     /// A new session.
     pub fn session(&self, options: &SessionOptions) -> Result<Session> {
+        let (mut session, silence) = self.start(options)?;
+        session.feed(&silence, true, &mut |_| {})?;
+        Ok(session)
+    }
+
+    /// [`Transcriber::session`] on a device whose results can only be awaited.
+    pub async fn session_async(&self, options: &SessionOptions) -> Result<Session> {
+        let (mut session, silence) = self.start(options)?;
+        session.feed_async(&silence, true, &mut |_| {}).await?;
+        Ok(session)
+    }
+
+    /// A session, and the silence to feed it before the caller's audio.
+    fn start(&self, options: &SessionOptions) -> Result<(Session, Vec<f32>)> {
         let info = self.model.info();
         // A custom Model can bypass the export loaders. feed must consume samples on every step.
         if info.frame_size == 0 {
@@ -205,7 +255,7 @@ impl Transcriber {
         }
         let model_rate = info.sample_rate;
         let rate = options.input_rate(model_rate)?;
-        let mut session = Session {
+        let session = Session {
             sample_rate: rate,
             #[cfg(feature = "audio")]
             resampler: if rate == model_rate {
@@ -225,8 +275,7 @@ impl Transcriber {
             flush_steps: options.flush_steps.unwrap_or(info.flush_steps),
         };
         let silence = vec![0f32; options.initial_silence_steps as usize * info.frame_size];
-        session.feed(&silence, true, &mut |_| {})?;
-        Ok(session)
+        Ok((session, silence))
     }
 }
 
@@ -265,8 +314,13 @@ where
     crate::Stream<Q, Q>: Send,
 {
     let model = Arc::new(model);
+    let info = graphon_info(&model);
+    Arc::new(Loaded { stream: move || model.stream(), pieces, info })
+}
+
+pub(crate) fn graphon_info<Q: BackendQ>(model: &Graphon<Q>) -> ModelInfo {
     let c = &model.config;
-    let info = ModelInfo {
+    ModelInfo {
         sample_rate: c.sample_rate,
         frame_size: c.frame_size(),
         delay_steps: c.delay_steps as u64,
@@ -275,8 +329,7 @@ where
         padding_id: c.text.padding_id,
         end_of_padding_id: c.text.end_of_padding_id,
         conditions: c.conditions.clone(),
-    };
-    Arc::new(Loaded { stream: move || model.stream(), pieces, info })
+    }
 }
 
 fn graphlet<Q: BackendQ>(model: Graphlet<Q>, pieces: Pieces) -> Arc<dyn Model>
@@ -300,15 +353,15 @@ where
 }
 
 /// Either model, by the streams it makes.
-struct Loaded<F> {
-    stream: F,
-    pieces: Pieces,
-    info: ModelInfo,
+pub(crate) struct Loaded<F> {
+    pub(crate) stream: F,
+    pub(crate) pieces: Pieces,
+    pub(crate) info: ModelInfo,
 }
 
 impl<F, S> Model for Loaded<F>
 where
-    F: Fn() -> Result<S> + Send + Sync,
+    F: Fn() -> Result<S> + ThreadSafe,
     Steps<S>: ModelStream + 'static,
 {
     fn info(&self) -> &ModelInfo {
@@ -325,7 +378,7 @@ where
 }
 
 /// The session has already assembled an exact frame.
-struct Steps<S>(S);
+pub(crate) struct Steps<S>(pub(crate) S);
 
 impl<Q: BackendQ> ModelStream for Steps<crate::Stream<Q, Q>>
 where
@@ -477,21 +530,33 @@ impl Session {
     /// Feed the caller's audio, at [`Session::sample_rate`], in pieces of any length; `emit`
     /// gets what the steps it completes give.
     pub fn push(&mut self, pcm: &[f32], emit: &mut dyn FnMut(Event)) -> Result<()> {
+        ready(self.push_async(pcm, emit))
+    }
+
+    /// [`Session::push`] on a device whose results can only be awaited. Drive one session's
+    /// futures to their end, one at a time: after one is dropped, or an error, start a new session.
+    pub async fn push_async(&mut self, pcm: &[f32], emit: &mut dyn FnMut(Event)) -> Result<()> {
         #[cfg(feature = "audio")]
         if let Some(resampler) = &mut self.resampler {
             let samples = resampler.push(pcm)?;
-            return self.feed(&samples, false, emit);
+            return self.feed_async(&samples, false, emit).await;
         }
-        self.feed(pcm, false, emit)
+        self.feed_async(pcm, false, emit).await
     }
 
     /// Bring out every word of the audio pushed so far: complete its last step and run the
     /// flush's silence, then close the word in progress. The session carries on after it.
     pub fn flush(&mut self, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        ready(self.flush_async(emit))
+    }
+
+    /// [`Session::flush`] on a device whose results can only be awaited, as
+    /// [`Session::push_async`].
+    pub async fn flush_async(&mut self, emit: &mut dyn FnMut(Event)) -> Result<()> {
         #[cfg(feature = "audio")]
         if let Some(resampler) = &mut self.resampler {
             let rest = resampler.flush()?;
-            self.feed(&rest, false, emit)?;
+            self.feed_async(&rest, false, emit).await?;
         }
         let frame = self.info().frame_size as u64;
         let end = self.timeline.pushed + self.flush_steps * frame;
@@ -500,7 +565,7 @@ impl Session {
         while self.steps * frame < end {
             // Complete the pending frame, then feed whole frames until lookahead is satisfied.
             let len = frame as usize - self.frame.len();
-            self.feed(&silence[..len], true, emit)?;
+            self.feed_async(&silence[..len], true, emit).await?;
             fed += 1;
             if fed >= self.flush_steps + 64 {
                 xn::bail!("the model ran no step on {fed} frames of silence")
@@ -517,8 +582,17 @@ impl Session {
         self.timeline.seconds(self.timeline.pushed, self.info().sample_rate)
     }
 
+    fn feed(&mut self, pcm: &[f32], blank: bool, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        ready(self.feed_async(pcm, blank, emit))
+    }
+
     /// Run `pcm` through the model, the session's own silence when `blank`.
-    fn feed(&mut self, mut pcm: &[f32], blank: bool, emit: &mut dyn FnMut(Event)) -> Result<()> {
+    async fn feed_async(
+        &mut self,
+        mut pcm: &[f32],
+        blank: bool,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<()> {
         let frame = self.info().frame_size;
         self.timeline.push(pcm.len() as u64, blank);
         while !pcm.is_empty() {
@@ -534,7 +608,7 @@ impl Session {
                 }
                 &self.frame
             };
-            let steps = self.stream.push(samples);
+            let steps = self.stream.push_async(samples).await;
             self.frame.clear();
             for step in steps? {
                 self.step(step, emit)?;
@@ -583,6 +657,17 @@ impl Session {
         let info = self.info();
         let at = step.saturating_sub(info.delay_steps) * info.frame_size as u64;
         self.timeline.seconds(at, info.sample_rate)
+    }
+}
+
+/// The result of a future that has nothing to wait for, as on every device but WebGPU in a
+/// browser. There it is an error.
+pub(crate) fn ready<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => {
+            xn::bail!("this device's results can only be awaited: use the `_async` calls")
+        }
     }
 }
 

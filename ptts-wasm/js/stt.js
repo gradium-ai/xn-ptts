@@ -2,7 +2,7 @@
 // of its own (`worker.js`, its `stt_` messages), so transcribing never blocks the page.
 
 import { resolveHubModel } from './hub.js';
-import { WorkerClient, checkQuantAndThreads, isUrl, resolveUrl, wasmUrls } from './client.js';
+import { WorkerClient, checkDevice, checkQuantAndThreads, isUrl, resolveUrl, wasmUrls } from './client.js';
 
 export class GraphonSTT {
   #client;
@@ -15,6 +15,10 @@ export class GraphonSTT {
   inactivityWindows;
   /** CPU threads the model runs on, counting the worker that owns it. */
   threads;
+  /** Where the model runs: `'webgpu'` or `'cpu'`. */
+  device;
+  /** Why it runs there, e.g. what `device: 'auto'` found missing for WebGPU. */
+  deviceReason;
 
   /**
    * Download (or read from cache) a Graphon or Graphlet export and start it in a worker.
@@ -23,8 +27,9 @@ export class GraphonSTT {
    * @returns {Promise<GraphonSTT>}
    */
   static async load(options) {
-    const { model, quant = 'q8', cache = true, onProgress, workerUrl, threads = 'auto' } = options ?? {};
+    const { model, quant = 'q8', cache = true, onProgress, workerUrl, threads = 'auto', device } = options ?? {};
     checkQuantAndThreads(quant, threads);
+    checkDevice(device);
     if (model === undefined) {
       throw new TypeError("model is required: a SpeechModelSpec, or a Hugging Face repo, 'hf://owner/name'");
     }
@@ -56,6 +61,7 @@ export class GraphonSTT {
             cache,
             ...wasmUrls(options),
             threads,
+            device,
           },
         },
         { onProgress },

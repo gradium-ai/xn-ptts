@@ -7,6 +7,8 @@
 // between steps, which is what lets a `cancel` message land mid-utterance. On WebGPU the
 // engine in `gpu/` runs the model on the device and the wasm `Preparer` only prepares the
 // text and the voices; its loop waits on GPU readbacks, which yields to the event loop too.
+// Graphon has its two in Rust: the wasm `Transcriber` on the CPU, and `GpuTranscriber` on WebGPU,
+// in a build of its own (`wasm-webgpu/`).
 
 import { fetchBytes } from './fetch.js';
 import { chooseDevice, isGguf, settleDevice } from './device.js';
@@ -460,68 +462,145 @@ async function generateCpu(id, { text, voice, temperature, seed }) {
 
 // ---- speech to text ----
 
-/** The wasm `Transcriber`, when this worker runs `GraphonSTT`. */
+/** The wasm `Transcriber`, or `GpuTranscriber` on WebGPU, when this worker runs `GraphonSTT`. */
 let stt = null;
-/** Session id -> its wasm `TranscriberSession`. */
+/** Session id -> `{ session, turn }`: its wasm session, and the end of the last call on it. */
 const sessions = new Map();
 let nextSession = 0;
+/** What the GPU running `stt` reported wrong. Nothing it computes counts after that. */
+let gpuError = null;
+
+/**
+ * Runs `load` and keeps the WebGPU device it creates, to hear its errors. The device is made
+ * inside the wasm module, and a kernel the browser rejects would otherwise only log a message and
+ * read back zeros, which look like a transcript.
+ */
+async function watchingDevice(load) {
+  const proto = GPUAdapter.prototype;
+  const { requestDevice } = proto;
+  let device = null;
+  proto.requestDevice = async function (...args) {
+    device = await requestDevice.apply(this, args);
+    device.addEventListener('uncapturederror', (e) => (gpuError ??= e.error.message));
+    device.lost.then((info) => {
+      // Destroyed only by a failed load, below, after which the CPU may be running.
+      if (info.reason !== 'destroyed') gpuError ??= `the device was lost: ${info.message}`;
+    });
+    return device;
+  };
+  try {
+    const loaded = await load();
+    checkGpu();
+    return loaded;
+  } catch (e) {
+    device?.destroy();
+    throw e;
+  } finally {
+    proto.requestDevice = requestDevice;
+  }
+}
+
+function checkGpu() {
+  if (gpuError !== null) throw new Error(`WebGPU error: ${gpuError}`);
+}
+
+/** Graphon on WebGPU. It copies `files`, so they are still there for the CPU if it fails. */
+async function loadSttGpu({ webgpuWasmUrl }, files, quant) {
+  const wasm = await import('./wasm-webgpu/phonon_tts.js');
+  await wasm.default(webgpuWasmUrl ? { module_or_path: webgpuWasmUrl } : undefined);
+  return watchingDevice(() => wasm.GpuTranscriber.load(...files, quant));
+}
 
 async function handleSttInit(id, options) {
   settings = options;
   const { model: spec, quant } = options;
   const progress = (file) => (p) => post({ type: 'progress', id, file, ...p });
+  const requested = options.device;
+  const gpu = requested === 'webgpu' || requested === 'auto' ? await webGpuAdapter() : { hasWebGpu: false };
+  let choice = chooseDevice({ requested, quant, hasWebGpu: gpu.hasWebGpu, fallbackAdapter: gpu.fallbackAdapter, runsF32: true });
+  if (choice.device === 'webgpu' && !gpu.hasWebGpu) throw new Error('this browser offers no WebGPU adapter');
   // The module first, so a browser that cannot compile it finds out before the download.
-  const { wasm, threads } = await loadWasm(options);
+  let cpu = choice.device === 'cpu' ? await loadWasm(options) : null;
   const config = await download(spec.config, progress('config'));
+  const isGraphon = 'trunk' in parseConfig(config.bytes);
+  choice = settleDevice({ requested, choice, unsupported: isGraphon ? null : 'Graphlet does not run on WebGPU, only Graphon does' });
+  if ('error' in choice) throw new Error(choice.error);
+  if (choice.warning) console.warn(`[phonon-tts] ${choice.warning}`);
   // A Graphon export needs its encoder's file too: said before the big downloads.
-  if ('trunk' in parseConfig(config.bytes) && !spec.encoder?.[quant]) {
+  if (isGraphon && !spec.encoder?.[quant]) {
     throw new Error(`this is a Graphon export: set model.encoder.${quant}, the URL of its encoder's weights (gemimi)`);
   }
   const urls = { tokenizer: spec.tokenizer, weights: spec.weights[quant], encoder: spec.encoder?.[quant] };
   const names = Object.keys(urls).filter((name) => urls[name]);
   const files = [config, ...(await Promise.all(names.map((name) => download(urls[name], progress(name)))))];
   const [c, t, w, e] = files.map((f) => f.bytes);
-  stt = wasm.Transcriber.load(c, t, w, e, quant);
+  if (choice.device === 'webgpu') {
+    try {
+      stt = await loadSttGpu(options, [c, t, w, e], quant);
+    } catch (error) {
+      if (requested === 'webgpu') throw error;
+      const reason = `WebGPU failed to start: ${error instanceof Error ? error.message : error}`;
+      console.warn(`[phonon-tts] ${reason}; running on the CPU instead`);
+      choice = { device: 'cpu', reason };
+      gpuError = null;
+    }
+  }
+  if (choice.device === 'cpu') {
+    cpu ??= await loadWasm(options);
+    stt = cpu.wasm.Transcriber.load(c, t, w, e, quant);
+  }
   // The model holds its own copy now: the page can have these to cache.
   for (const f of files) f.keep();
   return {
     sampleRate: stt.sample_rate(),
     delay: stt.delay(),
     inactivityWindows: [...stt.inactivity_windows()],
-    threads,
+    threads: choice.device === 'cpu' ? cpu.threads : 1,
+    device: choice.device,
+    deviceReason: choice.reason,
   };
 }
 
-function session(id) {
+/**
+ * Runs `call` on session `id` once the calls before it are done: on WebGPU a call waits for the
+ * GPU, and the session takes one at a time.
+ */
+function inTurn(id, call) {
   const s = sessions.get(id);
   if (!s) throw new Error('this session is closed');
-  return s;
+  const run = s.turn.then(() => call(s.session));
+  s.turn = run.catch(() => {});
+  return run;
 }
 
 /** What a push or a flush gives the page: the words, and the end-of-turn values after them. */
-const heard = (s, words) => ({ words, inactivity: [...s.inactivity()] });
+async function heard(session, pending) {
+  const words = await pending;
+  checkGpu();
+  return { words, inactivity: [...session.inactivity()] };
+}
 
 async function handleStt(id, data) {
   if (data.type === 'stt_init') return handleSttInit(id, data.options);
   if (!stt) throw new Error('no speech-to-text model is loaded');
   switch (data.type) {
     case 'stt_session': {
+      const session = await stt.session(data.sampleRate);
+      checkGpu();
       const sid = nextSession++;
-      sessions.set(sid, stt.session(data.sampleRate));
+      sessions.set(sid, { session, turn: Promise.resolve() });
       return sid;
     }
-    case 'stt_push': {
-      const s = session(data.session);
-      return heard(s, s.push(data.pcm));
-    }
-    case 'stt_flush': {
-      const s = session(data.session);
-      return heard(s, s.flush());
-    }
-    case 'stt_close':
-      sessions.get(data.session)?.free();
+    case 'stt_push':
+      return inTurn(data.session, (s) => heard(s, s.push(data.pcm)));
+    case 'stt_flush':
+      return inTurn(data.session, (s) => heard(s, s.flush()));
+    case 'stt_close': {
+      if (!sessions.has(data.session)) return undefined;
+      const freed = inTurn(data.session, (s) => s.free());
       sessions.delete(data.session);
-      return undefined;
+      return freed;
+    }
     default:
       throw new Error(`unknown message type '${data.type}'`);
   }
