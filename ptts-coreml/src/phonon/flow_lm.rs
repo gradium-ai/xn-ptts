@@ -101,7 +101,7 @@ fn w(b: &mut Builder, wt: &Weights, name: &str) -> Result<Var, String> {
 /// `q . k^T`, and v is left alone, so `out_proj` still sees v-space.
 ///
 /// `cos`/`sin` are `[1, 1, t, hd/2]`, one entry per rotating pair.
-pub(super) fn rope_half(
+pub(crate) fn rope_half(
     b: &mut Builder,
     x: &Var,
     cos: &Var,
@@ -144,7 +144,7 @@ fn rope(dm: &Dims, b: &mut Builder, x: &Var, cos: &Var, sin: &Var, t: usize) -> 
 ///
 /// Row `h*HD + 2i` moves to `h*HD + i`, and `h*HD + 2i+1` to `h*HD + HD/2 + i`, per head. The v
 /// third is untouched.
-pub(super) fn permute_rope_rows_raw(heads: usize, attn: usize, w: &[f32], cols: usize) -> Vec<f32> {
+pub(crate) fn permute_rope_rows_raw(heads: usize, attn: usize, w: &[f32], cols: usize) -> Vec<f32> {
     let hd = attn / heads;
     let half = hd / 2;
     let mut out = w.to_vec();
@@ -185,6 +185,76 @@ fn repeat_kv_rows(dm: &Dims, w: &[f32], cols: usize) -> Vec<f32> {
     out
 }
 
+/// Attention of `t` new rows, `[1, H, t, HD]` queries, keys and values, over layer `i` of the
+/// stacked `[L, H, ctx, HD]` ring buffers and over each other. `mask` is `[1, 1, t, ctx + t]`,
+/// the ring's slots first, and `sc` scales the queries.
+pub(crate) fn ring_attention(
+    b: &mut Builder,
+    (heads, ctx, t, hd): (usize, usize, usize, usize),
+    i: usize,
+    (q, k, v): (&Var, &Var, &Var),
+    (mask, sc): (&Var, &Var),
+    (k_all, v_all): (&Var, &Var),
+) -> Var {
+    let (hi_, ctxi) = (heads as i32, ctx as i32);
+    // One stacked buffer for all layers rather than one per layer: binding 48 buffers a call
+    // cost 0.31 ms on the M5 ANE against 4, and the phone showed the same ratio.
+    let (i0, i1) = (i as i32, i as i32 + 1);
+    let sl = |b: &mut Builder, arr: &Var| {
+        b.slice_masked(
+            arr,
+            &[i0, 0, 0, 0],
+            &[i1, 0, 0, 0],
+            &[false, true, true, true],
+            &[false, true, true, true],
+            &[1, heads, ctx, hd],
+        )
+    };
+    let (kc, vc) = (sl(b, k_all), sl(b, v_all));
+
+    let aw = ctx + t;
+    let qs = b.mul(q, sc, &[1, heads, t, hd]);
+    if t == 1 {
+        // Split attention for decode (`t = 1`): attend over the ring slice directly and compute
+        // the current token's self-attention via elementwise ops (`mul` + `reduce_sum`), avoiding
+        // concatenating the 15-22 MB KV cache on every layer.
+        let att_past = b.matmul(&qs, &kc, true, &[1, heads, 1, ctx]);
+        let prod = b.mul(&qs, k, &[1, heads, 1, hd]);
+        let att_cur = b.reduce_sum(&prod, &[-1], true, &[1, heads, 1, 1]);
+        let att = b.concat(&[&att_past, &att_cur], 3, &[1, heads, 1, aw]);
+        let att = b.add(&att, mask, &[1, heads, 1, aw]);
+        let probs = b.softmax(&att, -1);
+        let p_past = b.slice_masked(
+            &probs,
+            &[0, 0, 0, 0],
+            &[1, hi_, 1, ctxi],
+            &[true, true, true, false],
+            &[true, true, true, false],
+            &[1, heads, 1, ctx],
+        );
+        let p_cur = b.slice_masked(
+            &probs,
+            &[0, 0, 0, ctxi],
+            &[1, hi_, 1, aw as i32],
+            &[true, true, true, false],
+            &[true, true, true, false],
+            &[1, heads, 1, 1],
+        );
+        let o_past = b.matmul(&p_past, &vc, false, &[1, heads, 1, hd]);
+        let o_cur = b.mul(&p_cur, v, &[1, heads, 1, hd]);
+        b.add(&o_past, &o_cur, &[1, heads, 1, hd])
+    } else {
+        // For batched prefill (`t > 1`), concatenating K/V is cheaper than concatenating and
+        // slicing the `[1, H, t, ctx + t]` attention matrix.
+        let katt = b.concat(&[&kc, k], 2, &[1, heads, aw, hd]);
+        let vatt = b.concat(&[&vc, v], 2, &[1, heads, aw, hd]);
+        let att = b.matmul(&qs, &katt, true, &[1, heads, t, aw]);
+        let att = b.add(&att, mask, &[1, heads, t, aw]);
+        let att = b.softmax(&att, -1);
+        b.matmul(&att, &vatt, false, &[1, heads, t, hd])
+    }
+}
+
 /// One transformer layer. `k_all`/`v_all` are the stacked `[L, H, ctx, HD]` ring buffers; this
 /// layer's new K and V rows are pushed onto `rows` for the graph's outputs.
 #[allow(clippy::too_many_arguments)]
@@ -202,7 +272,7 @@ fn layer(
     gelu: Gelu,
 ) -> Result<Var, String> {
     let p = format!("flow_lm.transformer.layers.{i}");
-    let (ai, ti, hi_, ctxi) = (dm.attn as i32, t as i32, dm.heads as i32, ctx as i32);
+    let (ai, ti) = (dm.attn as i32, t as i32);
 
     let n1w = w(b, wt, &format!("{p}.norm1.weight"))?;
     let n1b = w(b, wt, &format!("{p}.norm1.bias"))?;
@@ -232,65 +302,10 @@ fn layer(
     let q = rope(dm, b, &q0, cos, sin, t);
     let k = rope(dm, b, &k0, cos, sin, t);
 
-    // One stacked buffer for all layers rather than one per layer: binding 48 buffers a call
-    // cost 0.31 ms on the M5 ANE against 4, and the phone showed the same ratio.
-    let (i0, i1) = (i as i32, i as i32 + 1);
-    let sl = |b: &mut Builder, arr: &Var| {
-        b.slice_masked(
-            arr,
-            &[i0, 0, 0, 0],
-            &[i1, 0, 0, 0],
-            &[false, true, true, true],
-            &[false, true, true, true],
-            &[1, dm.heads, ctx, dm.hd()],
-        )
-    };
-    let (kc, vc) = (sl(b, k_all), sl(b, v_all));
     rows.push(k.clone());
     rows.push(v.clone());
-
-    let aw = ctx + t;
-    let qs = b.mul(&q, sc, &[1, dm.heads, t, dm.hd()]);
-    let o = if t == 1 {
-        // Split attention for decode (`t = 1`): attend over the ring slice directly and compute
-        // the current token's self-attention via elementwise ops (`mul` + `reduce_sum`), avoiding
-        // concatenating the 15-22 MB KV cache on every layer.
-        let att_past = b.matmul(&qs, &kc, true, &[1, dm.heads, 1, ctx]);
-        let prod = b.mul(&qs, &k, &[1, dm.heads, 1, dm.hd()]);
-        let att_cur = b.reduce_sum(&prod, &[-1], true, &[1, dm.heads, 1, 1]);
-        let att = b.concat(&[&att_past, &att_cur], 3, &[1, dm.heads, 1, aw]);
-        let att = b.add(&att, mask, &[1, dm.heads, 1, aw]);
-        let probs = b.softmax(&att, -1);
-        let p_past = b.slice_masked(
-            &probs,
-            &[0, 0, 0, 0],
-            &[1, hi_, 1, ctxi],
-            &[true, true, true, false],
-            &[true, true, true, false],
-            &[1, dm.heads, 1, ctx],
-        );
-        let p_cur = b.slice_masked(
-            &probs,
-            &[0, 0, 0, ctxi],
-            &[1, hi_, 1, aw as i32],
-            &[true, true, true, false],
-            &[true, true, true, false],
-            &[1, dm.heads, 1, 1],
-        );
-        let o_past = b.matmul(&p_past, &vc, false, &[1, dm.heads, 1, dm.hd()]);
-        let o_cur = b.mul(&p_cur, &v, &[1, dm.heads, 1, dm.hd()]);
-        b.add(&o_past, &o_cur, &[1, dm.heads, 1, dm.hd()])
-    } else {
-        // For batched prefill (`t > 1`), concatenating K/V is cheaper than concatenating and
-        // slicing the `[1, H, t, ctx + t]` attention matrix.
-        let katt = b.concat(&[&kc, &k], 2, &[1, dm.heads, aw, dm.hd()]);
-        let vatt = b.concat(&[&vc, &v], 2, &[1, dm.heads, aw, dm.hd()]);
-        let att = b.matmul(&qs, &katt, true, &[1, dm.heads, t, aw]);
-        let att = b.add(&att, mask, &[1, dm.heads, t, aw]);
-        let att = b.softmax(&att, -1);
-        b.matmul(&att, &vatt, false, &[1, dm.heads, t, dm.hd()])
-    };
-
+    let sizes = (dm.heads, ctx, t, dm.hd());
+    let o = ring_attention(b, sizes, i, (&q, &k, &v), (mask, sc), (k_all, v_all));
     let o = b.transpose(&o, &[0, 2, 1, 3], &[1, t, dm.heads, dm.hd()]);
     let o = b.reshape(&o, &[1, t, dm.attn]);
     let ow = w(b, wt, &format!("{p}.self_attn.out_proj.weight"))?;

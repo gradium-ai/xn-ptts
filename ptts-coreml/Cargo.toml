@@ -3,11 +3,13 @@ name = "ptts-coreml"
 version.workspace = true
 edition = "2024"
 publish = false
-description = "Run Phonon through CoreML, on the Neural Engine, with graphs emitted from Rust"
+description = "Run Phonon and Graphon through CoreML, on the Neural Engine, with graphs emitted from Rust"
 repository.workspace = true
 license.workspace = true
 
 [dependencies]
+# Graphon's config, which the speech-to-text graphs are sized from.
+graphon = { path = "../graphon" }
 prost = "0.13"
 serde_json = { workspace = true }
 uuid = { workspace = true }
@@ -35,5 +37,17 @@ objc2-core-ml = { version = "0.3", features = [
   "MLPredictionOptions", "MLModel_MLModelCompilation",
 ] }
 
+[dev-dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+# `check_graphon` reads audio files.
+ptts = { workspace = true, features = ["audio"] }
+sha2 = { workspace = true }
+xn = { workspace = true }
+
 [features]
 gguf = ["dep:xn"]
+
+[[example]]
+name = "export_graphon"
+required-features = ["gguf"]

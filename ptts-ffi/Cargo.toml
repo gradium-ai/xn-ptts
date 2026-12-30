@@ -3,7 +3,7 @@ name = "ptts-ffi"
 version.workspace = true
 edition = "2024"
 publish = false
-description = "C interface to Phonon and Graphon: Phonon on Core ML on Apple, which the PhononTTS Swift package wraps, and on the CPU elsewhere; Graphon on the CPU"
+description = "C interface to Phonon and Graphon: Phonon on Core ML on Apple, which the PhononTTS Swift package wraps, and on the CPU elsewhere; Graphon on the CPU, or on Core ML on Apple"
 repository.workspace = true
 license.workspace = true
 
@@ -21,6 +21,8 @@ serde_json = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 ptts-coreml = { path = "../ptts-coreml" }
+# The error type of the transcriber's model trait.
+xn = { workspace = true }
 
 [features]
 default = []

@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, Result};
 use graphon::checkpoint::{Checkpoint, Weights};
-use graphon::transcriber::Transcriber;
+use graphon::transcriber::{Transcriber, check_device};
 use ptts::hub::HubSource;
 use ptts::synth::{DeviceKind, Quant};
 use tracing_subscriber::EnvFilter;
@@ -81,6 +81,18 @@ pub async fn locate_tts(
     Ok((checkpoint, ModelSource::resolve(model)?))
 }
 
+/// Select the recognition device. The shared flag used CPU recognition with Metal and Vulkan
+/// before those backends were available for Graphon.
+pub fn asr_device(device: &str, requested: Option<&str>) -> Result<DeviceKind> {
+    if let Some(requested) = requested {
+        return Ok(requested.parse()?);
+    }
+    Ok(match device.parse()? {
+        DeviceKind::Metal | DeviceKind::Vulkan => DeviceKind::Cpu,
+        device => device,
+    })
+}
+
 /// Load the export `model` names, `hf://owner/name[@revision]` or a local folder, with its
 /// linears in `quant` (`f32` or `q8_0`), on `device`.
 pub async fn load_asr(
@@ -93,6 +105,7 @@ pub async fn load_asr(
         "q8_0" | "q8" => Weights::Q8,
         _ => anyhow::bail!("unsupported --asr-quant {quant}; use f32 or q8_0"),
     };
+    check_device(weights, device)?;
     let path = model.to_string();
     // The blocking Hub client runs its own runtime, which cannot be started inside this one.
     let checkpoint =
@@ -120,6 +133,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn metal_and_vulkan_recognition_are_opt_in() -> Result<()> {
+        assert_eq!(asr_device("metal", None)?, DeviceKind::Cpu);
+        assert_eq!(asr_device("vulkan", None)?, DeviceKind::Cpu);
+        assert_eq!(asr_device("cuda", None)?, DeviceKind::Cuda);
+        assert_eq!(asr_device("auto", None)?, DeviceKind::Auto);
+        assert_eq!(asr_device("cpu", Some("vulkan"))?, DeviceKind::Vulkan);
+        assert_eq!(asr_device("cpu", Some("metal"))?, DeviceKind::Metal);
+        Ok(())
+    }
+
+    #[test]
     fn model_name_excludes_the_revision_or_parent_path() -> Result<()> {
         let hub = ModelSource::resolve("hf://owner/export@revision")?;
         assert_eq!(hub.name(), "owner/export");
@@ -134,5 +158,13 @@ mod tests {
     async fn unsupported_quant_is_rejected_before_lookup() {
         let err = load_asr("hf://invalid", "q4", DeviceKind::Cpu).await.err().unwrap();
         assert_eq!(err.to_string(), "unsupported --asr-quant q4; use f32 or q8_0");
+    }
+
+    #[tokio::test]
+    async fn a_gpu_refuses_q8_before_lookup() {
+        for device in [DeviceKind::Cuda, DeviceKind::Metal, DeviceKind::Vulkan] {
+            let err = load_asr("hf://invalid", "q8_0", device).await.err().unwrap().to_string();
+            assert!(err.contains("takes f32") || err.contains("feature"), "{err}");
+        }
     }
 }

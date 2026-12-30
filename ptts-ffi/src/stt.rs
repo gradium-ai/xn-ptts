@@ -1,6 +1,7 @@
-//! Speech to text through the C interface: Graphon or Graphlet, on the CPU on every platform.
+//! Speech to text through the C interface: Graphon or Graphlet, on the CPU on every platform, and
+//! Graphon through Core ML on Apple.
 //!
-//! `ptts_stt_new` loads an export folder; it is the expensive call. Each
+//! `ptts_stt_new` loads an export folder, or a Core ML bundle; it is the expensive call. Each
 //! `ptts_stt_session_new` on it is one stream of audio: `ptts_stt_push` takes the audio as it
 //! arrives and passes each word the model finishes to a callback, and `ptts_stt_flush` brings
 //! out the last ones. The pipeline is `graphon::transcriber`, as in the servers and in Python.
@@ -52,8 +53,24 @@ impl PttsStt {
         Self { language_blob: nul_separated(&transcriber.info().languages()), transcriber }
     }
 
-    /// The export in `dir`, its linears as q8_0, on the CPU.
+    /// The export in `dir`, its linears as q8_0, on the CPU; or, on Apple, the Core ML bundle.
     fn open(dir: &Path) -> Result<Self, String> {
+        // Only a bundle has this file.
+        if let Ok(json) = std::fs::read(dir.join("bundle.json")) {
+            let meta: serde_json::Value =
+                serde_json::from_slice(&json).map_err(|e| format!("bundle.json: {e}"))?;
+            if meta["model"] != "graphon" {
+                return Err(format!("{} is not a speech-to-text bundle", dir.display()));
+            }
+            #[cfg(target_vendor = "apple")]
+            return crate::stt_coreml::open(dir).map(Self::new);
+            #[cfg(not(target_vendor = "apple"))]
+            return Err(format!(
+                "{} is a Core ML bundle, which only runs on Apple platforms: use the export it \
+                 was made from",
+                dir.display()
+            ));
+        }
         let checkpoint = Checkpoint::open(dir, Weights::Q8).map_err(|e| e.to_string())?;
         let transcriber = Transcriber::load(&checkpoint, Weights::Q8, DeviceKind::Cpu)
             .map_err(|e| e.to_string())?;
@@ -108,6 +125,10 @@ unsafe fn copy_out(values: &[f32], out: *mut f32, capacity: usize) -> usize {
 /// frontends read it. It runs on the CPU on every platform, its transformers' linears as
 /// q8_0, read from the folder's q8_0 GGUF files when it has them and quantized at load
 /// otherwise. Null on failure; then `ptts_stt_last_error` says why.
+///
+/// On Apple `dir` can also be a Core ML bundle that `export_graphon` wrote from a Graphon
+/// export. Core ML can use the CPU and Neural Engine. The first load compiles its graphs into `dir`,
+/// which must be writable.
 ///
 /// # Safety
 /// `dir` must be NUL-terminated UTF-8.
@@ -446,6 +467,25 @@ mod tests {
             ptts_stt_session_free(s);
             ptts_stt_free(h);
         }
+    }
+
+    /// Phonon's bundles have a `bundle.json` too; and off Apple no bundle runs.
+    #[test]
+    fn a_bundle_that_cannot_run_is_refused_with_its_reason() {
+        let dir = std::env::temp_dir().join(format!("ptts-ffi-bundle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = |json: &str| {
+            std::fs::write(dir.join("bundle.json"), json).unwrap();
+            PttsStt::open(&dir).err().unwrap()
+        };
+        assert!(error(r#"{"ctx": 512}"#).contains("not a speech-to-text bundle"));
+        let graphon = error(r#"{"model": "graphon"}"#);
+        if cfg!(target_vendor = "apple") {
+            assert!(graphon.contains("tokenizer.json"), "{graphon}");
+        } else {
+            assert!(graphon.contains("only runs on Apple"), "{graphon}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

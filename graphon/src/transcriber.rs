@@ -103,6 +103,30 @@ pub trait ModelStream: MaybeSend {
 /// What [`ModelStream::push_async`] returns.
 pub type StepsFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<StepOut>>> + 'a>>;
 
+/// Error if this build has no `device`, or `weights` do not run on it: what can be refused before
+/// an export is downloaded. [`Transcriber::load`] checks this too, and then that the export's
+/// model runs there.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_device(weights: Weights, device: DeviceKind) -> ptts::Result<()> {
+    let (name, feature, compiled) = match device {
+        DeviceKind::Auto | DeviceKind::Cpu => return Ok(()),
+        DeviceKind::Cuda => ("CUDA", "cuda", cfg!(feature = "cuda")),
+        DeviceKind::Metal => ("Metal", "metal", cfg!(feature = "metal")),
+        DeviceKind::Vulkan => ("Vulkan", "vulkan", cfg!(feature = "vulkan")),
+    };
+    if !compiled {
+        return Err(ptts::Error::Unsupported(format!(
+            "this build has no {name} for speech to text: build with the `{feature}` feature"
+        )));
+    }
+    if weights != Weights::Float {
+        return Err(ptts::Error::Unsupported(format!(
+            "q8_0 speech-to-text weights run on the CPU; {name} takes f32"
+        )));
+    }
+    Ok(())
+}
+
 /// A loaded model, shared by any number of sessions.
 #[derive(Clone)]
 pub struct Transcriber {
@@ -112,45 +136,60 @@ pub struct Transcriber {
 
 impl Transcriber {
     /// Load an export with its linears' `weights` on `device`. Graphon runs on the CPU, and with
-    /// float weights on CUDA (with the `cuda` feature); Graphlet runs on the CPU. `Auto` takes
-    /// CUDA when the model and weights can run there and the build has it, else the CPU; Metal
-    /// and Vulkan, which Graphon has no kernels tested on, take the CPU.
+    /// float weights on CUDA, Metal or Vulkan, each with the feature of its name; Graphlet runs on
+    /// the CPU. `Auto` takes CUDA when the model and weights can run there and the build has it,
+    /// else the CPU: Metal and Vulkan run only when asked for. A GPU asked for that cannot run the
+    /// export, or does not start, is an error.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load(checkpoint: &Checkpoint, weights: Weights, device: DeviceKind) -> Result<Self> {
-        let cuda_ok = checkpoint.arch == Arch::Graphon && weights == Weights::Float;
-        let cuda = match device {
-            DeviceKind::Cuda if !cfg!(feature = "cuda") => {
-                xn::bail!("this build has no CUDA: build with the `cuda` feature")
-            }
-            DeviceKind::Cuda if !cuda_ok => xn::bail!(
-                "only Graphon with f32 weights runs on CUDA; this is a {:?} export with {:?} \
-                 weights",
-                checkpoint.arch,
-                weights
-            ),
-            DeviceKind::Cuda => true,
-            DeviceKind::Auto => cfg!(feature = "cuda") && cuda_ok,
-            DeviceKind::Cpu | DeviceKind::Metal | DeviceKind::Vulkan => false,
-        };
-        if cuda {
+        check_device(weights, device)?;
+        let gpu_ok = checkpoint.arch == Arch::Graphon && weights == Weights::Float;
+        if !gpu_ok && !matches!(device, DeviceKind::Auto | DeviceKind::Cpu) {
+            xn::bail!(
+                "only Graphon runs on a GPU; this is a {:?} export, which runs on the CPU, not on \
+                 {device:?}",
+                checkpoint.arch
+            )
+        }
+        match device {
             #[cfg(feature = "cuda")]
-            {
-                let gpu = xn::cuda_backend::Device::new(0);
-                match (gpu, device) {
-                    (Ok(gpu), _) => {
-                        type F32 = xn::Unquantized<f32, xn::cuda_backend::Device>;
-                        return Ok(Self { model: load::<F32>(checkpoint, gpu)?, device: "cuda" });
-                    }
-                    (Err(e), DeviceKind::Cuda) => return Err(e),
-                    (Err(e), _) => tracing::warn!(error = %e, "CUDA did not start; on the CPU"),
-                }
+            DeviceKind::Cuda => {
+                return Self::load_gpu(checkpoint, xn::cuda_backend::Device::new(0)?, "cuda");
             }
+            #[cfg(feature = "metal")]
+            DeviceKind::Metal => {
+                let gpu = xn::metal_backend::Device::new(0)?;
+                let Self { model, device } = Self::load_gpu(checkpoint, gpu, "metal")?;
+                return Ok(Self {
+                    model: Arc::new(OneAtATime { model, turn: <_>::default() }),
+                    device,
+                });
+            }
+            #[cfg(feature = "vulkan")]
+            DeviceKind::Vulkan => {
+                return Self::load_gpu(checkpoint, xn::vulkan_backend::Device::new(0)?, "vulkan");
+            }
+            #[cfg(feature = "cuda")]
+            DeviceKind::Auto if gpu_ok => match xn::cuda_backend::Device::new(0) {
+                Ok(gpu) => return Self::load_gpu(checkpoint, gpu, "cuda"),
+                Err(e) => tracing::warn!(error = %e, "CUDA did not start; on the CPU"),
+            },
+            _ => {}
         }
         let model = match weights {
             Weights::Float => load::<xn::Unquantized<f32, xn::CpuDevice>>(checkpoint, xn::CPU)?,
             Weights::Q8 => load::<xn::quantized::Q80F32>(checkpoint, xn::CPU)?,
         };
         Ok(Self { model, device: "cpu" })
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+    fn load_gpu<B: xn::Backend>(
+        checkpoint: &Checkpoint,
+        gpu: B,
+        device: &'static str,
+    ) -> Result<Self> {
+        Ok(Self { model: load::<xn::Unquantized<f32, B>>(checkpoint, gpu)?, device })
     }
 
     /// Load an export from its files' contents, on the CPU, with its linears' `weights`: for a
@@ -188,7 +227,7 @@ impl Transcriber {
         self.model.info()
     }
 
-    /// `cpu`, `cuda` or `webgpu`.
+    /// `cpu`, `cuda`, `metal`, `vulkan` or `webgpu`.
     pub fn device_name(&self) -> &'static str {
         self.device
     }
@@ -359,6 +398,50 @@ where
         // Graphlet needs lookahead and has no voice activity heads.
         let tokens = self.0.push(frame)?;
         Ok(tokens.into_iter().map(|token| StepOut { token, inactivity: vec![] }).collect())
+    }
+}
+
+/// A model whose streams take turns on their device, one step at a time. Metal needs it: xn 0.2.16
+/// tags a buffer with the open batch before it locks the batch to record the command. When another
+/// thread submits in between, the command runs in a later batch than its tag says, and a read
+/// waits for the wrong one. The device has a single queue, so taking turns costs little. Streams
+/// made from a [`Graphon`] directly do not get this.
+#[cfg(feature = "metal")]
+struct OneAtATime<M> {
+    turn: Arc<std::sync::Mutex<()>>,
+    model: M,
+}
+
+#[cfg(feature = "metal")]
+impl<M> OneAtATime<M> {
+    fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        // It guards no data, so a panic in another stream's step leaves nothing broken here.
+        self.turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(feature = "metal")]
+impl Model for OneAtATime<Arc<dyn Model>> {
+    fn info(&self) -> &ModelInfo {
+        self.model.info()
+    }
+
+    fn stream(&self) -> Result<Box<dyn ModelStream>> {
+        let _turn = self.turn();
+        Ok(Box::new(OneAtATime { turn: self.turn.clone(), model: self.model.stream()? }))
+    }
+
+    fn decode(&self, tokens: &[u32]) -> Result<String> {
+        self.model.decode(tokens)
+    }
+}
+
+#[cfg(feature = "metal")]
+impl ModelStream for OneAtATime<Box<dyn ModelStream>> {
+    fn push(&mut self, frame: &[f32]) -> Result<Vec<StepOut>> {
+        // Not through `turn`, which would borrow the whole of `self`.
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        self.model.push(frame)
     }
 }
 
@@ -643,6 +726,40 @@ mod tests {
         assert_eq!(info.delay_s(), 0.8);
         info.conditions.clear();
         assert!(info.languages().is_empty());
+    }
+
+    #[test]
+    fn a_gpu_that_cannot_run_the_export_is_refused_before_its_files_are_read() {
+        let missing = std::path::PathBuf::from("missing");
+        let export = |arch| Checkpoint {
+            arch,
+            config: missing.clone(),
+            weights: missing.clone(),
+            encoder: Some(missing.clone()),
+            tokenizer: missing.clone(),
+        };
+        let load = |arch, weights, device| {
+            Transcriber::load(&export(arch), weights, device).err().unwrap().to_string()
+        };
+        for (device, name, feature, built) in [
+            (DeviceKind::Cuda, "CUDA", "`cuda` feature", cfg!(feature = "cuda")),
+            (DeviceKind::Metal, "Metal", "`metal` feature", cfg!(feature = "metal")),
+            (DeviceKind::Vulkan, "Vulkan", "`vulkan` feature", cfg!(feature = "vulkan")),
+        ] {
+            let q8 = load(Arch::Graphon, Weights::Q8, device);
+            let graphlet = load(Arch::Graphlet, Weights::Float, device);
+            if built {
+                assert!(q8.contains(&format!("{name} takes f32")), "{q8}");
+                assert!(graphlet.contains("Graphlet export"), "{graphlet}");
+            } else {
+                assert!(q8.contains(feature) && graphlet.contains(feature), "{q8} {graphlet}");
+            }
+        }
+        // `Auto` never refuses: it goes on to read the export.
+        for arch in [Arch::Graphon, Arch::Graphlet] {
+            let error = load(arch, Weights::Q8, DeviceKind::Auto);
+            assert!(error.contains("reading missing"), "{error}");
+        }
     }
 
     #[cfg(not(feature = "audio"))]

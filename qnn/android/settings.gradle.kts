@@ -7,4 +7,5 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "ptts-android"
-include(":ptts", ":smoke")
+// Graphon is not released: -PgraphonQnn=true builds its library, in place of Phonon's.
+if (providers.gradleProperty("graphonQnn").orNull == "true") include(":graphon") else include(":ptts", ":smoke")

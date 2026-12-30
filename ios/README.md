@@ -10,6 +10,7 @@ For contributors. Apps start with [`PhononTTS/README.md`](PhononTTS/README.md).
 | [`../ptts-ffi/`](../ptts-ffi/) | The C interface the framework exports. `include/ptts.h` is written by hand and must match `src/lib.rs`. |
 | [`../ptts-coreml/`](../ptts-coreml/) | The Core ML graphs and the driver that runs them. |
 | [`../ptts/examples/export_coreml.rs`](../ptts/examples/export_coreml.rs) | Converts a checkpoint into a model bundle. Supply `--model` with a local folder, or with `hf://owner/name` for an HF checkpoint (this needs `--features hub`). |
+| [`../ptts-coreml/examples/export_graphon.rs`](../ptts-coreml/examples/export_graphon.rs) | Converts a Graphon export into a speech-to-text bundle. |
 
 ```bash
 ./ios/build-xcframework.sh

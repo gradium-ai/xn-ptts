@@ -31,8 +31,7 @@ struct Args {
 
     /// Device the models run on: auto, cpu, cuda, vulkan or metal. `auto` picks the GPU backend
     /// this build was compiled with, if any, and the CPU otherwise or when that GPU fails to
-    /// start. Speech-to-text runs on CUDA for Graphon with f32 weights, and on the CPU
-    /// otherwise: `auto` picks between them, and Metal or Vulkan take the CPU.
+    /// start. Set `--asr-device` to select a separate backend for speech to text.
     #[arg(long, default_value = "auto")]
     device: String,
 
@@ -107,6 +106,11 @@ struct Args {
     /// q8_0 GGUF files when it has them and quantized at load otherwise.
     #[arg(long, default_value = "f32", help_heading = "Speech to text")]
     asr_quant: String,
+
+    /// Recognition backend: auto, cpu, cuda, vulkan or metal. GPU recognition needs Graphon
+    /// with f32 weights. Defaults to --device, with CPU recognition for Metal and Vulkan.
+    #[arg(long, help_heading = "Speech to text")]
+    asr_device: Option<String>,
 }
 
 #[tokio::main]
@@ -187,7 +191,7 @@ async fn load_asr(args: &Args) -> Result<Option<asr_model::AsrApp>> {
     if args.asr_model.is_empty() {
         return Ok(None);
     }
-    let device = args.device.parse::<DeviceKind>()?;
+    let device = startup::asr_device(&args.device, args.asr_device.as_deref())?;
     let (transcriber, source) = startup::load_asr(&args.asr_model, &args.asr_quant, device)
         .await
         .with_context(|| format!("--asr-model {}", args.asr_model))?;
