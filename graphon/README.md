@@ -10,8 +10,8 @@ The crate also runs Graphlet, a much smaller model with the same token stream (s
 their `config.json`.
 
 Each stream transcribes one audio stream, and any number of streams can share a loaded model.
-Graphon runs on the CPU or, with float32 weights, on CUDA (`--features cuda`); Graphlet runs on
-the CPU.
+Graphon runs on the CPU or, with float32 weights, on CUDA, Metal or Vulkan (`--features cuda`,
+`metal` or `vulkan`); Graphlet runs on the CPU.
 
 ```rust
 let checkpoint = Checkpoint::locate("hf://owner/name", Weights::Q8)?;
@@ -49,7 +49,7 @@ apart.
 The `graphon` command transcribes audio files, or live audio on standard input:
 
 ```
-cargo install graphon --locked --features cli     # add accelerate on macOS, cuda for NVIDIA GPUs
+cargo install graphon --locked --features cli     # add accelerate on macOS, or a GPU feature
 graphon --model <export> speech.wav               # the text, on one line
 graphon --model <export> a.wav b.flac             # one line per file, after its name
 graphon --model <export> --words speech.mp3       # a line per word: start, end, word
@@ -63,8 +63,10 @@ out once the speaker has finished it, and each turn gets a line of its own.
 
 `--quant q8_0` quantizes the transformers' linears, or reads the GGUF files when the export has
 them; Graphon's SEANet convs always stay float32. `--device auto` runs Graphon on CUDA with f32
-weights in a build with the `cuda` feature, and everything else on the CPU. `--threads` defaults
-to four at most: one stream gets slower, not faster, with a thread per core.
+weights in a build with the `cuda` feature, and everything else on the CPU. `--device metal` and
+`--device vulkan`, in builds with those features, run Graphon with f32 weights on those GPUs;
+`auto` does not pick them. A GPU refuses q8_0 weights and Graphlet. `--threads` defaults to four
+at most: one stream gets slower, not faster, with a thread per core.
 
 ## Transcribe
 
@@ -80,8 +82,8 @@ cargo run -r -p graphon --features accelerate --example transcribe -- \
 
 `transcriber::Transcriber` is what frontends use, as Phonon's are built on `ptts::synth::Synth`:
 either model on whichever backend it runs on (`Transcriber::load` with the weights and a
-`ptts::synth::DeviceKind`: CUDA for Graphon with f32 weights, the CPU otherwise), and
-`Session`s on it. A session takes audio in pieces of any length and reports each step's voice
+`ptts::synth::DeviceKind`: CUDA, Metal or Vulkan for Graphon with f32 weights, the CPU
+otherwise), and `Session`s on it. A session takes audio in pieces of any length and reports each step's voice
 activity and each word with its start and end in that audio. It takes the model's rate, or with
 the `audio` feature any rate (`SessionOptions::sample_rate`), resampled as it arrives. Its `flush`
 runs the model's delay on silence so that the last words come out, and the session carries on
@@ -165,3 +167,7 @@ by default, including in CI. Set either variable to run that check on an export 
 ```
 GRAPHON_MODEL=<graphon export> GRAPHLET_MODEL=<graphlet export> cargo test -r -p graphon
 ```
+
+With the `metal` or `vulkan` feature, `--test gpu_matches_cpu` compares Graphon on that GPU with
+the CPU: every stage of the model step by step, then whole sessions. It uses a tiny generated
+export, or `GRAPHON_MODEL`.

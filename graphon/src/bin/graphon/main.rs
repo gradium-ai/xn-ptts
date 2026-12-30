@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use graphon::checkpoint::{Checkpoint, Weights};
-use graphon::transcriber::{Event, Session, SessionOptions, Transcriber};
+use graphon::transcriber::{Event, Session, SessionOptions, Transcriber, check_device};
 use ptts::synth::DeviceKind;
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -47,8 +47,9 @@ struct Args {
     #[arg(long, default_value = "f32")]
     quant: String,
 
-    /// Device to run on: auto, cpu or cuda. Graphon runs on CUDA with f32 weights in a build
-    /// with the `cuda` feature, which `auto` then picks; everything else runs on the CPU.
+    /// Device to run on: auto, cpu, cuda, metal or vulkan. Graphon with f32 weights runs on a GPU
+    /// in a build with the feature of its name; everything else runs on the CPU. `auto` picks
+    /// CUDA when it can, and the CPU otherwise.
     #[arg(long, default_value = "auto")]
     device: String,
 
@@ -95,18 +96,7 @@ fn run(args: Args) -> Result<()> {
         quant => anyhow::bail!("unsupported --quant {quant}; use f32 or q8_0"),
     };
     let device = args.device.parse::<DeviceKind>()?;
-    anyhow::ensure!(
-        matches!(device, DeviceKind::Auto | DeviceKind::Cpu | DeviceKind::Cuda),
-        "unsupported --device {}; use auto, cpu or cuda",
-        args.device
-    );
-    if device == DeviceKind::Cuda {
-        anyhow::ensure!(
-            cfg!(feature = "cuda"),
-            "this build has no CUDA: build with `--features cuda`"
-        );
-        anyhow::ensure!(weights == Weights::Float, "q8_0 weights run on the CPU; CUDA takes f32");
-    }
+    check_device(weights, device)?;
     for input in args.inputs.iter().filter(|input| *input != "-") {
         anyhow::ensure!(std::path::Path::new(input).is_file(), "no audio file at {input}");
     }

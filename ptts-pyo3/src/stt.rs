@@ -11,9 +11,9 @@
 //! translates too: locating an export, numpy in, words out, and the GIL released while the
 //! model runs.
 
-use crate::{IntoPy, poisoned, to_py_err};
+use crate::{IntoPy, poisoned};
 use graphon::checkpoint::{Checkpoint, Weights};
-use graphon::transcriber::{Event, Session, SessionOptions, Transcriber};
+use graphon::transcriber::{Event, Session, SessionOptions, Transcriber, check_device};
 use numpy::PyReadonlyArray1;
 use ptts::synth::DeviceKind;
 use pyo3::exceptions as exc;
@@ -40,8 +40,8 @@ impl Stt {
     ///
     /// `quant` is `"f32"` (what `None` means) or `"q8_0"`, which reads the export's q8_0 GGUF
     /// files when it has them and quantizes at load otherwise. `device` is `"auto"` (what
-    /// `None` means), `"cpu"` or `"cuda"`: Graphon runs on CUDA with f32 weights, and both
-    /// models on the CPU otherwise.
+    /// `None` means), `"cpu"`, `"cuda"`, `"metal"` or `"vulkan"`: Graphon runs on a GPU with f32
+    /// weights, and both models on the CPU. `"auto"` picks CUDA when it can, else the CPU.
     #[new]
     #[pyo3(signature = (model, device = None, quant = None))]
     fn new(
@@ -64,18 +64,7 @@ impl Stt {
             }
         };
         // What can be refused without the export is, before anything is downloaded.
-        if device == DeviceKind::Cuda {
-            if !cfg!(feature = "cuda") {
-                return Err(to_py_err(ptts::Error::Unsupported(
-                    "this build has no CUDA: speech to text runs on the CPU".into(),
-                )));
-            }
-            if weights == Weights::Q8 {
-                return Err(to_py_err(ptts::Error::Unsupported(
-                    "q8_0 weights run on the CPU; CUDA takes f32".into(),
-                )));
-            }
-        }
+        check_device(weights, device).py()?;
         if ptts::hub::HubSource::parse(&model).py()?.is_none()
             && !std::path::Path::new(&model).is_dir()
         {
@@ -107,7 +96,7 @@ impl Stt {
         self.inner.info().sample_rate
     }
 
-    /// Device the model is running on, `"cpu"` or `"cuda"`.
+    /// Device the model is running on: `"cpu"`, `"cuda"`, `"metal"` or `"vulkan"`.
     #[getter]
     fn device(&self) -> &'static str {
         self.inner.device_name()

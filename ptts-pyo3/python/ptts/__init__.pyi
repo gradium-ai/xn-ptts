@@ -218,8 +218,8 @@ class STT:
 
     `quant` is `"f32"` (what `None` means) or `"q8_0"`, which reads the export's q8_0 GGUF files
     when it has them and quantizes at load otherwise. `device` is `"auto"` (what `None` means),
-    `"cpu"` or `"cuda"`: Graphon runs on CUDA with f32 weights, and both models on the CPU
-    otherwise.
+    `"cpu"`, `"cuda"`, `"metal"` or `"vulkan"`: Graphon runs on a GPU with f32 weights, and both
+    models on the CPU. `"auto"` picks CUDA when it can, else the CPU.
     """
 
     def __init__(
@@ -234,7 +234,7 @@ class STT:
 
     @property
     def device(self) -> str:
-        """Device the model is running on, `"cpu"` or `"cuda"`."""
+        """Device the model is running on: `"cpu"`, `"cuda"`, `"metal"` or `"vulkan"`."""
 
     @property
     def quant(self) -> str:

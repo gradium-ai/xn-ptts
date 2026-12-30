@@ -30,7 +30,7 @@ pyo3 = { version = "0.28", features = ["extension-module", "abi3-py39"] }
 [features]
 default = []
 cuda = ["xn/cuda", "ptts/cuda", "graphon/cuda"]
-vulkan = ["xn/vulkan", "ptts/vulkan"]
+vulkan = ["xn/vulkan", "ptts/vulkan", "graphon/vulkan"]
 metal = ["xn/metal", "ptts/metal", "graphon/metal"]
 webgpu = ["xn/webgpu", "ptts/webgpu"]
 accelerate = ["xn/accelerate", "ptts/accelerate", "graphon/accelerate"]
