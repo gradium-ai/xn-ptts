@@ -378,8 +378,13 @@ pub(crate) fn project_latents<B: Backend>(
     Ok(proj.forward(&latents)?)
 }
 
+/// Labels the Gradium API puts on voice files whose data another label's encoder made: its
+/// `default` model's export of a voice is byte for byte the `ba7a5a45@300` one, stamped
+/// `418f693b@110`.
+const SAME_ENCODER: &[(&str, &str)] = &[("418f693b@110", "ba7a5a45@300")];
+
 /// Fails if the voice file's safetensors `header` records the encoder it was made with and that
-/// is not one of `embeddings_ext`. The record is a `model_ext` of `sig@epoch`, or, as the voice
+/// is not one of `embeddings_ext`, or a label `SAME_ENCODER` maps to one of them. The record is a `model_ext` of `sig@epoch`, or, as the voice
 /// catalog and Gradium Studio write it, `sig` and `epoch` apart. A file that records neither is
 /// accepted: older voices predate the metadata.
 fn check_model_ext(header: &[u8], label: &str, embeddings_ext: &[String]) -> Result<()> {
@@ -397,7 +402,11 @@ fn check_model_ext(header: &[u8], label: &str, embeddings_ext: &[String]) -> Res
     };
     if let Some(voice_model_ext) = voice_model_ext {
         tracing::info!(?voice_model_ext, "voice embedding model_ext from metadata");
-        if !embeddings_ext.contains(&voice_model_ext) {
+        let encoder = SAME_ENCODER
+            .iter()
+            .find(|(label, _)| *label == voice_model_ext)
+            .map_or(voice_model_ext.as_str(), |(_, encoder)| encoder);
+        if !embeddings_ext.iter().any(|ext| ext == &voice_model_ext || ext == encoder) {
             return Err(Error::invalid_data(format!(
                 "{label} was made for another model: it was encoded by '{voice_model_ext}', \
                  and this model takes voices encoded by {embeddings_ext:?} (its config's \
@@ -596,6 +605,11 @@ mod tests {
         // `model_ext` wins when both are there; half of the pair is no record at all.
         check(r#""model_ext":"ba7a5a45@300","sig":"x","epoch":"1""#).unwrap();
         check(r#""sig":"0e03182e""#).unwrap();
+        // The Gradium API's `default` export: the same data under another label.
+        check(r#""sig":"418f693b","epoch":"110""#).unwrap();
+        let other = vec!["0e03182e@200".to_string()];
+        let api = header(r#""sig":"418f693b","epoch":"110""#);
+        assert!(check_model_ext(api.as_bytes(), "voice", &other).is_err());
     }
 
     #[test]
