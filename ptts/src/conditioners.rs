@@ -30,7 +30,9 @@ pub struct LutConditionerConfig {
     pub tokenizer: String,
     #[serde(default)]
     pub possible_values: Option<Vec<String>>,
-    /// The value training used when none was given. Empty in most configs.
+    /// The value training used when none was given, and the one used here when a request
+    /// gives none. Optional, and empty in most configs: a value that is not one of
+    /// `possible_values` is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<String>,
 }
@@ -69,8 +71,16 @@ pub struct VoiceConditions<T: WithDTypeF, B: Backend> {
 }
 
 enum Condition<T: WithDTypeF, B: Backend> {
-    Lut { possible: Vec<String>, lut: LUTConditioner<T, B> },
-    Continuous { cfg: ContinuousConditionerConfig, proj: Option<Linear<T, B>> },
+    /// `default` is the config's `default_value` when it is one of `possible`.
+    Lut {
+        possible: Vec<String>,
+        default: Option<String>,
+        lut: LUTConditioner<T, B>,
+    },
+    Continuous {
+        cfg: ContinuousConditionerConfig,
+        proj: Option<Linear<T, B>>,
+    },
 }
 
 /// The checkpoint's immutable conditioner tables and projections.
@@ -137,13 +147,21 @@ impl<T: WithDTypeF, B: Backend> Conditioners<T, B> {
         }
         let mut sum: Option<Tensor<T, B>> = None;
         for (name, condition) in self.conditions.iter() {
-            let Some(value) =
-                values.get(name).map(String::as_str).or_else(|| default_condition(name))
+            // A value given wins, then the checkpoint's own default, then the built-in one.
+            let config_default = match condition {
+                Condition::Lut { default, .. } => default.as_deref(),
+                Condition::Continuous { .. } => None,
+            };
+            let Some(value) = values
+                .get(name)
+                .map(String::as_str)
+                .or(config_default)
+                .or_else(|| default_condition(name))
             else {
                 xn::bail!("conditioner {name:?} has no default, a value has to be given for it")
             };
             let cond = match condition {
-                Condition::Lut { possible, lut } => {
+                Condition::Lut { possible, lut, .. } => {
                     let Some(id) = possible.iter().position(|v| v == value) else {
                         xn::bail!("{value:?} is not one of the conditioner's values {possible:?}")
                     };
@@ -185,8 +203,9 @@ fn load_lut_condition<T: WithDTypeF, B: Backend>(
     let Some(possible) = cfg.possible_values.clone() else {
         xn::bail!("a lut conditioner without possible_values is not supported")
     };
+    let default = cfg.default_value.clone().filter(|d| possible.contains(d));
     let lut = LUTConditioner::load(vb, cfg.n_bins, None, cfg.dim, output_dim)?;
-    Ok(Condition::Lut { possible, lut })
+    Ok(Condition::Lut { possible, default, lut })
 }
 
 fn load_continuous_condition<T: WithDTypeF, B: Backend>(
@@ -359,6 +378,36 @@ mod tests {
         let mut c = conditioner(4, 3);
         c.dim = 2;
         assert_eq!(c.embed_tokens(&[]).unwrap().dims(), &[1, 0, 3]);
+    }
+
+    fn emotion_conditioners(default: Option<&str>) -> Conditioners<f32, CpuDevice> {
+        let possible: Vec<String> = ["none", "happy", "sad"].map(String::from).to_vec();
+        let lut =
+            Condition::Lut { possible, default: default.map(String::from), lut: conditioner(3, 2) };
+        Conditioners { conditions: vec![("emotion".to_string(), lut)], device: CpuDevice }
+    }
+
+    fn row(c: &Conditioners<f32, CpuDevice>, given: &[(&str, &str)]) -> Result<Vec<f32>> {
+        let values = given.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        c.sum(&values)?.expect("one conditioner").flatten_all()?.to_vec()
+    }
+
+    #[test]
+    fn a_lut_conditioner_falls_back_to_its_default_value() {
+        // Rows of the 3x2 test table: none = [0, 1], happy = [2, 3], sad = [4, 5].
+        let c = emotion_conditioners(Some("none"));
+        assert_eq!(row(&c, &[]).unwrap(), [0.0, 1.0]);
+        assert_eq!(row(&c, &[("emotion", "sad")]).unwrap(), [4.0, 5.0]);
+        let c = emotion_conditioners(Some("happy"));
+        assert_eq!(row(&c, &[]).unwrap(), [2.0, 3.0]);
+    }
+
+    #[test]
+    fn a_lut_conditioner_without_a_default_needs_a_value() {
+        let c = emotion_conditioners(None);
+        let err = row(&c, &[]).expect_err("no value and no default");
+        assert!(err.to_string().contains("has no default"), "{err}");
+        assert_eq!(row(&c, &[("emotion", "happy")]).unwrap(), [2.0, 3.0]);
     }
 
     #[test]
