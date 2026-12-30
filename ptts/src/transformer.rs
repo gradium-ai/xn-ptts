@@ -1700,18 +1700,42 @@ mod q8_tests {
                 &CpuDevice,
             )
         };
+        // CPU kernels can round the same calculation differently. Compare the values
+        // with the same f32 tolerance as the attention tests, and positions exactly.
+        let assert_close = |part: &str, want: Vec<f32>, got: Vec<f32>| {
+            assert_eq!(want.len(), got.len(), "{part}");
+            for (i, (want, got)) in want.iter().zip(&got).enumerate() {
+                assert!((want - got).abs() < 1e-6, "{part}[{i}]: expected {want}, got {got}");
+            }
+        };
         let mut reference = t.init_state(1, 16)?;
         let mut cached = t.init_state(1, 16)?;
+        let mut position = 0;
         for n in [5, 1] {
             let x = input(n)?;
             t.forward(&x, &mut reference)?;
             t.prefill(&x, &mut cached)?;
+            position += n;
+            let want = reference.flow_cache().unwrap();
+            let got = cached.flow_cache().unwrap();
+            assert_eq!(want.current_end, position);
+            assert_eq!(got.current_end, position);
+            for (part, want, got) in
+                [("keys", &want.k_cache, &got.k_cache), ("values", &want.v_cache, &got.v_cache)]
+            {
+                assert_close(
+                    part,
+                    want.narrow(1, 0..position)?.contiguous()?.to_vec()?,
+                    got.narrow(1, 0..position)?.contiguous()?.to_vec()?,
+                );
+            }
         }
         for n in [3, 1] {
             let x = input(n)?;
-            assert_eq!(
+            assert_close(
+                "output",
                 t.forward(&x, &mut reference)?.to_vec()?,
-                t.forward(&x, &mut cached)?.to_vec()?
+                t.forward(&x, &mut cached)?.to_vec()?,
             );
         }
         Ok(())
