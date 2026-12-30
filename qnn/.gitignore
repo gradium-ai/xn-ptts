@@ -6,7 +6,9 @@ export/out/
 export/bundle/
 export/ref/
 export/logs/
+graphon/out/
 export/__pycache__/
 *.wav
 *.bin
 *.dlc
+*.onnx
