@@ -85,9 +85,7 @@ pub async fn locate_tts(
 /// before those backends were available for Graphon.
 pub fn asr_device(device: &str, requested: Option<&str>) -> Result<DeviceKind> {
     if let Some(requested) = requested {
-        let requested = requested.parse()?;
-        anyhow::ensure!(requested != DeviceKind::Metal, "unsupported --asr-device metal");
-        return Ok(requested);
+        return Ok(requested.parse()?);
     }
     Ok(match device.parse()? {
         DeviceKind::Metal | DeviceKind::Vulkan => DeviceKind::Cpu,
@@ -135,13 +133,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vulkan_recognition_is_opt_in() -> Result<()> {
+    fn metal_and_vulkan_recognition_are_opt_in() -> Result<()> {
         assert_eq!(asr_device("metal", None)?, DeviceKind::Cpu);
         assert_eq!(asr_device("vulkan", None)?, DeviceKind::Cpu);
         assert_eq!(asr_device("cuda", None)?, DeviceKind::Cuda);
         assert_eq!(asr_device("auto", None)?, DeviceKind::Auto);
         assert_eq!(asr_device("cpu", Some("vulkan"))?, DeviceKind::Vulkan);
-        assert!(asr_device("cpu", Some("metal")).is_err());
+        assert_eq!(asr_device("cpu", Some("metal"))?, DeviceKind::Metal);
         Ok(())
     }
 
@@ -164,7 +162,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_gpu_refuses_q8_before_lookup() {
-        for device in [DeviceKind::Cuda, DeviceKind::Vulkan] {
+        for device in [DeviceKind::Cuda, DeviceKind::Metal, DeviceKind::Vulkan] {
             let err = load_asr("hf://invalid", "q8_0", device).await.err().unwrap().to_string();
             assert!(err.contains("takes f32") || err.contains("feature"), "{err}");
         }

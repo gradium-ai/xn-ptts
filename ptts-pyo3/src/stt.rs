@@ -40,7 +40,7 @@ impl Stt {
     ///
     /// `quant` is `"f32"` (what `None` means) or `"q8_0"`, which reads the export's q8_0 GGUF
     /// files when it has them and quantizes at load otherwise. `device` is `"auto"` (what
-    /// `None` means), `"cpu"`, `"cuda"` or `"vulkan"`: Graphon runs on a GPU with f32
+    /// `None` means), `"cpu"`, `"cuda"`, `"metal"` or `"vulkan"`: Graphon runs on a GPU with f32
     /// weights, and both models on the CPU. `"auto"` picks CUDA when it can, else the CPU.
     #[new]
     #[pyo3(signature = (model, device = None, quant = None))]
@@ -96,7 +96,7 @@ impl Stt {
         self.inner.info().sample_rate
     }
 
-    /// Device the model is running on: `"cpu"`, `"cuda"` or `"vulkan"`.
+    /// Device the model is running on: `"cpu"`, `"cuda"`, `"metal"` or `"vulkan"`.
     #[getter]
     fn device(&self) -> &'static str {
         self.inner.device_name()

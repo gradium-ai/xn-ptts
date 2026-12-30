@@ -30,7 +30,7 @@ struct Args {
     #[arg(long, default_value = "f32")]
     quant: String,
 
-    /// cpu, or for Graphon cuda or vulkan (each with the feature of its name).
+    /// cpu, or for Graphon cuda, metal or vulkan (each with the feature of its name).
     #[arg(long, default_value = "cpu")]
     device: String,
 
@@ -145,6 +145,11 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         ("cuda", "f32") => {
             let device = xn::cuda_backend::Device::new(0)?;
+            transcribe::<xn::Unquantized<f32, _>>(&args, c, device)
+        }
+        #[cfg(feature = "metal")]
+        ("metal", "f32") => {
+            let device = xn::metal_backend::Device::new(0)?;
             transcribe::<xn::Unquantized<f32, _>>(&args, c, device)
         }
         #[cfg(feature = "vulkan")]

@@ -41,7 +41,7 @@ def test_a_model_has_to_be_named():
         ptts.STT()
 
 
-@pytest.mark.parametrize("name", ["CUDA", "Vulkan"])
+@pytest.mark.parametrize("name", ["CUDA", "Metal", "Vulkan"])
 def test_a_gpu_is_refused_before_anything_is_downloaded(name):
     device = name.lower()
     if device in ptts.available_devices():

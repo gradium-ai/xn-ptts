@@ -138,6 +138,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo check -p ptts --features metal
+          cargo check -p graphon --features metal --all-targets
           cargo check -p ptts --features accelerate
           cargo check -p ptts --features kai
           cargo check -p ptts --features accelerate,kai

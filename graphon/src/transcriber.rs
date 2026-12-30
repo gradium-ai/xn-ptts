@@ -88,8 +88,9 @@ pub trait ModelStream: Send {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn check_device(weights: Weights, device: DeviceKind) -> ptts::Result<()> {
     let (name, feature, compiled) = match device {
-        DeviceKind::Auto | DeviceKind::Cpu | DeviceKind::Metal => return Ok(()),
+        DeviceKind::Auto | DeviceKind::Cpu => return Ok(()),
         DeviceKind::Cuda => ("CUDA", "cuda", cfg!(feature = "cuda")),
+        DeviceKind::Metal => ("Metal", "metal", cfg!(feature = "metal")),
         DeviceKind::Vulkan => ("Vulkan", "vulkan", cfg!(feature = "vulkan")),
     };
     if !compiled {
@@ -114,15 +115,15 @@ pub struct Transcriber {
 
 impl Transcriber {
     /// Load an export with its linears' `weights` on `device`. Graphon runs on the CPU, and with
-    /// float weights on CUDA or Vulkan, each with the feature of its name; Graphlet runs on
+    /// float weights on CUDA, Metal or Vulkan, each with the feature of its name; Graphlet runs on
     /// the CPU. `Auto` takes CUDA when the model and weights can run there and the build has it,
-    /// else the CPU: Vulkan runs only when asked for. A GPU asked for that cannot run the
+    /// else the CPU: Metal and Vulkan run only when asked for. A GPU asked for that cannot run the
     /// export, or does not start, is an error.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load(checkpoint: &Checkpoint, weights: Weights, device: DeviceKind) -> Result<Self> {
         check_device(weights, device)?;
         let gpu_ok = checkpoint.arch == Arch::Graphon && weights == Weights::Float;
-        if !gpu_ok && matches!(device, DeviceKind::Cuda | DeviceKind::Vulkan) {
+        if !gpu_ok && !matches!(device, DeviceKind::Auto | DeviceKind::Cpu) {
             xn::bail!(
                 "only Graphon runs on a GPU; this is a {:?} export, which runs on the CPU, not on \
                  {device:?}",
@@ -133,6 +134,15 @@ impl Transcriber {
             #[cfg(feature = "cuda")]
             DeviceKind::Cuda => {
                 return Self::load_gpu(checkpoint, xn::cuda_backend::Device::new(0)?, "cuda");
+            }
+            #[cfg(feature = "metal")]
+            DeviceKind::Metal => {
+                let gpu = xn::metal_backend::Device::new(0)?;
+                let Self { model, device } = Self::load_gpu(checkpoint, gpu, "metal")?;
+                return Ok(Self {
+                    model: Arc::new(OneAtATime { model, turn: <_>::default() }),
+                    device,
+                });
             }
             #[cfg(feature = "vulkan")]
             DeviceKind::Vulkan => {
@@ -152,7 +162,7 @@ impl Transcriber {
         Ok(Self { model, device: "cpu" })
     }
 
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
     fn load_gpu<B: xn::Backend>(
         checkpoint: &Checkpoint,
         gpu: B,
@@ -181,7 +191,7 @@ impl Transcriber {
         self.model.info()
     }
 
-    /// `cpu`, `cuda` or `vulkan`.
+    /// `cpu`, `cuda`, `metal` or `vulkan`.
     pub fn device_name(&self) -> &'static str {
         self.device
     }
@@ -335,6 +345,50 @@ where
         // Graphlet needs lookahead and has no voice activity heads.
         let tokens = self.0.push(frame)?;
         Ok(tokens.into_iter().map(|token| StepOut { token, inactivity: vec![] }).collect())
+    }
+}
+
+/// A model whose streams take turns on their device, one step at a time. Metal needs it: xn 0.2.16
+/// tags a buffer with the open batch before it locks the batch to record the command. When another
+/// thread submits in between, the command runs in a later batch than its tag says, and a read
+/// waits for the wrong one. The device has a single queue, so taking turns costs little. Streams
+/// made from a [`Graphon`] directly do not get this.
+#[cfg(feature = "metal")]
+struct OneAtATime<M> {
+    turn: Arc<std::sync::Mutex<()>>,
+    model: M,
+}
+
+#[cfg(feature = "metal")]
+impl<M> OneAtATime<M> {
+    fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        // It guards no data, so a panic in another stream's step leaves nothing broken here.
+        self.turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(feature = "metal")]
+impl Model for OneAtATime<Arc<dyn Model>> {
+    fn info(&self) -> &ModelInfo {
+        self.model.info()
+    }
+
+    fn stream(&self) -> Result<Box<dyn ModelStream>> {
+        let _turn = self.turn();
+        Ok(Box::new(OneAtATime { turn: self.turn.clone(), model: self.model.stream()? }))
+    }
+
+    fn decode(&self, tokens: &[u32]) -> Result<String> {
+        self.model.decode(tokens)
+    }
+}
+
+#[cfg(feature = "metal")]
+impl ModelStream for OneAtATime<Box<dyn ModelStream>> {
+    fn push(&mut self, frame: &[f32]) -> Result<Vec<StepOut>> {
+        // Not through `turn`, which would borrow the whole of `self`.
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        self.model.push(frame)
     }
 }
 
@@ -604,6 +658,7 @@ mod tests {
         };
         for (device, name, feature, built) in [
             (DeviceKind::Cuda, "CUDA", "`cuda` feature", cfg!(feature = "cuda")),
+            (DeviceKind::Metal, "Metal", "`metal` feature", cfg!(feature = "metal")),
             (DeviceKind::Vulkan, "Vulkan", "`vulkan` feature", cfg!(feature = "vulkan")),
         ] {
             let q8 = load(Arch::Graphon, Weights::Q8, device);
