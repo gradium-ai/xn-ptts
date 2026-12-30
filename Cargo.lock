@@ -2873,7 +2873,10 @@ dependencies = [
 name = "ptts-coreml"
 version = "0.10.2"
 dependencies = [
+ "anyhow",
  "block2",
+ "clap",
+ "graphon",
  "half",
  "libc",
  "objc2",
@@ -2882,10 +2885,12 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation",
  "prost",
+ "ptts",
  "rand 0.9.4",
  "rand_distr",
  "safetensors",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
  "xn",
 ]

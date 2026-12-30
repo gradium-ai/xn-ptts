@@ -15,7 +15,7 @@ The same calls run on one of two engines, chosen by the platform you build for:
 
 On Apple platforms the library runs Core ML only, so it cannot load a checkpoint folder there.
 
-The same library also transcribes speech, with Graphon on the CPU on every platform:
+The same library also transcribes speech, with Graphon on the CPU on every platform, or on Core ML on Apple:
 [Speech to text](#5-speech-to-text).
 
 ## 1. Build the library
@@ -171,7 +171,7 @@ On macOS, pass the Core ML bundle instead of the checkpoint folder. On Windows, 
 ## 5. Speech to text
 
 The `ptts_stt_` calls of [`ptts.h`](include/ptts.h) run Graphon, the speech-to-text model. It
-runs on the CPU on every platform, Apple included, and takes audio as it arrives.
+runs on the CPU on every platform, or through Core ML on Apple, and takes audio as it arrives.
 
 `ptts_stt_new` loads an export folder, and like `ptts_new` never downloads:
 
@@ -181,9 +181,18 @@ runs on the CPU on every platform, Apple included, and takes audio as it arrives
 | `tokenizer.json` | The export's tokenizer. |
 | `model.q8.gguf` and `gemimi.q8.gguf`, or `model.safetensors` and `gemimi.safetensors` | The weights. The transformers' linears run as q8_0 either way: read from the GGUF files when they are there, quantized at load otherwise. A Graphlet export has no `gemimi` file. |
 
+On Apple platforms it also loads a Core ML bundle with CPU and Neural Engine compute units enabled. Make one from
+a Graphon export, on any system; there is none for Graphlet:
+
+```sh
+cargo run --release -p ptts-coreml --example export_graphon --features gguf -- graphon-export graphon-coreml
+```
+
+The first load compiles the models into the bundle's folder, so that must be writable.
+
 | Call | What it does |
 |---|---|
-| `ptts_stt_new(dir)` | Load the export folder. This is the slow call. |
+| `ptts_stt_new(dir)` | Load the export folder or the bundle. This is the slow call. |
 | `ptts_stt_sample_rate(h)` | The rate the model reads, in Hz. Other rates are resampled. |
 | `ptts_stt_delay(h)` | Seconds the text runs behind the audio. |
 | `ptts_stt_languages(h)` | The languages the export was made for, in the format of `ptts_voices`. |

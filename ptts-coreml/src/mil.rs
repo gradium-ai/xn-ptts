@@ -383,6 +383,25 @@ impl Builder {
         self.op("mul", &[("x", a), ("y", b)], dt, out_shape)
     }
 
+    pub fn div(&mut self, a: &Var, b: &Var, out_shape: &[usize]) -> Var {
+        self.op("real_div", &[("x", a), ("y", b)], a.dtype, out_shape)
+    }
+
+    /// The larger of `a` and `b`, elementwise.
+    pub fn maximum(&mut self, a: &Var, b: &Var, out_shape: &[usize]) -> Var {
+        self.op("maximum", &[("x", a), ("y", b)], a.dtype, out_shape)
+    }
+
+    /// The smaller of `a` and `b`, elementwise.
+    pub fn minimum(&mut self, a: &Var, b: &Var, out_shape: &[usize]) -> Var {
+        self.op("minimum", &[("x", a), ("y", b)], a.dtype, out_shape)
+    }
+
+    /// An elementwise op whose only input is `x`: `abs`, `sqrt`, `tanh`.
+    pub fn unary(&mut self, ty: &str, x: &Var) -> Var {
+        self.op(ty, &[("x", x)], x.dtype, &x.shape)
+    }
+
     pub fn neg(&mut self, x: &Var) -> Var {
         let m1 = match x.dtype {
             DType::Fp16 | DType::Fp32 => self.scalar_f32(-1.0),
@@ -442,10 +461,22 @@ impl Builder {
         keep_dims: bool,
         out_shape: &[usize],
     ) -> Var {
+        self.reduce("reduce_sum", x, axes, keep_dims, out_shape)
+    }
+
+    /// `reduce_sum`, `reduce_mean` or `reduce_max` over `axes`.
+    pub fn reduce(
+        &mut self,
+        ty: &str,
+        x: &Var,
+        axes: &[i32],
+        keep_dims: bool,
+        out_shape: &[usize],
+    ) -> Var {
         let ax = self.const_i32(axes, &[axes.len()]);
         let kd = self.const_bool(keep_dims);
         let dt = x.dtype;
-        self.op("reduce_sum", &[("x", x), ("axes", &ax), ("keep_dims", &kd)], dt, out_shape)
+        self.op(ty, &[("x", x), ("axes", &ax), ("keep_dims", &kd)], dt, out_shape)
     }
 
     pub fn linear(&mut self, x: &Var, w: &Var, bias: Option<&Var>, out_shape: &[usize]) -> Var {
@@ -470,8 +501,20 @@ impl Builder {
         groups: usize,
         out_shape: &[usize],
     ) -> Var {
-        let strides = self.const_i32(&[1], &[1]);
-        let dil = self.const_i32(&[1], &[1]);
+        self.conv1d_with(x, w, bias, (1, 1, groups), out_shape)
+    }
+
+    /// [`Self::conv1d`] with a `(stride, dilation, groups)`.
+    pub fn conv1d_with(
+        &mut self,
+        x: &Var,
+        w: &Var,
+        bias: Option<&Var>,
+        (stride, dilation, groups): (usize, usize, usize),
+        out_shape: &[usize],
+    ) -> Var {
+        let strides = self.const_i32(&[stride as i32], &[1]);
+        let dil = self.const_i32(&[dilation as i32], &[1]);
         let pad = self.const_i32(&[0, 0], &[2]);
         let pt = self.const_str("custom");
         let g = self.scalar_i32(groups as i32);
