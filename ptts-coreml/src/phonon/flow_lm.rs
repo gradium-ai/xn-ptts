@@ -87,9 +87,22 @@ pub fn prefill_bucket_name(t: usize) -> String {
     format!("prefill_{t}")
 }
 
+/// Rows of a transformer weight that share a table of 256 values.
+const PALETTE_ROWS: usize = 16;
+
 fn w(b: &mut Builder, wt: &Weights, name: &str) -> Result<Var, String> {
     let (shape, data) = wt.get(name)?;
     Ok(b.weight(data, shape))
+}
+
+/// The weight of a transformer linear, one of those a q8_0 GGUF quantizes: 8 bits per value here
+/// too, as indices into tables of fp16 values. The Neural Engine runs these faster than fp16
+/// weights, and gains nothing from q8_0's own blocks and scales.
+fn w8(b: &mut Builder, data: &[f32], shape: &[usize]) -> Var {
+    match shape[0].is_multiple_of(PALETTE_ROWS) {
+        true => b.const_lut8(data, shape, PALETTE_ROWS),
+        false => b.weight(data, shape),
+    }
 }
 
 /// Rope on a half-split layout: the first `hd/2` channels rotate against the second half.
@@ -280,7 +293,7 @@ fn layer(
     let inw = {
         let (shape, data) = wt.get(&format!("{p}.self_attn.in_proj.weight"))?;
         let rows = repeat_kv_rows(dm, data, shape[1]);
-        b.weight(&permute_rope_rows(dm, &rows, shape[1]), &[3 * dm.attn, shape[1]])
+        w8(b, &permute_rope_rows(dm, &rows, shape[1]), &[3 * dm.attn, shape[1]])
     };
     let qkv = b.linear(&h, &inw, None, &[1, t, 3 * dm.attn]);
     // Split Q, K, V in 3D then reshape/transpose to 4D, keeping every op strictly <= rank 4.
@@ -308,15 +321,18 @@ fn layer(
     let o = ring_attention(b, sizes, i, (&q, &k, &v), (mask, sc), (k_all, v_all));
     let o = b.transpose(&o, &[0, 2, 1, 3], &[1, t, dm.heads, dm.hd()]);
     let o = b.reshape(&o, &[1, t, dm.attn]);
-    let ow = w(b, wt, &format!("{p}.self_attn.out_proj.weight"))?;
+    let (shape, data) = wt.get(&format!("{p}.self_attn.out_proj.weight"))?;
+    let ow = w8(b, data, shape);
     let o = b.linear(&o, &ow, None, &[1, t, dm.d]);
     let x = b.add(x, &o, &[1, t, dm.d]);
 
     let n2w = w(b, wt, &format!("{p}.norm2.weight"))?;
     let n2b = w(b, wt, &format!("{p}.norm2.bias"))?;
     let h = b.layer_norm(&x, &n2w, &n2b, 1e-5);
-    let l1 = w(b, wt, &format!("{p}.linear1.weight"))?;
-    let l2 = w(b, wt, &format!("{p}.linear2.weight"))?;
+    let (shape, data) = wt.get(&format!("{p}.linear1.weight"))?;
+    let l1 = w8(b, data, shape);
+    let (shape, data) = wt.get(&format!("{p}.linear2.weight"))?;
+    let l2 = w8(b, data, shape);
     let h = b.linear(&h, &l1, None, &[1, t, dm.ff]);
     let h = b.gelu(&h, gelu);
     let h = b.linear(&h, &l2, None, &[1, t, dm.d]);

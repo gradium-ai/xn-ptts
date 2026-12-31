@@ -125,7 +125,9 @@ impl Program {
             }
             let names = |a: &m::Argument| {
                 let name = |b: &m::argument::Binding| {
-                    let m::argument::binding::Binding::Name(n) = b.binding.as_ref().unwrap();
+                    let Some(m::argument::binding::Binding::Name(n)) = &b.binding else {
+                        panic!("an argument that is not a name")
+                    };
                     n.clone()
                 };
                 a.arguments.iter().map(name).collect()
