@@ -234,6 +234,21 @@ pub enum MimiLatent<Q: BackendQ> {
     Host(Vec<Q::T>, Vec<usize>),
 }
 
+/// A [`MimiLatent`] whose copy to the host may still be on its way.
+pub enum PendingLatent<Q: BackendQ> {
+    Device(Tensor<Q::T, Q::B>),
+    Host(xn::tensor::PendingRead<Q::T, Q::B>, Vec<usize>),
+}
+
+impl<Q: BackendQ> PendingLatent<Q> {
+    pub fn wait(self) -> Result<MimiLatent<Q>> {
+        Ok(match self {
+            Self::Device(latent) => MimiLatent::Device(latent),
+            Self::Host(read, dims) => MimiLatent::Host(read.wait()?, dims),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PrefixSinkConfig {
     /// Whether a `sink_dropped` token replaces the sink when the conditioning is empty.
@@ -380,10 +395,10 @@ impl<Q: BackendQ> TTSModel<Q> {
 
     /// A latent from [`Self::generate_step`], to hand to the thread that decodes it, which
     /// takes it with [`Self::mimi_latent`].
-    pub fn latent_for_mimi(&self, latent: &Tensor<Q::T, Q::B>) -> Result<MimiLatent<Q>> {
+    pub fn latent_for_mimi(&self, latent: &Tensor<Q::T, Q::B>) -> Result<PendingLatent<Q>> {
         match &self.mimi_on {
-            None => Ok(MimiLatent::Device(latent.clone())),
-            Some(_) => Ok(MimiLatent::Host(latent.to_vec()?, latent.dims().to_vec())),
+            None => Ok(PendingLatent::Device(latent.clone())),
+            Some(_) => Ok(PendingLatent::Host(latent.start_read()?, latent.dims().to_vec())),
         }
     }
 
