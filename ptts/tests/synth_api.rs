@@ -176,6 +176,8 @@ fn preflight_accepts_compiled_backends_without_initializing_them() {
     ] {
         if compiled {
             Quant::F32.check_device(device).unwrap();
+            // The CPU, CUDA and Metal have q8_0 kernels.
+            assert_eq!(Quant::Q80.check_device(device).is_ok(), device != DeviceKind::Vulkan);
         }
     }
 }
