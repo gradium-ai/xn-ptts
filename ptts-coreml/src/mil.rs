@@ -22,6 +22,7 @@ pub enum DType {
     Int32,
     Str,
     Bool,
+    Uint8,
 }
 
 impl DType {
@@ -33,6 +34,7 @@ impl DType {
             DType::Int32 => 23,
             DType::Str => 2,
             DType::Bool => 1,
+            DType::Uint8 => 31,
         }
     }
     /// `ArrayFeatureType.ArrayDataType`, which uses a different numbering to MIL's.
@@ -41,8 +43,10 @@ impl DType {
             DType::Fp16 => 65552,
             DType::Fp32 => 65568,
             DType::Int32 => 131104,
-            DType::Str | DType::Bool => {
-                panic!("strings and bools are op parameters, never model inputs or outputs")
+            DType::Str | DType::Bool | DType::Uint8 => {
+                panic!(
+                    "strings, bools and table indices are op parameters, never model inputs or outputs"
+                )
             }
         }
     }
@@ -169,6 +173,42 @@ impl Builder {
                 offset: off,
             })),
         }
+    }
+
+    /// A `[rows, cols]` matrix palettized to 8 bits, one table per `group` rows, expanded in the
+    /// graph by `constexpr_lut_to_dense`.
+    pub fn const_lut8(&mut self, data: &[f32], shape: &[usize], group: usize) -> Var {
+        let (rows, cols) = (shape[0], shape[1]);
+        let (idx, tables) = crate::blob::palettize8(data, rows, cols, group);
+        let dt = self.float;
+        let idx_val = self.value_from_blob(DType::Uint8, BlobDType::Uint8, &idx, shape);
+        let tb: Vec<u8> =
+            tables.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
+        let lut_val =
+            self.value_from_blob(DType::Fp16, BlobDType::Fp16, &tb, &[rows / group, 1, 256, 1]);
+        let name = self.fresh("p");
+        let mut attributes = HashMap::new();
+        attributes.insert("name".to_string(), str_value(&name));
+        let arg = |v| m::Argument {
+            arguments: vec![m::argument::Binding {
+                binding: Some(m::argument::binding::Binding::Value(v)),
+            }],
+        };
+        let inputs = HashMap::from([
+            ("indices".to_string(), arg(idx_val)),
+            ("lut".to_string(), arg(lut_val)),
+        ]);
+        self.ops.push(m::Operation {
+            r#type: "constexpr_lut_to_dense".to_string(),
+            inputs,
+            outputs: vec![m::NamedValueType {
+                name: name.clone(),
+                r#type: Some(tensor_type(dt, shape)),
+            }],
+            blocks: Vec::new(),
+            attributes,
+        });
+        Var { name, dtype: dt, shape: shape.to_vec() }
     }
 
     /// A float constant held in the weights blob.

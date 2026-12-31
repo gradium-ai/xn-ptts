@@ -136,7 +136,7 @@ pub mod core_ml {
             pub mod argument {
                 #[derive(Clone, PartialEq, prost::Message)]
                 pub struct Binding {
-                    #[prost(oneof = "binding::Binding", tags = "1")]
+                    #[prost(oneof = "binding::Binding", tags = "1, 2")]
                     pub binding: Option<binding::Binding>,
                 }
 
@@ -145,6 +145,8 @@ pub mod core_ml {
                     pub enum Binding {
                         #[prost(string, tag = "1")]
                         Name(String),
+                        #[prost(message, tag = "2")]
+                        Value(super::super::Value),
                     }
                 }
             }

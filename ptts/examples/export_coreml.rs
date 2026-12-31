@@ -11,8 +11,9 @@
 //! ```
 //!
 //! The graphs are built for the Neural Engine: fp16, fully static shapes, and a KV cache the
-//! host keeps. `--max-tokens` is the longest sentence the prefill graph takes; longer text is
-//! split into sentences at run time. Mimi stays f32 and runs on the CPU.
+//! host keeps. The transformer's linears are stored in 8 bits. `--max-tokens` is the longest
+//! sentence the prefill graph takes; longer text is split into sentences at run time. Mimi stays
+//! f32 and runs on the CPU.
 //!
 //! A speech-to-speech checkpoint gets no prefill graph and no tokenizer: its frames take their
 //! conditions from the input audio, which `ptts_coreml::phonon::s2s` documents, and its cache
