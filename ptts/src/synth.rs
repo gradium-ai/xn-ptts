@@ -65,11 +65,14 @@ use crate::mimi::MimiDecoderState;
 use crate::plan::{self, Chunk, EosPolicy, FadeIn};
 use crate::preprocess::Normalize;
 use crate::step_graph::{GRAPH_SIZES, GraphPool, StepGraph};
-use crate::tts_model::{MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState};
+use crate::tts_model::{
+    MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, PendingLatent, TTSConfig, TTSModel, TTSState,
+};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
+use xn::tensor::PendingRead;
 use xn::{Backend, BackendQ, Tensor};
 
 /// Which device to run on.
@@ -358,12 +361,9 @@ struct SynthOf<Q: BackendQ> {
     conditioners: Conditioners<Q::T, Q::B>,
     conditions: Option<Tensor<Q::T, Q::B>>,
     /// Whether a session should decode each frame on the flow-LM's own thread rather than
-    /// handing it to a second thread. A device with one shared command queue (Metal) has no
-    /// second execution unit for a second thread to overlap onto, so the split only adds
-    /// cross-thread contention over that queue; the CPU's separate cores, and CUDA's second
-    /// stream for Mimi, make it a real win there. Set once per backend in
-    /// [`SynthBuilder::build_cuda`] and friends, and on the CPU by
-    /// [`SynthBuilder::inline_decode`].
+    /// handing it to a second thread. The second thread needs something of its own to run on: the
+    /// CPU's other cores, or the second stream or command queue Mimi gets on CUDA and Metal. Set
+    /// by [`SynthBuilder::inline_decode`].
     inline_decode: bool,
     /// Recorded steps, kept from one generation to the next. Empty off CUDA.
     graphs: Arc<GraphPool<Q>>,
@@ -1007,9 +1007,7 @@ impl<Q: BackendQ> SessionOf<Q> {
         };
 
         let workers = if self.inline_decode {
-            // One shared command queue (Metal): a second thread has no second execution
-            // unit to overlap onto, and only adds cross-thread contention for that queue. Decode
-            // each frame inline, on the flow-LM's own thread, instead -- see `inline_decode`.
+            // Each frame is decoded inline, on the flow-LM's own thread; see `inline_decode`.
             let model = Arc::clone(&self.model);
             let graphs = Arc::clone(&self.graphs);
             let handle = std::thread::spawn(move || {
@@ -1141,6 +1139,8 @@ const DECODE_BATCH: usize = LATENT_QUEUE;
 /// decoded after the flow-LM is done: with 16, `say` took 13% longer on the CPU; with 4,
 /// no longer than with batches of whatever is queued.
 const FIXED_BATCH: usize = 4;
+/// The largest batch on a GPU. Fixed sizes also make a seeded generation repeat bit for bit.
+const GPU_BATCH: usize = 8;
 
 /// Codec state and fade restart at chunk boundaries. The post-processing chain spans
 /// the whole stream: skip its priming zeros once and drain its delayed samples once.
@@ -1193,18 +1193,28 @@ impl<B: Backend> Decoder<B> {
         first_tx: std::sync::mpsc::Sender<()>,
     ) -> Result<()> {
         let mut first_tx = Some(first_tx);
+        // On a GPU a decode of 8 frames costs little more than one of a single frame, so batches
+        // grow 1, 2, 4, 8 and wait to fill: while the next one fills, what the last ones made is
+        // still playing.
+        let grows = model.device().is_async();
+        let mut grown = 1;
         while let Ok(frame) = rx.recv() {
             let Frame::Latent(first) = frame else {
                 self.restart();
                 continue;
             };
             // A batch never runs past the chunk. The first frame is always decoded alone: the
-            // flow-LM waits for it. Otherwise, streaming takes only latents already waiting, so
-            // no frame waits for a batch to fill.
+            // flow-LM waits for it. Otherwise, streaming on the CPU takes only latents already
+            // waiting, so no frame waits for a batch to fill.
             let mut batch = vec![model.mimi_latent(first)?];
             let mut reset_after = false;
-            let wait = self.full_batches && first_tx.is_none();
-            let size = if wait { FIXED_BATCH } else { DECODE_BATCH };
+            let wait = grows || (self.full_batches && first_tx.is_none());
+            let size = match (grows, wait) {
+                (true, _) => grown,
+                (false, true) => FIXED_BATCH,
+                (false, false) => DECODE_BATCH,
+            };
+            grown = (2 * grown).min(GPU_BATCH);
             while batch.len() < size {
                 let next = if wait { rx.recv().ok() } else { rx.try_recv().ok() };
                 let Some(frame) = next else { break };
@@ -1304,6 +1314,7 @@ impl<'a, Q: BackendQ> Flow<'a, Q> {
 enum FrameEos<Q: BackendQ> {
     Known(bool),
     Logit(Tensor<Q::T, Q::B>),
+    Reading(PendingRead<Q::T, Q::B>),
 }
 
 impl<Q: BackendQ> FrameEos<Q> {
@@ -1311,7 +1322,16 @@ impl<Q: BackendQ> FrameEos<Q> {
         match self {
             Self::Known(is_eos) => Ok(is_eos),
             Self::Logit(logit) => Ok(model.eos_from_logit(&logit.to_vec()?)),
+            Self::Reading(logit) => Ok(model.eos_from_logit(&logit.wait()?)),
         }
+    }
+
+    /// Start copying a logit to the host.
+    fn start_read(self) -> Result<Self> {
+        Ok(match self {
+            Self::Logit(logit) => Self::Reading(logit.start_read()?),
+            other => other,
+        })
     }
 }
 
@@ -1356,12 +1376,42 @@ fn run_backbone<Q: BackendQ>(
         let mut prev: Option<Tensor<Q::T, Q::B>> = None;
         let mut eos = EosPolicy::new(chunk.frames_after_eos);
 
-        for _ in 0..chunk.frame_budget {
+        // On a device that works through a queue, the next step is queued before this one's
+        // results are read back, so the device does not idle over the readback.
+        let ahead = model.device().is_async();
+        let mut pending: Option<(_, FrameEos<Q>)> = None;
+        // False when the channel is closed, which means the consumer went away; stop quietly and
+        // let the decoder thread report any error of its own.
+        let send = |latent: PendingLatent<Q>| -> Result<bool> {
+            Ok(latent_tx.send(Frame::Latent(latent.wait()?)).is_ok())
+        };
+
+        for step in 0..chunk.frame_budget {
             let (next, frame_eos) = flow.step(model, prev.as_ref(), &mut rng)?;
+            // Both copies are queued before the next step, so waiting for them does not wait for
+            // that step.
+            let latent = model.latent_for_mimi(&next)?;
+            let frame_eos = frame_eos.start_read()?;
+            prev = Some(next);
+            if ahead {
+                model.device().flush_async();
+            }
+            if let Some((latent, frame_eos)) = pending.take() {
+                let is_eos = frame_eos.resolve(model)?;
+                if !send(latent)? {
+                    return Ok(());
+                }
+                if eos.should_stop(is_eos) {
+                    break;
+                }
+            }
+            // The first frame goes out at once, for the time to first audio.
+            if ahead && step >= 1 && step + 1 < chunk.frame_budget && eos.has_guaranteed_next() {
+                pending = Some((latent, frame_eos));
+                continue;
+            }
             let is_eos = frame_eos.resolve(model)?;
-            // A closed channel means the consumer went away; stop quietly and
-            // let the decoder thread report any error of its own.
-            if latent_tx.send(Frame::Latent(model.latent_for_mimi(&next)?)).is_err() {
+            if !send(latent)? {
                 return Ok(());
             }
             // A closed channel here means the decoder stopped, for the same reasons.
@@ -1373,7 +1423,11 @@ fn run_backbone<Q: BackendQ>(
             if eos.should_stop(is_eos) {
                 break;
             }
-            prev = Some(next);
+        }
+        if let Some((latent, _)) = pending
+            && !send(latent)?
+        {
+            return Ok(());
         }
         if latent_tx.send(Frame::ChunkEnd).is_err() {
             return Ok(());
@@ -1484,8 +1538,7 @@ pub struct SpeechStream {
     failed: bool,
     /// The generation thread(s), joined once the channel closes so that a panic in any of them
     /// surfaces as an error rather than as truncated audio. Two threads (flow LM and Mimi
-    /// decoder) on the CPU, one thread doing both inline on devices with a single shared
-    /// command queue; see [`SynthOf::inline_decode`].
+    /// decoder), or one doing both inline; see [`SynthOf::inline_decode`].
     workers: Option<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -1663,9 +1716,9 @@ impl SynthBuilder {
     /// Decode each frame on the flow LM's thread as soon as it is sampled, instead of handing
     /// the frames to a second thread that decodes all those already queued in one call. How many
     /// have queued depends on thread timing, and one call over several frames rounds differently
-    /// from one call per frame, so a seeded generation repeats bit for bit only with this on. It
-    /// costs speed, since decoding no longer overlaps sampling. Off by default. CPU only, and
-    /// Metal always decodes inline.
+    /// from one call per frame, so on the CPU a seeded generation repeats bit for bit only with
+    /// this on. It costs speed, since decoding no longer overlaps sampling. Off by default. CPU and
+    /// Metal only.
     pub fn inline_decode(mut self, on: bool) -> Self {
         self.inline_decode = on;
         self
@@ -1853,8 +1906,10 @@ impl SynthBuilder {
             Ok(dev) => dev,
             Err(err) => return self.fall_back_to_cpu("metal", err),
         };
-        // One shared command queue, so decode inline; see `inline_decode`.
-        let synth = self.load::<xn::Unquantized<half::bf16, _>>(dev, true)?;
+        // Mimi gets a command queue of its own, so its decodes overlap the flow LM's steps.
+        let inline = self.inline_decode;
+        let mimi_dev = if inline { None } else { Some(xn::metal_backend::Device::new(0)?) };
+        let synth = self.load_on::<xn::Unquantized<half::bf16, _>>(dev, mimi_dev, inline)?;
         Ok(Synth(Box::new(synth)))
     }
 
