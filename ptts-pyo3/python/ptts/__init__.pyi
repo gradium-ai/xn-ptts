@@ -329,7 +329,7 @@ def available_devices() -> list[str]:
     and the CPU if that one fails to start."""
 
 def available_quants() -> list[str]:
-    """The weight formats `quant=` accepts. They run on the CPU, and q8_0 on CUDA too."""
+    """The weight formats `quant=` accepts. They run on the CPU, and q8_0 on CUDA and Metal too."""
 
 def build_info() -> dict[str, Any]:
     """The runtime's build configuration, for bug reports."""

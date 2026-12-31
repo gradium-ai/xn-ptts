@@ -73,7 +73,7 @@ struct Args {
 
     /// Quantization for the flow_lm transformer linear weights.
     /// One of: q8|q8_0, q8_1, q8k, q6k, q5|q5_0, q5_1, q5k, q4|q4_0, q4_1, q4k.
-    /// CPU only.
+    /// They run on the CPU, and q8_0 on CUDA and Metal too.
     #[arg(long = "tts-quant", visible_alias = "quant", help_heading = "Text to speech")]
     tts_quant: Option<String>,
 

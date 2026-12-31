@@ -16,7 +16,7 @@ Each [GitHub Release](https://github.com/gradium-ai/xn-ptts/releases) has these 
 
 Mac downloads target macOS 15, the oldest Mac runner used to check them. Older macOS versions require a source build and their own verification.
 
-x86-64-v3 includes AVX2, FMA, and F16C. Older x86 CPUs need a source build suited to their CPU. The Apple silicon download also includes Metal: with f32 weights, `--device auto` runs on the GPU and `--device cpu` keeps it on the CPU. Quantized weights such as `--quant q8` always run on the CPU. The other downloads run on the CPU only. For CUDA or Vulkan, build from source with that backend feature.
+x86-64-v3 includes AVX2, FMA, and F16C. Older x86 CPUs need a source build suited to their CPU. The Apple silicon download also includes Metal: with f32 weights, `--device auto` runs on the GPU and `--device cpu` keeps it on the CPU. With quantized weights `auto` stays on the CPU; `--quant q8 --device metal` runs those on the GPU too, and the other formats run on the CPU only. The other downloads run on the CPU only. For CUDA or Vulkan, build from source with that backend feature.
 
 Extract the archive. On Linux or Mac, put the extracted `ptts` file in a directory on your `PATH`, for example `~/.local/bin`. On Windows, run `ptts.exe` in PowerShell, or add its folder to `PATH`. Rust and Python are not required for these downloads. Mac may prompt you to allow the downloaded executable in System Settings because it is not notarized.
 

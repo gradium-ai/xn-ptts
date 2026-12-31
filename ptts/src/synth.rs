@@ -133,7 +133,7 @@ impl std::str::FromStr for DeviceKind {
 }
 
 /// Weight format for the flow-LM transformer linears. Quantization runs on the CPU, and q8_0 on
-/// CUDA too.
+/// CUDA and Metal too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Quant {
     #[default]
@@ -160,11 +160,11 @@ impl Quant {
     /// megabytes.
     pub fn check_device(self, device: DeviceKind) -> Result<()> {
         let device = device.resolve_for(self);
-        let cuda_q8 = device == DeviceKind::Cuda && self == Self::Q80;
-        if device != DeviceKind::Cpu && self != Self::F32 && !cuda_q8 {
+        let gpu_q8 = matches!(device, DeviceKind::Cuda | DeviceKind::Metal) && self == Self::Q80;
+        if device != DeviceKind::Cpu && self != Self::F32 && !gpu_q8 {
             return Err(Error::unsupported(format!(
-                "quantization ({}) runs on the CPU, and q8_0 on CUDA too, but the selected device \
-                 is {device:?}",
+                "quantization ({}) runs on the CPU, and q8_0 on CUDA and Metal too, but the \
+                 selected device is {device:?}",
                 self.as_str()
             )));
         }
@@ -1700,7 +1700,8 @@ impl SynthBuilder {
         self
     }
 
-    /// Weight format for the flow-LM transformer linears. CPU only.
+    /// Weight format for the flow-LM transformer linears. They run on the CPU, and q8_0 on
+    /// CUDA and Metal too.
     pub fn quant(mut self, quant: Quant) -> Self {
         self.quant = quant;
         self
@@ -1901,8 +1902,6 @@ impl SynthBuilder {
     #[cfg(feature = "metal")]
     fn build_metal(self) -> Result<Synth> {
         use xn::metal_backend::Device;
-        // `quant()` reports `self.quant`, which `check_device` keeps at F32 here.
-        debug_assert_eq!(self.quant, Quant::F32);
         // Mimi gets a command queue of its own, so its decodes overlap the flow LM's steps.
         let inline = self.inline_decode;
         let mimi_dev = || if inline { Ok(None) } else { Device::new(0).map(Some) };
@@ -1910,8 +1909,14 @@ impl SynthBuilder {
             Ok(devs) => devs,
             Err(err) => return self.fall_back_to_cpu("metal", err),
         };
-        let synth = self.load_on::<xn::Unquantized<half::bf16, _>>(dev, mimi_dev, inline)?;
-        Ok(Synth(Box::new(synth)))
+        // `check_device` lets only these two through to Metal.
+        let synth: Box<dyn SynthApi> = match self.quant {
+            Quant::Q80 => Box::new(
+                self.load_on::<xn::metal_backend::q8::Q8<half::bf16>>(dev, mimi_dev, inline)?,
+            ),
+            _ => Box::new(self.load_on::<xn::Unquantized<half::bf16, _>>(dev, mimi_dev, inline)?),
+        };
+        Ok(Synth(synth))
     }
 
     /// Under `auto`, a GPU backend that fails to start gives way to the CPU, so

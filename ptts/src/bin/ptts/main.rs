@@ -81,7 +81,8 @@ struct Args {
     #[arg(long, default_value = "auto")]
     device: String,
 
-    /// Weight format for the flow-LM linears, e.g. q8_0 or q4k. CPU only.
+    /// Weight format for the flow-LM linears, e.g. q8_0 or q4k. They run on the CPU, and
+    /// q8_0 on CUDA and Metal too.
     #[arg(long)]
     quant: Option<String>,
 
