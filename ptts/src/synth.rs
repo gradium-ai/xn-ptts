@@ -1900,15 +1900,16 @@ impl SynthBuilder {
 
     #[cfg(feature = "metal")]
     fn build_metal(self) -> Result<Synth> {
+        use xn::metal_backend::Device;
         // `quant()` reports `self.quant`, which `check_device` keeps at F32 here.
         debug_assert_eq!(self.quant, Quant::F32);
-        let dev = match xn::metal_backend::Device::new(0) {
-            Ok(dev) => dev,
-            Err(err) => return self.fall_back_to_cpu("metal", err),
-        };
         // Mimi gets a command queue of its own, so its decodes overlap the flow LM's steps.
         let inline = self.inline_decode;
-        let mimi_dev = if inline { None } else { Some(xn::metal_backend::Device::new(0)?) };
+        let mimi_dev = || if inline { Ok(None) } else { Device::new(0).map(Some) };
+        let (dev, mimi_dev) = match Device::new(0).and_then(|d| Ok((d, mimi_dev()?))) {
+            Ok(devs) => devs,
+            Err(err) => return self.fall_back_to_cpu("metal", err),
+        };
         let synth = self.load_on::<xn::Unquantized<half::bf16, _>>(dev, mimi_dev, inline)?;
         Ok(Synth(Box::new(synth)))
     }
