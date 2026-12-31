@@ -1700,7 +1700,8 @@ impl SynthBuilder {
         self
     }
 
-    /// Weight format for the flow-LM transformer linears. CPU only.
+    /// Weight format for the flow-LM transformer linears. They run on the CPU, and q8_0 on
+    /// CUDA and Metal too.
     pub fn quant(mut self, quant: Quant) -> Self {
         self.quant = quant;
         self
