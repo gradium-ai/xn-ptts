@@ -1,5 +1,6 @@
 use std::any::Any;
-use xn::nn::{InterleavedLinear, LayerNorm, Linear, var_builder::Path};
+use xn::inplace_ops::UnaryOp;
+use xn::nn::{Around, InterleavedLinear, LayerNorm, Linear, var_builder::Path};
 use xn::{Backend, CpuDevice, D, ModuleT, Result, Tensor, WithDTypeF};
 
 /// A linear layer of the flow net, which runs on one row a frame, or one per branch with
@@ -21,6 +22,13 @@ impl<T: WithDTypeF, B: Backend> FlowLinear<T, B> {
                 Ok(linear) => Ok(Self::Plain(*linear)),
                 Err(_) => xn::bail!("a linear layer changed its type"),
             },
+        }
+    }
+
+    fn forward_around(&self, x: &Tensor<T, B>, around: &Around<T, B>) -> Result<Tensor<T, B>> {
+        match self {
+            Self::Plain(layer) => layer.forward_around(x, around),
+            Self::Interleaved(_) => around.compose(x, |x| self.forward(x)),
         }
     }
 
@@ -140,18 +148,19 @@ impl<T: WithDTypeF, B: Backend> ResBlock<T, B> {
         let ada = self.ada_ln_silu_linear.forward(y_act)?;
         let channels = x.dim(xn::D::Minus1)?;
 
-        // h = modulate(ln(x), shift, scale) without splitting `ada`
-        let h = self.in_ln.forward_modulate(x, &ada)?;
+        // h = silu(linear1(modulate(ln(x), shift, scale)))
+        let around = Around {
+            norm: Some(&self.in_ln),
+            modulate: Some(&ada),
+            activation: Some(UnaryOp::Silu),
+            ..Default::default()
+        };
+        let h = self.mlp_linear1.forward_around(x, &around)?;
 
-        // MLP
-        let h = self.mlp_linear1.forward(&h)?;
-        let h = h.silu()?;
-        let h = self.mlp_linear2.forward(&h)?;
-        if let Some(out) = x.gated_residual(&h, &ada, 2 * channels)? {
-            return Ok(out);
-        }
-        let gate_mlp = ada.narrow(ada.rank() - 1, 2 * channels..3 * channels)?.contiguous()?;
-        x.add(&gate_mlp.broadcast_mul(&h)?)
+        // x + gate * linear2(h)
+        let around =
+            Around { residual: Some(x), gate: Some((&ada, 2 * channels)), ..Default::default() };
+        self.mlp_linear2.forward_around(&h, &around)
     }
 }
 
@@ -178,8 +187,9 @@ impl<T: WithDTypeF, B: Backend> FinalLayer<T, B> {
     /// `c_act` is the conditioning after its SiLU, as for [`ResBlock::forward`].
     pub fn forward(&self, x: &Tensor<T, B>, c_act: &Tensor<T, B>) -> Result<Tensor<T, B>> {
         let ada = self.ada_ln_silu_linear.forward(c_act)?;
-        let x = self.norm_final.forward_modulate(x, &ada)?;
-        self.linear.forward(&x)
+        let around =
+            Around { norm: Some(&self.norm_final), modulate: Some(&ada), ..Default::default() };
+        self.linear.forward_around(x, &around)
     }
 }
 
@@ -251,14 +261,17 @@ impl<T: WithDTypeF, B: Backend> SimpleMLPAdaLN<T, B> {
         x: &Tensor<T, B>,
     ) -> Result<Tensor<T, B>> {
         let mut x = self.input_proj.forward(x)?;
-        let c = self.cond_embed.forward(c)?;
         // A head without time conditions (drifting, pointwise) is conditioned on `c` alone.
-        let y = match t_emb {
-            None => c,
-            Some(t) if t.dims() == c.dims() => t.add(&c)?,
-            Some(t) => t.broadcast_add(&c)?,
+        let y_act = match t_emb {
+            None => {
+                let around = Around { activation: Some(UnaryOp::Silu), ..Default::default() };
+                self.cond_embed.forward_around(c, &around)?
+            }
+            Some(t) => {
+                let c = self.cond_embed.forward(c)?;
+                if t.dims() == c.dims() { t.add(&c)? } else { t.broadcast_add(&c)? }.silu()?
+            }
         };
-        let y_act = y.silu()?;
         for block in &self.res_blocks {
             x = block.forward(&x, &y_act)?;
         }

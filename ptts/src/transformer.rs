@@ -6,8 +6,9 @@
 use crate::layer_scale::LayerScale;
 use crate::q8::Q8Linear;
 use crate::rope::RotaryEmbedding;
-use xn::nn::{LayerNorm, Linear, var_builder::Path};
-use xn::{Backend, BackendQ, Result, Tensor, TensorView, Unquantized, WithDTypeF};
+use xn::inplace_ops::UnaryOp;
+use xn::nn::{Around, LayerNorm, Linear, var_builder::Path};
+use xn::{Backend, BackendQ, ModuleT, Result, Tensor, TensorView, Unquantized, WithDTypeF};
 
 /// State for StreamingMultiheadAttention.
 #[derive(Debug, Clone)]
@@ -197,19 +198,28 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
         Ok(StreamingMHAState { k_cache, v_cache, current_end: 0, ring: None })
     }
 
+    /// The queries, keys and values of `norm(query)`, packed.
+    fn project(
+        &self,
+        query: &Tensor<Q::T, Q::B>,
+        norm: &LayerNorm<Q::T, Q::B>,
+    ) -> Result<Tensor<Q::T, Q::B>> {
+        self.in_proj.forward_around(query, &Around { norm: Some(norm), ..Default::default() })
+    }
+
+    /// Rotates the packed projection's queries and keys and appends its keys and values to the
+    /// cache. Returns the queries and the cache's filled part.
     #[allow(clippy::type_complexity)]
     fn append_kv(
         &self,
-        query: &Tensor<Q::T, Q::B>,
+        projected: &Tensor<Q::T, Q::B>,
         rope: &RotaryEmbedding<Q::T, Q::B>,
         state: &mut StreamingMHAState<Q::T, Q::B>,
         step: Option<&DeviceStep<Q::T, Q::B>>,
     ) -> Result<(Tensor<Q::T, Q::B>, TensorView<Q::T, Q::B>, TensorView<Q::T, Q::B>)> {
-        use xn::ModuleT;
-        let (b, t, _) = query.dims3()?;
+        let (b, t, _) = projected.dims3()?;
         let (h, kvh) = (self.num_heads, self.num_kv_heads);
         let d = self.attn_dim / h;
-        let projected = self.in_proj.forward(query)?;
         // Fast fused path for standard MHA (no GQA, no CUDA-graph scatter, no ring buffer):
         // splits packed QKV, applies interleaved RoPE to Q and K, and writes K/V directly
         // into the cache in one pass.
@@ -267,21 +277,44 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
         }
     }
 
+    /// `query + layer_scale(attention(norm(query)))`.
     #[tracing::instrument(name = "attn", skip_all)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
         query: &Tensor<Q::T, Q::B>,
+        norm: &LayerNorm<Q::T, Q::B>,
+        layer_scale: Option<&LayerScale<Q::T, Q::B>>,
         rope: &RotaryEmbedding<Q::T, Q::B>,
         state: &mut StreamingMHAState<Q::T, Q::B>,
         mask: Option<&Tensor<Q::T, Q::B>>,
         step: Option<&DeviceStep<Q::T, Q::B>>,
     ) -> Result<Tensor<Q::T, Q::B>> {
-        use xn::ModuleT;
         let (b, t, _) = query.dims3()?;
-        let (q, k, v) = self.append_kv(query, rope, state, step)?;
-        let d = self.attn_dim / self.num_heads;
+        let projected = self.project(query, norm)?;
+        let (h, d) = (self.num_heads, self.attn_dim / self.num_heads);
         let inv_sqrt_d = 1.0 / (d as f32).sqrt();
         let mask = step.map(|s| &s.mask).or(mask);
+        // A plain decode step, in one pass where the backend has one.
+        if t == 1
+            && self.num_kv_heads == h
+            && mask.is_none()
+            && state.ring.is_none()
+            && let Some(x) = projected.qkv_sdpa_decode(
+                &state.k_cache,
+                &state.v_cache,
+                rope.cos(),
+                rope.sin(),
+                h,
+                d,
+                state.current_end,
+                inv_sqrt_d,
+            )?
+        {
+            state.current_end += 1;
+            return add_projected(query, &self.out_proj, &x, layer_scale);
+        }
+        let (q, k, v) = self.append_kv(&projected, rope, state, step)?;
         let x = if t == 1 {
             q.sdpa_decode(&k, &v, mask, inv_sqrt_d)?
         } else {
@@ -303,7 +336,20 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
             // Back to [b, t, h*d]
             x.transpose(1, 2)?.reshape((b, t, self.attn_dim))?.contiguous()?
         };
-        self.out_proj.forward(&x)
+        add_projected(query, &self.out_proj, &x, layer_scale)
+    }
+}
+
+/// `x + layer_scale(linear(ys))`.
+fn add_projected<L: ModuleT>(
+    x: &Tensor<L::T, L::B>,
+    linear: &L,
+    ys: &Tensor<L::T, L::B>,
+    layer_scale: Option<&LayerScale<L::T, L::B>>,
+) -> Result<Tensor<L::T, L::B>> {
+    match layer_scale {
+        None => linear.forward_around(ys, &Around { residual: Some(x), ..Default::default() }),
+        Some(scale) => x.add(&scale.forward(&linear.forward(ys)?)?),
     }
 }
 // ---- KV Cache ----
@@ -759,6 +805,15 @@ pub enum Gelu {
     Erf,
 }
 
+impl Gelu {
+    fn forward<T: WithDTypeF, B: Backend>(self, x: &Tensor<T, B>) -> Result<Tensor<T, B>> {
+        match self {
+            Gelu::Tanh => gelu_tanh(x),
+            Gelu::Erf => x.gelu_erf(),
+        }
+    }
+}
+
 /// The tanh GELU, `0.5 x (1 + tanh(u))` with `u = sqrt(2 / pi) (x + 0.044715 x^3)`, computed as
 /// `x sigmoid(2u)`: the same function, and faster on CPU than xn's `tanh` or its `gelu_erf`.
 fn gelu_tanh<T: WithDTypeF, B: Backend>(x: &Tensor<T, B>) -> Result<Tensor<T, B>> {
@@ -860,41 +915,47 @@ impl<Q: BackendQ> StreamingTransformerLayer<Q> {
         mask: Option<&Tensor<Q::T, Q::B>>,
         step: Option<&DeviceStep<Q::T, Q::B>>,
     ) -> Result<Tensor<Q::T, Q::B>> {
-        use xn::ModuleT;
-
         // Self-attention block: x + layer_scale_1(attn(norm1(x)))
-        let norm1 = self.norm1.forward(x)?;
-        let mut attn_out = match (&self.self_attn, state) {
+        let x = match (&self.self_attn, state) {
             (AttentionKind::Mimi(_), _) if step.is_some() => {
                 xn::bail!("a device-position step runs only flow-LM attention, not Mimi's")
             }
             (AttentionKind::Mimi(attn), LayerAttentionState::Mimi(cache)) => {
-                attn.forward(&norm1, rope, cache, mask)?
+                let out = attn.forward(&self.norm1.forward(x)?, rope, cache, mask)?;
+                match &self.layer_scale_1 {
+                    Some(scale) => x.add(&scale.forward(&out)?)?,
+                    None => x.add(&out)?,
+                }
             }
-            (AttentionKind::FlowLm(attn), LayerAttentionState::FlowLm(mha_state)) => {
-                attn.forward(&norm1, rope, mha_state, mask, step)?
+            (AttentionKind::FlowLm(attn), LayerAttentionState::FlowLm(state)) => {
+                let scale = self.layer_scale_1.as_ref();
+                attn.forward(x, &self.norm1, scale, rope, state, mask, step)?
             }
             _ => xn::bail!("attention kind and state type mismatch"),
         };
-        if let Some(ls) = &self.layer_scale_1 {
-            attn_out = ls.forward(&attn_out)?;
-        }
-        let x = x.add(&attn_out)?;
 
         // FF block: x + layer_scale_2(ff(norm2(x)))
-        let norm2 = self.norm2.forward(&x)?;
-        let gelu = |x: Tensor<Q::T, Q::B>| match self.gelu {
-            Gelu::Tanh => gelu_tanh(&x),
-            Gelu::Erf => x.gelu_erf(),
-        };
-        let mut ff_out = match &self.q8 {
-            Some((linear1, linear2)) => linear2.forward(&gelu(linear1.forward(&norm2)?)?)?,
-            None => self.linear2.forward(&gelu(self.linear1.forward(&norm2)?)?)?,
-        };
-        if let Some(ls) = &self.layer_scale_2 {
-            ff_out = ls.forward(&ff_out)?;
+        let scale = self.layer_scale_2.as_ref();
+        if let Some((linear1, linear2)) = &self.q8 {
+            let ys = self.gelu.forward(&linear1.forward(&self.norm2.forward(&x)?)?)?;
+            let ys = linear2.forward(&ys)?;
+            return match scale {
+                Some(scale) => x.add(&scale.forward(&ys)?),
+                None => x.add(&ys),
+            };
         }
-        x.add(&ff_out)
+        let ys = match self.gelu {
+            Gelu::Erf => {
+                let activation = Some(UnaryOp::GeluErf);
+                let around = Around { norm: Some(&self.norm2), activation, ..Default::default() };
+                self.linear1.forward_around(&x, &around)?
+            }
+            Gelu::Tanh => {
+                let around = Around { norm: Some(&self.norm2), ..Default::default() };
+                gelu_tanh(&self.linear1.forward_around(&x, &around)?)?
+            }
+        };
+        add_projected(&x, &self.linear2, &ys, scale)
     }
 }
 
@@ -1107,7 +1168,7 @@ impl<Q: BackendQ> StreamingTransformer<Q> {
                 && let (AttentionKind::FlowLm(attn), LayerAttentionState::FlowLm(cache)) =
                     (&layer.self_attn, &mut *layer_state)
             {
-                attn.append_kv(&layer.norm1.forward(&x)?, &rope, cache, None)?;
+                attn.append_kv(&attn.project(&x, &layer.norm1)?, &rope, cache, None)?;
                 break;
             }
             x = layer.forward(&x, &rope, layer_state, mask.as_ref(), None)?;
@@ -1478,6 +1539,12 @@ mod grouped_query_tests {
 
     type Q = xn::Unquantized<f32, CpuDevice>;
 
+    /// The norm in front of the attention, plain and without weights.
+    fn norm(dim: usize) -> Result<LayerNorm<f32, CpuDevice>> {
+        let ones = Tensor::from_vec(vec![1.0; dim], dim, &CpuDevice)?;
+        LayerNorm::new(ones, Tensor::zeros(dim, &CpuDevice)?, 1e-5)
+    }
+
     /// Grouped-query attention, here also wider than the model, is the usual attention with each
     /// k/v head's projection rows repeated for the query heads that share it: same outputs over
     /// a prompt and then single steps.
@@ -1514,6 +1581,7 @@ mod grouped_query_tests {
                 device: CpuDevice,
             })
         };
+        let norm = norm(embed)?;
         let run = |m: StreamingMultiheadAttention<Q>| -> Result<Vec<f32>> {
             let mut state = m.init_state(1, 8)?;
             let mut out = Vec::new();
@@ -1522,7 +1590,10 @@ mod grouped_query_tests {
                 let xs = Tensor::from_vec(xs, (1, len, embed), &CpuDevice)?;
                 let mask = (len > 1).then(|| state.materialize_causal_mask(len)).transpose()?;
                 let rope = RotaryEmbedding::new(d, start, len, 10_000., &CpuDevice)?;
-                out.extend(m.forward(&xs, &rope, &mut state, mask.as_ref(), None)?.to_vec()?);
+                out.extend(
+                    m.forward(&xs, &norm, None, &rope, &mut state, mask.as_ref(), None)?
+                        .to_vec()?,
+                );
             }
             Ok(out)
         };
@@ -1569,13 +1640,14 @@ mod grouped_query_tests {
             Tensor::from_vec(x[p * embed..(p + 1) * embed].to_vec(), (1, 1, embed), &CpuDevice)
         };
 
+        let norm = norm(embed)?;
         // Both caches hold the same three-token prompt, written the usual way.
         let (mut host, mut device) = (m.init_state(1, kv)?, m.init_state(1, kv)?);
         let prompt = Tensor::from_vec(x[..3 * embed].to_vec(), (1, 3, embed), &CpuDevice)?;
         for state in [&mut host, &mut device] {
             let mask = state.materialize_causal_mask(3)?;
             let rope = RotaryEmbedding::new(d, 0, 3, 10_000., &CpuDevice)?;
-            m.forward(&prompt, &rope, state, Some(&mask), None)?;
+            m.forward(&prompt, &norm, None, &rope, state, Some(&mask), None)?;
         }
 
         let table = RotaryEmbedding::new(d, 0, kv, 10_000., &CpuDevice)?;
@@ -1583,10 +1655,12 @@ mod grouped_query_tests {
         let mask = Tensor::from_vec(mask, (1, kv), &CpuDevice)?;
         for p in 3..5 {
             let rope = RotaryEmbedding::new(d, p, 1, 10_000., &CpuDevice)?;
-            let want = m.forward(&token(p)?, &rope, &mut host, None, None)?.to_vec()?;
+            let want =
+                m.forward(&token(p)?, &norm, None, &rope, &mut host, None, None)?.to_vec()?;
             let pos = Tensor::from_vec(vec![p as i64], 1, &CpuDevice)?;
             let step = DeviceStep::new(&pos, &mask, &table, (1, h, d))?;
-            let got = m.forward(&token(p)?, &step.rope, &mut device, None, Some(&step))?;
+            let got =
+                m.forward(&token(p)?, &norm, None, &step.rope, &mut device, None, Some(&step))?;
             let got = got.to_vec()?;
             device.current_end += 1;
             for (a, b) in got.iter().zip(&want) {
