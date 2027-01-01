@@ -1432,8 +1432,15 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
             '٫' => res.push('.'),
             '٬' => res.push(','),
             '٪' => res.push('%'),
-            // Bidirectional and byte-order marks say nothing aloud.
-            '\u{200E}'
+            // Bidirectional and byte-order marks say nothing aloud, nor do the soft hyphen, the
+            // grapheme joiner and the zero-width space, non-joiner and word joiner, which emails
+            // pad their preview text with. Each would reach the model as raw bytes.
+            '\u{AD}'
+            | '\u{34F}'
+            | '\u{200B}'
+            | '\u{200C}'
+            | '\u{2060}'
+            | '\u{200E}'
             | '\u{200F}'
             | '\u{061C}'
             | '\u{202A}'..='\u{202E}'
@@ -2256,6 +2263,17 @@ mod tests {
         );
         assert_eq!(normalize_text("n°5", Lang::Ar, Rules::DEFAULT), "رقم 5");
         assert_eq!(normalize_text("N°5", Lang::Ar, Rules::DEFAULT), "رقم 5");
+    }
+
+    /// Invisible format characters are dropped: a run of them in front of a line (emails pad
+    /// their preview text with soft hyphens) and a soft hyphen inside a word.
+    #[test]
+    fn invisible_format_characters_are_dropped() {
+        let en = |text| normalize_text(text, Lang::En, Rules::DEFAULT);
+        let padded =
+            format!("{}Welcome to Gradium.", "\u{AD}\u{34F}\u{200C}\u{200B}\u{2060}".repeat(20));
+        assert_eq!(en(&padded), "Welcome to Gradium.");
+        assert_eq!(en("Wel\u{AD}come to Gra\u{AD}di\u{AD}um."), "Welcome to Gradium.");
     }
 
     /// The digits of the other scripts, full-width forms, the bidirectional marks and the
