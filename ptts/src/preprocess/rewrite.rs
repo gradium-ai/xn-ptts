@@ -4,6 +4,7 @@
 use super::Lang;
 
 mod abbreviations;
+mod alone;
 mod codes;
 mod currency;
 mod dashed_digits;
@@ -370,6 +371,14 @@ pub(super) fn rewrite_text(
     {
         return name;
     }
+    // A text that is one English time or percentage, "9:41", "Battery 80%", is read in words.
+    if lang == Lang::En {
+        let time = rules.has("local-dates").then(|| alone::time(text)).flatten();
+        let read = time.or_else(|| rules.has("numbers").then(|| alone::percentage(text)).flatten());
+        if let Some(read) = read {
+            return read;
+        }
+    }
     let words: Vec<&str> = text.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let mut i = 0;
@@ -561,6 +570,56 @@ fn spell_short(word: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preprocess::normalize_text;
+
+    #[test]
+    fn a_time_or_percentage_alone_reads_in_words() {
+        let read = |text| normalize_text(text, Lang::En, Rules::DEFAULT);
+        let cases = [
+            ("9:41", "nine forty-one"),
+            ("6:05.", "six oh-five."),
+            ("9:00", "nine o'clock"),
+            ("12:30", "twelve thirty"),
+            ("13:25", "thirteen twenty-five"),
+            ("20:05", "twenty oh-five"),
+            ("0:30", "zero thirty"),
+            ("7:30 PM", "seven thirty PM"),
+            ("7:30PM", "seven thirty PM"),
+            ("9:00 p.m.", "nine p.m."),
+            ("80%", "eighty percent"),
+            ("0%", "zero percent"),
+            ("100%!", "one hundred percent!"),
+            ("Battery 80%", "Battery eighty percent"),
+            ("Battery: 5%.", "Battery, five percent."),
+            ("Battery level 45%", "Battery level forty-five percent"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(read(input), expected, "{input:?}");
+        }
+        // Read before this rule was added, or not a time or a percentage from 0 to 100.
+        let kept = [
+            ("00:00", "midnight"),
+            ("18:00", "18 hundred"),
+            ("09:00", "oh 9 hundred"),
+            ("12:01:30", "12 oh 1 30"),
+            ("It is 6:05 in the evening.", "It is 6:05 in the evening."),
+            ("Your battery is at 80% now.", "Your battery is at 80% now."),
+            ("set a timer to 5:00", "set a timer to 5:00"),
+            ("The ratio is 9:41", "The ratio is 9:41"),
+            ("24:10", "24:10"),
+            ("9:75", "9:75"),
+            ("009:41", "009:41"),
+            ("101%", "101%"),
+            ("2.5%", "2.5%"),
+            ("45", "45"),
+        ];
+        for (input, expected) in kept {
+            assert_eq!(read(input), expected, "{input:?}");
+        }
+        assert_eq!(normalize_text("9:41", Lang::En, Rules::NONE), "9:41");
+        assert_eq!(normalize_text("80%", Lang::En, Rules::NONE), "80%");
+        assert_eq!(normalize_text("9:41", Lang::It, Rules::DEFAULT), "9:41");
+    }
 
     #[test]
     fn rules_pick_what_runs() {
