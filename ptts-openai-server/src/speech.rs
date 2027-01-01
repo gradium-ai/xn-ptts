@@ -2,7 +2,7 @@
 //! clients probe. Anything with an "OpenAI TTS with a custom base URL" setting can use this
 //! server unchanged.
 
-use crate::api::{busy, error, json, not_served};
+use crate::api::{SEND_TIMEOUT, busy, error, json, not_served, send_within};
 use crate::compat::{Aliases, OPENAI_VOICES};
 use crate::encoder::{Encoder, Format};
 use crate::tts_model::TtsApp;
@@ -15,9 +15,6 @@ use ptts::synth::SpeechOptions;
 
 /// OpenAI's limit on `input`.
 const MAX_INPUT_CHARS: usize = 4096;
-
-/// How long a client may stop reading before its response is ended and its slot freed.
-const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The request body OpenAI specifies. `model`, `instructions` and `stream_format` are accepted
 /// and ignored: there is one model, it takes no style prompt, and the reply is always raw audio.
@@ -193,7 +190,8 @@ pub async fn speech(State(app): State<Option<TtsApp>>, body: Bytes) -> Response 
         }
         if let Err(e) = encode(stream, format, frame, sample_rate, &tx, SEND_TIMEOUT) {
             tracing::warn!(error = %e, "speech request failed after it started");
-            send_within(&tx, Err(std::io::Error::other(e.to_string())), SEND_TIMEOUT);
+            let item = Err(std::io::Error::other(e.to_string()));
+            tokio::runtime::Handle::current().block_on(send_within(&tx, item, SEND_TIMEOUT));
         }
     });
     match started_rx.await {
@@ -226,7 +224,9 @@ fn encode(
     tx: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
     timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
-    let send = |bytes: Vec<u8>| bytes.is_empty() || send_within(tx, Ok(bytes), timeout);
+    let handle = tokio::runtime::Handle::current();
+    let send =
+        |bytes: Vec<u8>| bytes.is_empty() || handle.block_on(send_within(tx, Ok(bytes), timeout));
     let mut encoder = Encoder::new(format, sample_rate)?;
     if !send(encoder.header()?) {
         return Ok(());
@@ -243,26 +243,6 @@ fn encode(
     }
     send(encoder.finish()?);
     Ok(())
-}
-
-/// Send from a blocking thread, giving up if the client has not read for `timeout`. Without the
-/// limit, a client that stops reading holds its generation slot for as long as it stays connected.
-fn send_within(
-    tx: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
-    item: std::io::Result<Vec<u8>>,
-    timeout: std::time::Duration,
-) -> bool {
-    let handle = tokio::runtime::Handle::current();
-    match handle.block_on(tokio::time::timeout(timeout, tx.send(item))) {
-        Ok(sent) => sent.is_ok(),
-        Err(_) => {
-            tracing::warn!(
-                "client stopped reading for {}s; ending the response",
-                timeout.as_secs()
-            );
-            false
-        }
-    }
 }
 
 /// A different seed per request, as `ptts-ws-server` gives each stream.

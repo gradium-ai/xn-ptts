@@ -40,6 +40,10 @@ impl ModelStream for ScriptStream {
 /// A server whose model, past the two steps of leading silence, writes two words a sentence,
 /// then after a pause a third, each `delay` steps after its audio.
 pub(crate) fn app() -> AsrApp {
+    scripted(vec![PAD, PAD, PAD, MARK, 5, MARK, 6, 9, PAD, PAD, PAD, PAD, PAD, PAD, MARK, 7])
+}
+
+fn scripted(tokens: Vec<u32>) -> AsrApp {
     let info = ModelInfo {
         sample_rate: RATE,
         frame_size: FRAME,
@@ -50,7 +54,6 @@ pub(crate) fn app() -> AsrApp {
         end_of_padding_id: MARK,
         conditions: [("lang".to_string(), "en".to_string())].into(),
     };
-    let tokens = vec![PAD, PAD, PAD, MARK, 5, MARK, 6, 9, PAD, PAD, PAD, PAD, PAD, PAD, MARK, 7];
     let transcriber = Transcriber::from_model(Arc::new(Script(tokens, info)));
     AsrApp::new(transcriber, "script".into(), "https://example.com".into(), 1)
 }
@@ -65,6 +68,13 @@ fn wav(steps: usize) -> Vec<u8> {
 
 /// POST `fields`, and `file` as the upload when given.
 async fn post(app: AsrApp, file: Option<Vec<u8>>, fields: &[(&str, &str)]) -> (StatusCode, String) {
+    let response = transcriptions(State(Some(app)), upload(file, fields).await).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+async fn upload(file: Option<Vec<u8>>, fields: &[(&str, &str)]) -> Multipart {
     let boundary = "XyZ";
     let mut body = vec![];
     for (name, value) in fields {
@@ -91,11 +101,28 @@ async fn post(app: AsrApp, file: Option<Vec<u8>>, fields: &[(&str, &str)]) -> (S
         .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
         .body(Body::from(body))
         .unwrap();
-    let multipart = Multipart::from_request(request, &()).await.unwrap();
-    let response = transcriptions(State(Some(app)), multipart).await;
-    let status = response.status();
+    Multipart::from_request(request, &()).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_unread_transcript_releases_its_slot() {
+    use std::time::Duration;
+
+    // Enough words to fill both the response and the worker queues.
+    let app = scripted([MARK, 5].repeat(160));
+    let multipart = upload(Some(wav(320)), &[("stream", "true")]).await;
+    let response = transcribe(app.clone(), multipart, Duration::from_millis(100)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Keep the response open without reading it until the worker gives up.
+    let permit = tokio::time::timeout(Duration::from_secs(5), app.requests.acquire())
+        .await
+        .expect("stalled response held the transcription slot")
+        .unwrap();
+    drop(permit);
     let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    (status, String::from_utf8(body.to_vec()).unwrap())
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains("transcript.text.delta"));
+    assert!(!body.contains("transcript.text.done"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
